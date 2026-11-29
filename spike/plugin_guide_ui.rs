@@ -87,7 +87,8 @@ pub(super) fn guide_banner(ui: &mut egui::Ui) -> bool {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 60.0), egui::Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "看教程"));
+    let guide_label = crate::tr!("看教程", "Guide");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, guide_label));
     let accent = plugin_accent(ui);
     let painter = ui.painter_at(rect.expand(1.0));
     let left = color(&ctx, Color32::from_rgb(42, 36, 56), Color32::from_rgb(243, 239, 253));
@@ -122,7 +123,7 @@ pub(super) fn guide_banner(ui: &mut egui::Ui) -> bool {
     painter.text(icon.center(), egui::Align2::CENTER_CENTER, "</>", egui::FontId::monospace(13.0), tag_fg);
 
     let button_text = ui.fonts(|fonts| {
-        fonts.layout_no_wrap("看教程".to_owned(), egui::FontId::proportional(12.5), Color32::WHITE)
+        fonts.layout_no_wrap(guide_label.to_owned(), egui::FontId::proportional(12.5), Color32::WHITE)
     });
     let button = egui::Rect::from_min_size(
         egui::pos2(rect.right() - 14.0 - button_text.size().x - 24.0, rect.center().y - 14.0),
@@ -150,8 +151,16 @@ pub(super) fn guide_banner(ui: &mut egui::Ui) -> bool {
         job.wrap.break_anywhere = true;
         ui.fonts(|fonts| fonts.layout_job(job))
     };
-    let title = line("把你做的功能变成插件，放到集市给大家用", 13.5, strong);
-    let sub = line("不会写代码也能跟着做，已经做好的功能也能搬进来", 12.0, muted);
+    let title = line(
+        crate::tr!("把你做的功能变成插件，放到集市给大家用", "Turn your feature into a plugin and share it"),
+        13.5,
+        strong,
+    );
+    let sub = line(
+        crate::tr!("不会写代码也能跟着做，已经做好的功能也能搬进来", "Start without code, or bring a feature you already built"),
+        12.0,
+        muted,
+    );
     let total = title.size().y + 3.0 + sub.size().y;
     let top = rect.center().y - total / 2.0;
     painter.galley(egui::pos2(text_left, top), title.clone(), strong);
@@ -225,9 +234,9 @@ fn sdk_capabilities(ui: &mut egui::Ui) {
     let groups: &[(&str, &[(&str, &str)])] = &[
         ("岛上显示", &[
             ("卡片与标注", "待办信息卡、日历日期标注，可在各自的功能页显示。"),
-            ("功能页", "可做独立状态页，支持指标、进度、列表、折线、标签、告警和双色标题。"),
+            ("功能页", "可做独立状态页，或随所属模块启停。支持指标、进度、列表、折线、标签、告警和双色标题。"),
             ("自绘画布", "用文字、图形和图片自由排版，可铺满状态页，也可与标准组件混排。"),
-            ("岛上常驻", "开启常驻的插件在岛收起时一起显示，可在「页面管理 › 岛上显示」排序。同一插件可提供多张轮播画布。"),
+            ("岛上常驻", "已开启的插件在岛收起时一起显示，可在「页面管理 › 岛上显示」排序。同一插件可提供多张轮播画布。"),
         ]),
         ("交互与数据", &[
             ("设置与刷新", "支持文本、日期、开关、选项、数字、时刻、星期、时区与列表，可保存私有数据、读取包内 JSON 并定时刷新。"),

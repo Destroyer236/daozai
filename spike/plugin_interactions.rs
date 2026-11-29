@@ -20,10 +20,14 @@ fn apply_multiline_draft(status: &mut PluginStatus, form: &Values) {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) enum EventName {
     #[serde(rename = "focus.finished")]
     FocusFinished,
+    #[serde(rename = "device.use")]
+    DeviceUse,
+    #[serde(rename = "keyboard.key")]
+    KeyboardKey,
 }
 
 #[derive(Clone, Serialize)]
@@ -54,9 +58,17 @@ pub(super) enum Call {
     Refresh,
     Action { id: String, form: Values },
     Event(FocusFinished),
+    HostEvent(EventName, Value),
 }
 
 impl Call {
+    pub(super) fn host_event_id(&self, name: EventName) -> Option<&str> {
+        match self {
+            Self::HostEvent(event, payload) if *event == name => payload["id"].as_str(),
+            _ => None,
+        }
+    }
+
     pub(super) fn prepare(self, input: &mut Value) -> &'static str {
         match self {
             Self::Refresh => "JSON.stringify(refresh(__input))",
@@ -66,6 +78,11 @@ impl Call {
             }
             Self::Event(event) => {
                 input["event"] = json!(event);
+                "JSON.stringify(event(__input))"
+            }
+            Self::HostEvent(name, mut event) => {
+                event["name"] = json!(name);
+                input["event"] = event;
                 "JSON.stringify(event(__input))"
             }
         }
@@ -115,8 +132,16 @@ impl NoticeHistory {
     }
 }
 
+struct BrowserLinkRequest {
+    plugin_id: String,
+    revision: u64,
+    url: Url,
+    created: std::time::Instant,
+}
+
 #[derive(Default)]
 pub(super) struct InteractionState {
+    browser_link: Option<BrowserLinkRequest>,
     pub(super) revision: u64,
     pub(super) forms: BTreeMap<String, Values>,
     pub(super) notices: BTreeMap<String, ScriptNotice>,
@@ -144,12 +169,18 @@ impl InteractionState {
         self.calls.remove(id);
         self.forms.remove(id);
         self.notices.remove(id);
+        if self.browser_link.as_ref().is_some_and(|request| request.plugin_id == id) {
+            self.browser_link = None;
+        }
     }
 
     pub(super) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         self.calls.retain(|id, _| keep(id));
         self.forms.retain(|id, _| keep(id));
         self.notices.retain(|id, _| keep(id));
+        if self.browser_link.as_ref().is_some_and(|request| !keep(&request.plugin_id)) {
+            self.browser_link = None;
+        }
     }
 }
 
@@ -160,12 +191,26 @@ impl Manifest {
             .any(|capability| capability == name)
     }
 
-    fn open_action_url(&self, raw: &str) -> Option<Url> {
-        // 打开链接沿用联网取数的域名白名单；只声明 hosts 的清单也可以用。
-        #[cfg(windows)]
-        let network = self.network.as_ref()?;
+    fn subscribes_to(&self, name: EventName) -> bool {
+        self.events.as_ref().is_some_and(|events| events.contains(&name))
+    }
+
+    pub(super) fn declares_device_use(&self) -> bool {
+        self.subscribes_to(EventName::DeviceUse)
+    }
+
+    // 只有已声明的精确域名可以跳过确认。新能力不授予 HTTP 读取权限。
+    fn open_action_url(&self, raw: &str) -> Option<(Url, bool)> {
+        #[cfg(not(windows))]
+        let _ = raw;
         #[cfg(not(windows))]
         return None;
+        #[cfg(windows)]
+        self.windows_action_url(raw)
+    }
+
+    #[cfg(windows)]
+    fn windows_action_url(&self, raw: &str) -> Option<(Url, bool)> {
         if raw.len() > 2048
             || raw.chars().any(|ch| ch.is_control() || ch == '\\')
             || !raw.get(..8)?.eq_ignore_ascii_case("https://")
@@ -179,12 +224,26 @@ impl Manifest {
         let Host::Domain(host) = url.host()? else {
             return None;
         };
-        (url.scheme() == "https"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.port_or_known_default() == Some(443)
-            && network.hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(host)))
-        .then_some(url)
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
+            || url.port_or_known_default() != Some(443)
+        {
+            return None;
+        }
+        let listed = self.network.as_ref().is_some_and(|network| {
+            network.hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(host))
+        });
+        if listed {
+            return Some((url, false));
+        }
+
+        // 非白名单地址只能走用户确认。拒绝本机名、IP 字面量与非标准端口。
+        let domain = host.trim_end_matches('.');
+        (self.has_capability("browser.open")
+            && !raw.chars().any(char::is_whitespace)
+            && super::source_https::valid_host(domain)
+            && !domain.ends_with(".localhost")
+            && !domain.ends_with(".local"))
+        .then_some((url, true))
     }
 
     pub(super) fn check_action_links(&self, status: &PluginStatus) -> Result<()> {
@@ -192,7 +251,7 @@ impl Manifest {
             .chain(status.items.iter().filter_map(|item| item.open.as_deref()));
         for link in links {
             if self.open_action_url(link).is_none() {
-                return Err(fail("动作链接须为清单 network.hosts 中的 HTTPS 地址"));
+                return Err(fail("动作链接须为允许的 HTTPS 地址；未声明域名需要 browser.open"));
             }
         }
         Ok(())
@@ -206,7 +265,7 @@ impl Manifest {
                 }
                 if let Hit::Open(url) = hit {
                     if self.open_action_url(url).is_none() {
-                        return Err(fail("动作链接须为清单 network.hosts 中的 HTTPS 地址"));
+                        return Err(fail("动作链接须为允许的 HTTPS 地址；未声明域名需要 browser.open"));
                     }
                 }
             }
@@ -219,6 +278,10 @@ impl Manifest {
 }
 
 impl Record {
+    pub(super) fn subscribes_to(&self, name: EventName) -> bool {
+        self.package.as_ref().is_some_and(|package| package.manifest.subscribes_to(name))
+    }
+
     pub(super) fn owner_on(&self, tasks_on: bool, calendar_on: bool, quota_on: bool) -> bool {
         let Some(package) = &self.package else {
             return false;
@@ -237,6 +300,65 @@ impl Record {
 }
 
 impl LocalPlugins {
+    #[cfg(windows)]
+    pub(super) fn device_use_granted(&self, id: &str) -> bool {
+        self.records.get(id).is_some_and(|record| {
+            record.device_use_granted && record.subscribes_to(EventName::DeviceUse)
+        })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn set_device_use_grant(&mut self, id: &str, enabled: bool) -> Result<()> {
+        let mut record = self.installed(id)?;
+        if !record.subscribes_to(EventName::DeviceUse) {
+            return Err(fail("此插件未声明摄像头和麦克风的使用状态事件"));
+        }
+        if record.device_use_granted != enabled {
+            record.device_use_granted = enabled;
+            self.put(id, record)?;
+            self.forget_view(id);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn tick_device_use(&mut self, tasks_on: bool, calendar_on: bool, quota_on: bool) {
+        let subscribers = self.records.iter().filter_map(|(id, record)| {
+            (record.enabled && record.device_use_granted && record.subscribes_to(EventName::DeviceUse)
+                && record.owner_on(tasks_on, calendar_on, quota_on)).then(|| id.clone())
+        }).collect();
+        for (id, snapshot) in self.device_use.poll(subscribers) {
+            self.queue_host_event(&id, EventName::DeviceUse, snapshot);
+        }
+    }
+
+    pub(super) fn queue_host_event(&mut self, id: &str, name: EventName, event: Value) -> bool {
+        if !self.records.get(id).is_some_and(|record| record.enabled && record.subscribes_to(name)) {
+            return false;
+        }
+        #[cfg(windows)]
+        if name == EventName::DeviceUse && !self.device_use_granted(id) {
+            return false;
+        }
+        #[cfg(not(windows))]
+        if name == EventName::DeviceUse {
+            return false;
+        }
+        let queue = self.interactions.calls.entry(id.to_owned()).or_default();
+        if let Some(Call::HostEvent(_, waiting)) = queue.iter_mut().find(|call| {
+            matches!(call, Call::HostEvent(queued, _) if *queued == name)
+        }) {
+            let was_snapshot = name == EventName::DeviceUse && waiting["kind"] == "snapshot";
+            *waiting = event;
+            if was_snapshot && waiting["kind"] == "changed" {
+                waiting["kind"] = json!("snapshot");
+            }
+        } else {
+            queue.push_back(Call::HostEvent(name, event));
+        }
+        true
+    }
+
     pub(crate) fn focus_finished(
         &mut self,
         at: i64,
@@ -267,11 +389,7 @@ impl LocalPlugins {
         for (id, record) in &self.records {
             if record.enabled
                 && record.owner_on(tasks_on, calendar_on, quota_on)
-                && record
-                    .package
-                    .as_ref()
-                    .and_then(|package| package.manifest.events.as_ref())
-                    .is_some_and(|events| events.contains(&event.name))
+                && record.subscribes_to(event.name)
             {
                 self.interactions
                     .calls
@@ -334,6 +452,7 @@ impl LocalPlugins {
                 revision,
                 allow_action: enabled,
                 interactive: card.live,
+                pinned_elapsed: None,
             };
             live = crate::plugin_canvas_ui::draw_live_with_pet(card, id, canvas, area, theme, options, pet_sheets.clone(), |name, pixels, fit| {
                 package.canvas_images.get(name)?.texture(ctx, name, pixels, fit)
@@ -382,14 +501,81 @@ impl LocalPlugins {
         response.canvas_animating = live.animating;
         response.canvas_scroll = live.scroll_area;
         response.canvas_repaint = live.repaint_after;
-        if let Some(action) = action.or_else(|| live.hit.map(ClickTarget::Canvas)) {
-            self.submit_action(c.ui.ctx(), id, revision, action);
+        if c.live {
+            let ctx = c.ui.ctx();
+            let waiting = self.interactions.browser_link.is_some();
+            self.draw_browser_link_confirmation(ctx, id, revision, privacy_blocked);
+            if !waiting {
+                if let Some(action) = action.or_else(|| live.hit.map(ClickTarget::Canvas)) {
+                    self.submit_action(ctx, id, revision, action);
+                }
+            }
         }
         response
     }
 
+    pub(crate) fn cancel_browser_link(&mut self) {
+        self.interactions.browser_link = None;
+    }
+
+    fn draw_browser_link_confirmation(
+        &mut self, ctx: &egui::Context, id: &str, revision: u64, privacy_blocked: bool,
+    ) {
+        let Some(request) = self.interactions.browser_link.as_ref() else { return };
+        if privacy_blocked || request.plugin_id != id || request.revision != revision
+            || request.created.elapsed() >= std::time::Duration::from_secs(30)
+        {
+            self.interactions.browser_link = None;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(30).saturating_sub(request.created.elapsed()));
+        let plugin = &self.records[id].package.as_ref().unwrap().manifest.name;
+        let url = &request.url;
+        let modal = egui::Modal::new(egui::Id::new("plugin-confirm-browser-link")).show(ctx, |ui| {
+            ui.set_width(245.0);
+            ui.heading(crate::tr!("在浏览器中打开？", "Open in browser?"));
+            ui.label(crate::tr!("来自插件：{}", "From plugin: {}"; plugin));
+            ui.strong(url.host_str().unwrap_or_default());
+            egui::ScrollArea::vertical().max_height(84.0).show(ui, |ui| {
+                ui.add(egui::Label::new(url.as_str()).wrap());
+            });
+            ui.horizontal(|ui| {
+                let cancel = ui.button(crate::tr!("取消", "Cancel")).clicked();
+                let open = ui.button(crate::tr!("打开链接", "Open link")).clicked();
+                (cancel, open)
+            }).inner
+        });
+        if modal.inner.1 {
+            self.confirm_browser_link(ctx, id, revision);
+        } else if modal.inner.0 || modal.should_close() {
+            self.interactions.browser_link = None;
+        }
+    }
+
+    fn confirm_browser_link(&mut self, ctx: &egui::Context, id: &str, revision: u64) -> bool {
+        let Some(request) = self.interactions.browser_link.take() else { return false };
+        if request.plugin_id != id || request.revision != revision
+            || request.created.elapsed() >= std::time::Duration::from_secs(30)
+            || !matches!(self.status.get(id), Some(Ok((current, _))) if *current == revision)
+            || !matches!(self.status_page(id), Some((_, Some(_), StatusHealth::Ready)))
+        {
+            return false;
+        }
+        ctx.open_url(egui::OpenUrl::new_tab(request.url));
+        true
+    }
+
     fn action_available(&self, id: &str) -> bool {
         !self.jobs.contains_key(id) && !self.interactions.has_call(id)
+            && !self.source_settings_refreshing(id)
+    }
+
+    fn source_settings_refreshing(&self, id: &str) -> bool {
+        #[cfg(windows)]
+        if self.source_settings_pending.contains(id) {
+            return true;
+        }
+        self.jobs.get(id).is_some_and(|job| job.settings_refresh)
     }
 
     fn submit_action(
@@ -399,10 +585,16 @@ impl LocalPlugins {
         revision: u64,
         target: ClickTarget,
     ) -> bool {
+        if self.source_settings_refreshing(id) {
+            return false;
+        }
         let Some((_, Some(status), StatusHealth::Ready)) = self.status_page(id) else {
             return false;
         };
         if !matches!(self.status.get(id), Some(Ok((current, _))) if *current == revision) {
+            return false;
+        }
+        if self.interactions.browser_link.is_some() {
             return false;
         }
         let (action, open, copy) = match target {
@@ -436,10 +628,17 @@ impl LocalPlugins {
         };
         if let Some(raw) = open {
             let manifest = &self.records[id].package.as_ref().unwrap().manifest;
-            let Some(url) = manifest.open_action_url(raw) else {
+            let Some((url, confirm)) = manifest.open_action_url(raw) else {
                 return false;
             };
-            ctx.open_url(eframe::egui::OpenUrl::new_tab(url));
+            if confirm {
+                self.interactions.browser_link = Some(BrowserLinkRequest {
+                    plugin_id: id.to_owned(), revision, url, created: std::time::Instant::now(),
+                });
+                ctx.request_repaint();
+            } else {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
             return true;
         }
         if let Some(text) = copy {
@@ -506,6 +705,7 @@ impl LocalPlugins {
                     markdown: notice.body.unwrap_or_default(),
                     title: Some(notice.title),
                     action_label: None,
+                    interaction: None,
                 }))
             })
             .collect()

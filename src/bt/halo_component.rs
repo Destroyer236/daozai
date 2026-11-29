@@ -18,6 +18,7 @@ const MAX_SIZE: u64 = 96 * 1024 * 1024;
 const RECEIPT: &str = "component.json";
 const CHOICE: &str = "enabled";
 const TEST_FEED: &str = "wireless-battery-test.json";
+const BUNDLED_VERSION: &str = "1.19.2";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -32,6 +33,14 @@ struct State {
     work: Option<Arc<AtomicBool>>,
     active: Option<PathBuf>,
     error: Option<String>,
+    update_result: Option<UpdateResult>,
+}
+
+#[derive(Clone, Copy)]
+enum UpdateResult {
+    Current,
+    Updated,
+    Installed,
 }
 
 pub(crate) struct Status {
@@ -39,6 +48,7 @@ pub(crate) struct Status {
     pub busy: bool,
     pub installed: bool,
     pub error: Option<String>,
+    pub update_message: Option<&'static str>,
 }
 
 impl Component {
@@ -71,6 +81,11 @@ impl Component {
             busy: state.work.is_some(),
             installed: state.active.is_some(),
             error: state.error.clone(),
+            update_message: state.update_result.map(|result| match result {
+                UpdateResult::Current => crate::tr!("已是最新版", "Already up to date"),
+                UpdateResult::Updated => crate::tr!("组件已更新", "Component updated"),
+                UpdateResult::Installed => crate::tr!("组件已就绪", "Component ready"),
+            }),
         }
     }
 
@@ -82,6 +97,7 @@ impl Component {
     pub(crate) fn set_enabled(
         &self,
         enabled: bool,
+        download_usb: bool,
         wake: impl FnOnce() + Send + 'static,
     ) -> Result<(), String> {
         {
@@ -99,6 +115,7 @@ impl Component {
                 .map_err(|_| "无法保存电量增强开关")?;
             state.enabled = enabled;
             state.error = None;
+            state.update_result = None;
             if !enabled {
                 if let Some(work) = state.work.take() {
                     work.store(true, Ordering::Relaxed);
@@ -107,13 +124,26 @@ impl Component {
             }
         }
         if enabled {
-            self.begin(true, false, wake);
+            self.begin(download_usb, false, wake);
         }
         Ok(())
     }
 
     pub(crate) fn check_update(&self, wake: impl FnOnce() + Send + 'static) {
         self.begin(true, true, wake);
+    }
+
+    pub(crate) fn retry(&self, wake: impl FnOnce() + Send + 'static) {
+        self.begin(true, false, wake);
+    }
+
+    fn cache_directory(&self) -> PathBuf {
+        if bundled_asset().is_some() {
+            // 为随本体分发的版本保留独立缓存，回退到旧版岛仔时还能使用原有组件。
+            self.directory.join(BUNDLED_VERSION)
+        } else {
+            self.directory.clone()
+        }
     }
 
     fn begin(&self, allow_download: bool, refresh: bool, wake: impl FnOnce() + Send + 'static) {
@@ -125,27 +155,15 @@ impl Component {
             let work = Arc::new(AtomicBool::new(false));
             state.work = Some(work.clone());
             state.error = None;
+            state.update_result = None;
             work
         };
         let component = self.clone();
         let result = std::thread::Builder::new()
             .name("daozai-battery-component".into())
             .spawn(move || {
-                let prepared = if !refresh {
-                    cached(&component.directory, &work).map(|path| Prepared {
-                        path,
-                        installation: None,
-                    })
-                } else {
-                    Err("需要检查组件更新".into())
-                }
-                .or_else(|error| {
-                    if allow_download && !work.load(Ordering::Relaxed) {
-                        download(&component.directory, &work)
-                    } else {
-                        Err(error)
-                    }
-                });
+                let directory = component.cache_directory();
+                let prepared = prepare_component(&directory, &work, allow_download, refresh);
                 {
                     let mut state = component
                         .state
@@ -157,8 +175,17 @@ impl Component {
                         .is_some_and(|active| Arc::ptr_eq(active, &work))
                     {
                         state.work = None;
-                        match prepared.and_then(|prepared| prepared.install(&component.directory)) {
-                            Ok(path) => state.active = Some(path),
+                        match prepared.and_then(|prepared| prepared.install(&directory)) {
+                            Ok(path) => {
+                                if refresh {
+                                    state.update_result = Some(match &state.active {
+                                        Some(active) if active == &path => UpdateResult::Current,
+                                        Some(_) => UpdateResult::Updated,
+                                        None => UpdateResult::Installed,
+                                    });
+                                }
+                                state.active = Some(path);
+                            }
                             Err(error) => state.error = Some(error),
                         }
                     }
@@ -201,7 +228,19 @@ fn manifest_url() -> Url {
     .expect("固定的电量组件清单地址")
 }
 
-fn read_manifest(reader: impl Read) -> Result<Package, &'static str> {
+type ComponentVersion = [u32; 3];
+
+fn component_version(value: &str) -> Option<ComponentVersion> {
+    let mut parts = value.split('.');
+    let mut version = [0; 3];
+    for value in &mut version {
+        let part = parts.next()?;
+        *value = part.parse::<u32>().ok().filter(|value| value.to_string() == part)?;
+    }
+    parts.next().is_none().then_some(version)
+}
+
+fn read_manifest(reader: impl Read) -> Result<(ComponentVersion, Package), &'static str> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Manifest {
@@ -220,20 +259,8 @@ fn read_manifest(reader: impl Read) -> Result<Package, &'static str> {
         return Err(INVALID);
     }
     let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-    let mut parts = manifest.version.split('.');
-    for _ in 0..3 {
-        let part = parts.next().ok_or(INVALID)?;
-        if !part
-            .parse::<u32>()
-            .is_ok_and(|value| value.to_string() == part)
-        {
-            return Err(INVALID);
-        }
-    }
-    if parts.next().is_some() {
-        return Err(INVALID);
-    }
-    Receipt {
+    let version = component_version(&manifest.version).ok_or(INVALID)?;
+    let package = Receipt {
         size: manifest.size,
         hash: manifest.sha256,
     }
@@ -241,7 +268,8 @@ fn read_manifest(reader: impl Read) -> Result<Package, &'static str> {
         "https://gitee.com{REPOSITORY_PATH}/releases/download/wireless-battery-v{}/daozai-halo.exe",
         manifest.version
     ))
-    .ok_or(INVALID)
+    .ok_or(INVALID)?;
+    Ok((version, package))
 }
 
 #[derive(Clone, Copy)]
@@ -361,32 +389,84 @@ fn cached(directory: &Path, cancel: &AtomicBool) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn download(directory: &Path, cancel: &AtomicBool) -> Result<Prepared, String> {
-    if option_env!("DAOZAI_TEST_BUILD").is_some() {
-        if let Some((package, file)) = preview_asset()? {
-            return prepare(directory, package, cancel, file);
-        }
-    }
+fn download(
+    directory: &Path,
+    cancel: &AtomicBool,
+    bundled_version: Option<ComponentVersion>,
+) -> Result<Option<Prepared>, String> {
     let agent = updates::http_agent_builder()?.redirects(0).build();
     let response = request_component(&agent, &manifest_url(), Resource::Manifest, cancel)?;
-    let package = read_manifest(response.into_reader())?;
+    let (version, package) = read_manifest(response.into_reader())?;
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消下载".into());
     }
+    if bundled_version.is_some_and(|bundled| version <= bundled) {
+        return Ok(None);
+    }
     if let Ok(path) = cached(directory, cancel) {
         if path == binary_path(directory, &package) {
-            return Ok(Prepared {
-                path,
-                installation: None,
-            });
+            return Ok(Some(Prepared::existing(path)));
         }
     }
     let asset_url = Url::parse(&package.url).map_err(|_| "电量组件下载地址无效")?;
     let response = request_component(&agent, &asset_url, Resource::Asset, cancel)?;
-    prepare(directory, package, cancel, response.into_reader())
+    prepare(directory, package, cancel, response.into_reader()).map(Some)
 }
 
-fn preview_asset() -> Result<Option<(Package, File)>, String> {
+fn bundled_asset() -> Option<&'static [u8]> {
+    #[cfg(daozai_bundled_halo)]
+    return Some(include_bytes!(concat!(env!("OUT_DIR"), "/daozai-halo.exe")));
+    #[cfg(not(daozai_bundled_halo))]
+    None
+}
+
+fn prepare_component(
+    directory: &Path,
+    cancel: &AtomicBool,
+    allow_download: bool,
+    refresh: bool,
+) -> Result<Prepared, String> {
+    if let Some(path) = test_component(cancel)? {
+        return Ok(Prepared::existing(path));
+    }
+    let bundled = bundled_asset();
+    if refresh {
+        let minimum = bundled.and_then(|_| component_version(BUNDLED_VERSION));
+        if let Some(online) = download(directory, cancel, minimum)? {
+            return Ok(online);
+        }
+    }
+    cached(directory, cancel).map(Prepared::existing).or_else(|error| {
+        if let Some(bytes) = bundled {
+            let package = Package {
+                url: String::new(),
+                size: bytes.len() as u64,
+                hash: ring::digest::digest(&ring::digest::SHA256, bytes)
+                    .as_ref().iter().map(|byte| format!("{byte:02x}")).collect(),
+            };
+            prepare(directory, package, cancel, bytes)
+        } else if allow_download && !cancel.load(Ordering::Relaxed) {
+            download(directory, cancel, None)?.ok_or(error)
+        } else {
+            Err(error)
+        }
+    })
+}
+
+fn test_component(cancel: &AtomicBool) -> Result<Option<PathBuf>, String> {
+    if option_env!("DAOZAI_TEST_BUILD").is_none() {
+        return Ok(None);
+    }
+    let Some((package, path, mut file)) = preview_asset()? else {
+        return Ok(None);
+    };
+    // 测试版直接使用独立的验收组件，正式组件缓存继续供正式版使用。
+    updates::transfer(&mut file, &mut io::sink(), &package, cancel, |_| {})
+        .map_err(|_| "本地验收组件校验失败".to_owned())?;
+    Ok(Some(path))
+}
+
+fn preview_asset() -> Result<Option<(Package, PathBuf, File)>, String> {
     // 本地验收源由测试版程序旁的文件指定，与插件导入的目录无关。
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -412,8 +492,8 @@ fn preview_asset() -> Result<Option<(Package, File)>, String> {
         .package
         .package(String::new())
         .ok_or("本地验收组件校验信息无效")?;
-    let file = File::open(feed.artifact).map_err(|_| "无法读取本地验收组件")?;
-    Ok(Some((package, file)))
+    let file = File::open(&feed.artifact).map_err(|_| "无法读取本地验收组件")?;
+    Ok(Some((package, feed.artifact, file)))
 }
 
 struct Temporary(PathBuf);
@@ -430,6 +510,10 @@ struct Prepared {
 }
 
 impl Prepared {
+    fn existing(path: PathBuf) -> Self {
+        Self { path, installation: None }
+    }
+
     fn install(self, directory: &Path) -> Result<PathBuf, String> {
         if let Some((staged, receipt)) = self.installation {
             crate::model::replace_file(&staged.0, &self.path).map_err(|_| "无法安装电量组件")?;
@@ -451,10 +535,7 @@ fn prepare(
     // 组件可能正在运行。相同版本经过校验后直接复用安全缓存。
     let available = cached(directory, cancel).is_ok_and(|known| known == path);
     if available {
-        return Ok(Prepared {
-            path,
-            installation: None,
-        });
+        return Ok(Prepared::existing(path));
     }
     fs::create_dir_all(directory).map_err(|_| "无法创建电量组件目录")?;
     let temporary = Temporary(directory.join(format!(
@@ -488,12 +569,37 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn airpods_enhancement_requires_both_plugin_and_enhancement_switches() {
+        use super::super::compat::{Package, Store};
+        let directory=std::env::temp_dir().join(format!(
+            "daozai-airpods-enhancement-{}-{}",std::process::id(),NEXT_TEMP.fetch_add(1,Ordering::Relaxed),
+        ));
+        let component=Component::load(directory.clone());
+        let store=Store::default().with_component(component.clone());
+        assert!(!store.airpods_enabled());
+        let (finished,ready)=std::sync::mpsc::channel();
+        component.set_enabled(true,false,move||{let _=finished.send(());}).unwrap();
+        ready.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        assert!(!store.airpods_enabled());
+        let pack=||Package::parse(br#"{"id":"daozai.wireless-receivers","api_version":1,"version":"1.0.3","receivers":[]}"#).unwrap();
+        store.set(Some(pack()));
+        assert!(store.airpods_enabled());
+        store.set(None);
+        assert!(!store.airpods_enabled());
+        store.set(Some(pack()));
+        component.set_enabled(false,false,||{}).unwrap();
+        assert!(!store.airpods_enabled());
+        remove_test_installation(&component);
+    }
+
+    #[test]
     fn optional_battery_validates_bounded_gitee_manifest() {
         let value = json!({
             "version": "1.19.1", "size": 30, "sha256": "A".repeat(64)
         });
         let parse = |value: &serde_json::Value| read_manifest(value.to_string().as_bytes());
-        let package = parse(&value).unwrap();
+        let (version, package) = parse(&value).unwrap();
+        assert_eq!(version, [1, 19, 1]);
         assert_eq!(package.size, 30);
         assert_eq!(package.hash, "a".repeat(64));
         assert_eq!(
@@ -681,7 +787,7 @@ mod tests {
 
     #[test]
     #[ignore = "需要在测试二进制旁配置本地验收组件"]
-    fn optional_battery_preview_installs_and_runs_only_after_opt_in() {
+    fn optional_battery_preview_runs_only_after_opt_in() {
         assert!(option_env!("DAOZAI_TEST_BUILD").is_some());
         assert!(preview_asset().unwrap().is_some());
         verify_installation(std::time::Duration::from_secs(25));
@@ -697,13 +803,14 @@ mod tests {
         verify_installation(std::time::Duration::from_secs(90));
     }
 
-    fn verify_installation(download_timeout: std::time::Duration) {
-        use super::super::halo_worker::{Receiver, Worker};
-        use std::{
-            sync::mpsc,
-            time::{Duration, Instant},
-        };
+    #[cfg(daozai_bundled_halo)]
+    #[test]
+    fn optional_battery_bundled_installs_and_runs_only_after_opt_in() {
+        verify_installation(std::time::Duration::from_secs(25));
+    }
 
+    fn install_for_test(download_timeout: std::time::Duration) -> (Component, PathBuf) {
+        use std::sync::mpsc;
         let directory = std::env::temp_dir().join(format!(
             "daozai-battery-install-{}-{}",
             std::process::id(),
@@ -713,7 +820,7 @@ mod tests {
         assert!(!directory.exists());
         let (finished, ready) = mpsc::channel();
         component
-            .set_enabled(true, move || {
+            .set_enabled(true, true, move || {
                 let _ = finished.send(());
             })
             .unwrap();
@@ -721,7 +828,45 @@ mod tests {
         let path = component
             .executable()
             .unwrap_or_else(|| panic!("{:?}", component.status().error));
-        assert_eq!(cached(&directory, &AtomicBool::new(false)).unwrap(), path);
+        let cancel = AtomicBool::new(false);
+        if let Some(preview) = test_component(&cancel).unwrap() {
+            assert_eq!(path, preview);
+            assert!(!directory.join(RECEIPT).exists());
+        } else {
+            assert_eq!(cached(&component.cache_directory(), &cancel).unwrap(), path);
+            if let Some(bytes) = bundled_asset() {
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+                assert!(!directory.join(RECEIPT).exists());
+            }
+        }
+        (component, path)
+    }
+
+    #[test]
+    #[ignore = "需要正式电量组件下载源或本地验收源"]
+    fn optional_battery_manual_check_reports_latest() {
+        use std::{sync::mpsc, time::Duration};
+        let download_timeout = Duration::from_secs(90);
+        let (component, path) = install_for_test(download_timeout);
+        assert_eq!(component.status().update_message, None);
+        let (finished, ready) = mpsc::channel();
+        component.check_update(move || {
+            let _ = finished.send(());
+        });
+        ready.recv_timeout(download_timeout).unwrap();
+        let status = component.status();
+        assert!(status.error.is_none(), "{:?}", status.error);
+        assert_eq!(status.update_message, Some("已是最新版"));
+        assert_eq!(component.executable().as_ref(), Some(&path));
+        component.set_enabled(false, false, || {}).unwrap();
+        assert_eq!(component.status().update_message, None);
+        remove_test_installation(&component);
+    }
+
+    fn verify_installation(download_timeout: std::time::Duration) {
+        use super::super::halo_worker::{Receiver, Worker};
+        use std::time::{Duration, Instant};
+        let (component, path) = install_for_test(download_timeout);
         let worker = Worker::spawn(path.clone()).unwrap();
         worker.set_targets(
             1,
@@ -741,20 +886,35 @@ mod tests {
         };
         assert_eq!(snapshot.generation, 1);
         assert!(snapshot.devices.is_empty());
-        component.set_enabled(false, || {}).unwrap();
+        component.set_enabled(false, false, || {}).unwrap();
         worker.shutdown().unwrap().join().unwrap();
         assert!(component.executable().is_none());
-        assert!(!Component::load(directory.clone()).status().enabled);
-        // 测试退出后 Windows 任务对象负责释放子进程的文件句柄。
-        for _ in 0..20 {
-            if fs::remove_file(&path).is_ok() {
-                break;
+        assert!(
+            !Component::load(component.directory.clone())
+                .status()
+                .enabled
+        );
+        remove_test_installation(&component);
+    }
+
+    fn remove_test_installation(component: &Component) {
+        use std::time::Duration;
+        let cache = component.cache_directory();
+        if let Ok(path) = cached(&cache, &AtomicBool::new(false)) {
+            // 测试退出后 Windows 任务对象负责释放子进程的文件句柄。
+            for _ in 0..20 {
+                if fs::remove_file(&path).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            std::thread::sleep(Duration::from_millis(50));
+            assert!(!path.exists());
+            fs::remove_file(cache.join(RECEIPT)).unwrap();
+            if cache != component.directory {
+                fs::remove_dir(&cache).unwrap();
+            }
         }
-        assert!(!path.exists());
-        fs::remove_file(directory.join(CHOICE)).unwrap();
-        fs::remove_file(directory.join(RECEIPT)).unwrap();
-        fs::remove_dir(directory).unwrap();
+        fs::remove_file(component.directory.join(CHOICE)).unwrap();
+        fs::remove_dir(&component.directory).unwrap();
     }
 }
