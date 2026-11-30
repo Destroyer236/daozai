@@ -88,7 +88,7 @@ try {
     & $NsisCompiler /V2 /WX "/DAPP_VERSION=$version" "/DPROJECT_DIR=$projectRoot" "/DSOURCE_EXE=$($binary.FullName)" "/DOUTPUT_FILE=$setup" (Join-Path $projectRoot 'installer\setup.nsi')
     if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
     $archive = Join-Path $outputDirectory "$packageName.zip"
-    Compress-Archive -LiteralPath $stagingDirectory -DestinationPath $archive
+    Compress-Archive -LiteralPath $stagingDirectory -DestinationPath $archive -Force
     @($setup, $archive) | ForEach-Object {
         $checksum = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant()
         "$checksum  $([IO.Path]::GetFileName($_))"
