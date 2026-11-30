@@ -317,6 +317,7 @@ impl Vault {
     }
 
     /// 只放进内存（测试与恢复用），不写凭据管理器。
+    #[allow(dead_code)]
     pub(crate) fn remember(&mut self, id: &str, secret: &str) {
         self.secrets.insert(id.to_string(), secret.to_string());
     }

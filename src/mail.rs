@@ -185,20 +185,15 @@ impl Account {
 
     pub fn endpoint(&self)->Result<(String,u16,String),String>{
         // 微软云邮箱走 OAuth：主机固定，登录名就是邮箱地址。
-        if self.provider==Provider::Microsoft {
-            return Ok((self.provider.host().into(),self.provider.port(),self.email.clone()));
-        }
-        let email=self.email.trim().to_ascii_lowercase();
-        let domain=email.rsplit_once('@').map(|(_,domain)|domain).unwrap_or("");
-        if matches!(domain,"outlook.com"|"hotmail.com"|"live.com"|"msn.com"){
+        if self.requires_microsoft_oauth() {
+            if self.provider==Provider::Microsoft {
+                return Ok((self.provider.host().into(),self.provider.port(),self.email.clone()));
+            }
             return Err(MICROSOFT_AS_PASSWORD.into());
         }
         if self.provider!=Provider::Custom {return Ok((self.provider.host().into(),self.provider.port(),self.email.clone()));}
         let c=self.custom.as_ref().ok_or(crate::tr!("请填写自定义 IMAP 连接配置", "Enter your custom IMAP settings."))?;
         let host=c.host.trim().to_ascii_lowercase();
-        if matches!(host.as_str(),"outlook.office365.com"|"imap-mail.outlook.com"|"outlook.live.com"|"imap.outlook.com"){
-            return Err(MICROSOFT_AS_PASSWORD.into());
-        }
         if host.is_empty() || host.len()>253 || !host.split('.').all(|label|!label.is_empty() && label.len()<=63 && !label.starts_with('-') && !label.ends_with('-') && label.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')) {
             return Err(crate::tr!("IMAP 主机必须是域名或 IPv4 地址，不要填写网址、端口、路径或账号", "Enter an IMAP hostname or IPv4 address without a URL scheme, port, path, or username.").into());
         }

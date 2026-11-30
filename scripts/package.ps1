@@ -1,4 +1,4 @@
-﻿param([switch]$SkipBuild, [string]$Executable, [string]$NsisCompiler, [string]$OutputDirectory, [string]$HaloExecutable)
+﻿param([switch]$SkipBuild, [switch]$SkipHaloComponent, [string]$Executable, [string]$NsisCompiler, [string]$OutputDirectory, [string]$HaloExecutable)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
 Push-Location $projectRoot
@@ -19,16 +19,27 @@ try {
         $originalBundledHalo = $env:DAOZAI_BUNDLED_HALO
         try {
             Remove-Item Env:DAOZAI_TEST_BUILD -ErrorAction SilentlyContinue
-            if (!$HaloExecutable) {
+            if (!$HaloExecutable -and !$SkipHaloComponent) {
                 $haloOutput = Join-Path $targetDirectory 'halo-battery'
                 & (Join-Path $projectRoot 'vendor/halo-battery/build.ps1') -OutputDirectory $haloOutput | Out-Host
                 if ($LASTEXITCODE -ne 0) { throw '无线电量组件构建失败' }
                 $HaloExecutable = Join-Path $haloOutput 'dist/daozai-halo.exe'
             }
-            $env:DAOZAI_BUNDLED_HALO = (Get-Item -LiteralPath $HaloExecutable).FullName
+            if ($HaloExecutable) {
+                $env:DAOZAI_BUNDLED_HALO = (Get-Item -LiteralPath $HaloExecutable).FullName
+                Write-Output "内嵌无线电量组件：$($env:DAOZAI_BUNDLED_HALO)"
+            } else {
+                Write-Warning '本包未内嵌无线电量组件：无线设备电量增强需在用户机器上联网下载组件。要离线内嵌需 64 位 Python 3.12（vendor/halo-battery/build.ps1 的要求），或用 -HaloExecutable 指定现成组件。'
+            }
             $trimFlags = $privatePaths | ForEach-Object { '"/d1trimfile:' + $_ + '"' }
             $env:CL = (@($originalCL) + $trimFlags) -join ' '
-            cargo +stable-x86_64-pc-windows-msvc build --locked --release --features sdk-js,sdk-material --bin daozai --bin daozai-codex-adapter --target x86_64-pc-windows-msvc
+            # 不依赖 rustup 的 `cargo +toolchain`：没有 .cargo\bin 时它不可用，这里直接用工具链里的 cargo.exe。
+            $toolchainBin = Join-Path $env:USERPROFILE '.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin'
+            $cargoExe = $env:CARGO
+            if (-not $cargoExe -and (Test-Path -LiteralPath (Join-Path $toolchainBin 'cargo.exe'))) { $cargoExe = Join-Path $toolchainBin 'cargo.exe' }
+            if (-not $cargoExe) { $cargoExe = 'cargo' }
+            if ((Test-Path -LiteralPath (Join-Path $toolchainBin 'cargo.exe')) -and (($env:PATH -split ';') -notcontains $toolchainBin)) { $env:PATH = $toolchainBin + ';' + $env:PATH }
+            & $cargoExe build --locked --release --features sdk-js,sdk-material --bin daozai --bin daozai-codex-adapter --target x86_64-pc-windows-msvc
             if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
         } finally {
             $env:CL = $originalCL
@@ -63,7 +74,7 @@ try {
     if (-not $OutputDirectory) { $OutputDirectory = Join-Path $projectRoot 'dist' }
     $outputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
     $stagingDirectory = Join-Path $outputDirectory $packageName
-    if (Test-Path -LiteralPath $stagingDirectory) { throw 'Package directory already exists' }
+    if (Test-Path -LiteralPath $stagingDirectory) { Remove-Item -LiteralPath $stagingDirectory -Recurse -Force }
     New-Item -ItemType Directory -Path $stagingDirectory -Force | Out-Null
     Copy-Item -LiteralPath $binary.FullName -Destination (Join-Path $stagingDirectory 'daozai.exe')
     Copy-Item -LiteralPath $adapter.FullName -Destination $stagingDirectory

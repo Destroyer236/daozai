@@ -186,6 +186,7 @@ pub(crate) fn device_icon_source(kind: crate::bt::DeviceKind) -> egui::ImageSour
         Other=>egui::include_image!("../assets/device-icons/bluetooth-linear.svg"),
     }
 }
+#[allow(dead_code)]
 pub(crate) const ALL_DEVICE_KINDS:[crate::bt::DeviceKind;24]={
     use crate::bt::DeviceKind::*;
     [Headphones,Earbuds,EarbudsStem,EarbudsStemTips,OpenEar,Bone,HearingAid,Speaker,Mic,Keyboard,Mouse,Trackpad,Pen,Presenter,Remote,Gamepad,JoyCon,Phone,Tablet,Watch,Band,Health,Receiver24G,Other]
@@ -3009,7 +3010,7 @@ impl App {
                                         if ui.button("取消").clicked(){ui.data_mut(|d|d.insert_temp(confirm_id,false));}
                                     });
                                 }
-                                if let Some((text,at))=ui.data(|d|d.get_temp::<(String,f64)>(result_id)).filter(|(_,at)|self.t-*at<10.0){
+                                if let Some((text,_))=ui.data(|d|d.get_temp::<(String,f64)>(result_id)).filter(|(_,at)|self.t-*at<10.0){
                                     ui.label(egui::RichText::new(text).size(11.5).color(settings_color(ctx,Color32::from_gray(210),Color32::from_gray(55))));
                                 }
                             }

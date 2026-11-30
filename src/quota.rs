@@ -604,7 +604,7 @@ fn fetch(agent:&ureq::Agent,account:&Account)->Result<Snapshot,(String,u64)>{
     if account.provider==Provider::Doubao{return doubao::fetch(agent,account);}
     if account.provider==Provider::Cursor{return cursor::fetch(agent,account);}
     if account.provider==Provider::Antigravity{return antigravity::fetch(&account.source);}
-    let auth=account_credentials(account).map_err(|e|(e,0))?;
+    account_credentials(account).map_err(|e|(e,0))?;
     let url=match account.provider{Provider::Codex=>"https://chatgpt.com/backend-api/wham/usage",Provider::Kimi=>"https://api.kimi.com/coding/v1/usages",_=>unreachable!()};
     fetch_subscription_at(agent,account,url)
 }

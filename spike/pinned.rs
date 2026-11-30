@@ -1,3 +1,5 @@
+// `fs` 只在测试辅助代码里用到，非 test 构建时属于未使用导入。
+#[allow(unused_imports)]
 use super::{fail, fs, valid_id, LocalPlugins, Path, Result, Surface};
 use crate::{
     plugin_canvas::Canvas,

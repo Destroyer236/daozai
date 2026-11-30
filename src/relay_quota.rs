@@ -102,6 +102,7 @@ pub(super) fn site_url(raw:&str,allow_loopback_http:bool)->Result<String,String>
 }
 /// Preserve the user's exact deployment path; never guess whether /v1 is a
 /// tenant prefix or an API suffix. The UI asks for the site root, not API base.
+#[allow(dead_code)]
 pub fn normalize_base_url(raw:&str)->Result<String,String>{validate_base_url(raw)}
 
 fn numeric(v:&Value)->Option<f64> { v.as_f64().filter(|n|n.is_finite()) }

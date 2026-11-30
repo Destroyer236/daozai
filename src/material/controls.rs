@@ -8,6 +8,7 @@ const MAX_CONTROLS: usize = 16;
 const PRESS_SCALE: f32 = 0.14;
 
 /// `Frame.ctl_spring.w` 中的角色编号。新角色只在末尾追加。
+#[allow(dead_code)]
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlRole {

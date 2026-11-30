@@ -1,4 +1,8 @@
 //! 独立验证入口；仅在显式打开运行环境 feature 时编译。
+// 上游插件 UI 的浮点字面量按 f64 写、传给 f32 参数，Rust 1.100 起报 future-incompatible。
+// 彻底修法是给 32 处字面量加 `_f32`（local_ui/plugin_guide_ui/market_browse_ui/
+// market_browse_controls/script_settings_ui），这里先压住，避免升级 rustc 时被噪音淹没。
+#![allow(float_literal_f32_fallback)]
 mod engines;
 #[cfg(feature="sdk-js")] pub(crate) mod local;
 #[cfg(feature="sdk-js")] pub mod codex_tasks;
