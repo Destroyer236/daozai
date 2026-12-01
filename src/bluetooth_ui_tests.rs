@@ -225,6 +225,35 @@ fn wireless_receiver_shows_valid_battery_and_falls_back_to_unknown() {
 }
 
 #[test]
+#[cfg(windows)]
+fn wireless_native_receiver_readings_reach_list_detail_and_resident() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (id, level, icon) in [
+        ("VID_258A&PID_01BB", 50, DeviceKind::Keyboard),
+        ("VID_373B&PID_11D9", 95, DeviceKind::Mouse),
+    ] {
+        let mut h=H::new();
+        h.app.settings.bluetooth_battery_notifications=false;
+        let receiver=crate::bt::native_receiver_fixture(id,level);
+        let label=format!("{level}%");
+        // Two devices force the real list mode; a single device opens detail directly.
+        let other=if id=="VID_258A&PID_01BB" {"VID_373B&PID_11D9"} else {"VID_258A&PID_01BB"};
+        h.receivers=vec![receiver.clone(),crate::bt::native_receiver_fixture(other,76)];
+        open_page(&mut h);
+        assert!(texts(&h).contains(&label));
+        assert!(!texts(&h).iter().any(|s|s=="2.4G"));
+        assert_eq!(h.app.wireless_devices[0].icon_kind(),icon);
+        let tile=h.ctx.read_response(egui::Id::new(("card",true,("wireless-device",receiver.id.as_str())))).unwrap();
+        h.click(tile.rect.center());
+        h.frame(vec![]);
+        assert_eq!(h.app.wireless_focus.as_deref(),Some(receiver.id.as_str()));
+        assert!(texts(&h).contains(&label));
+        assert!(!texts(&h).iter().any(|s|s=="2.4G"));
+        assert_eq!(h.app.wireless_resident().iter().find(|d|d.id==receiver.id).unwrap().icon_kind(),icon);
+    }
+}
+
+#[test]
 fn wireless_receiver_zero_percent_is_not_an_unknown_reading() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
@@ -618,7 +647,7 @@ fn wireless_compat_settings_follow_install_and_switch() {
         let labels=texts(h);
         let expected=version.is_some();
         for label in ["设备兼容","启用兼容包","电量增强","反馈设备适配"] {
-            assert_eq!(labels.iter().any(|s|s==label),expected,"设置页 {tab} 的 {label}");
+            assert_eq!(labels.iter().any(|s|s==label || (label=="电量增强" && s.starts_with("电量增强 · "))),expected,"设置页 {tab} 的 {label}");
         }
         assert_eq!(labels.iter().find(|s|s.starts_with("无线设备兼容包 v")).map(String::as_str),
             version,"设置页 {tab} 显示的兼容包版本");
@@ -626,7 +655,8 @@ fn wireless_compat_settings_follow_install_and_switch() {
         assert!(!labels.iter().any(|s|matches!(s.as_str(),"本地插件"|"安装兼容包…"|"卸载"|"AirPods"|"未选择")));
         for label in ["启用兼容包","电量增强"] {
             let title=h.shapes.iter().find_map(|shape|match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text()==label=>Some(text.visual_bounding_rect()),
+                egui::Shape::Text(text) if text.galley.text()==label ||
+                    (label=="电量增强" && text.galley.text().starts_with("电量增强 · "))=>Some(text.visual_bounding_rect()),
                 _=>None,
             });
             let has_plugin_tag=title.is_some_and(|title|h.shapes.iter().any(|shape| {
@@ -682,6 +712,7 @@ fn wireless_compat_settings_follow_install_and_switch() {
     let store=h.app.wireless_compat_store();
     assert!(store.package().is_none(),"安装后的插件默认停用");
     check(&mut h,wireless,Some("无线设备兼容包 v1.0.1"));
+    assert!(texts(&h).iter().any(|s|s=="电量增强 · 未安装"));
     let enhancement_pos=frame(&mut h,wireless).1.expect("兼容包应显示电量增强开关");
     click(&mut h,enhancement_pos);
     assert!(!h.app.wireless_enhancement.status().enabled,"兼容包停用时不能开启增强");

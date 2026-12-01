@@ -1,4 +1,4 @@
-use super::{Process, Reading, Volume, LIST_LEN};
+use super::{Metric, Process, Reading, Volume, LIST_LEN};
 use ::windows::core::{w, PCWSTR};
 use ::windows::Wdk::Graphics::Direct3D::*;
 use ::windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
@@ -21,7 +21,10 @@ use ::windows::Win32::{
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+mod cpu_native;
 mod cpu_temperature;
+pub(crate) use cpu_native::start_cpu_probe;
+mod gpu_power;
 
 type Interfaces = HashMap<u64, [u64; 2]>;
 
@@ -34,6 +37,7 @@ pub(super) struct Sampler {
     disk: Option<Counters>,
     gpu: Option<Gpu>,
     gpu_retry: Option<Instant>,
+    native_gpu_demand: cpu_native::GpuDemand,
     /// 上一次的程序处理器时间（按进程号和创建时间区分），只在展开页打开时保留。
     processes: Option<(Instant, HashMap<(usize, i64), (i64, u64)>)>,
     process_buffer: Vec<u64>,
@@ -43,15 +47,26 @@ pub(super) struct Sampler {
 }
 
 impl Sampler {
+    #[cfg(test)]
     pub fn read(&mut self, now: Instant, detail: bool, temperature: bool) -> Reading {
+        self.read_requested(now, detail, temperature, 0)
+    }
+
+    pub fn read_requested(&mut self, now: Instant, detail: bool, temperature: bool, power: u16) -> Reading {
+        let cpu_power = detail || power & Metric::CpuPower.bit() != 0;
+        let gpu_power = detail || power & Metric::GpuPower.bit() != 0;
         let mut r = Reading::default();
         let times = cpu_times();
         // 按时间统计，与任务管理器「进程」页的 CPU 总值一致。「% Processor Utility」按频率折算，
         // 在大小核处理器上实测约高一倍（任务管理器 12.5%、按时间 13.7%、Utility 27.7%），不采用。
         r.cpu = self.cpu.zip(times).and_then(|(prev, cur)| cpu_load(prev, cur));
+        let native = cpu_native::read();
+        r.native_sensor_active = native.2;
         if temperature {
-            r.cpu_temp = cpu_temperature::read();
+            r.cpu_package_temp = native.0.is_some();
+            r.cpu_temp = native.0.or_else(cpu_temperature::read);
         }
+        if cpu_power { r.cpu_watts = native.1.or_else(cpu_temperature::read_power); }
         self.cpu = times;
         // 逐核读数很便宜，常驻的「核心点阵」也要用，所以一直采。
         let cores = core_times();
@@ -72,8 +87,9 @@ impl Sampler {
             self.gpu = Gpu::open();
             self.gpu_retry = Some(now + Duration::from_secs(30));
         }
+        self.native_gpu_demand.set(gpu_power && self.gpu.as_ref().is_some_and(|gpu| gpu.native_vendor.is_some()));
         if let Some(gpu) = &mut self.gpu {
-            if !gpu.read(now, &mut r, temperature) {
+            if !gpu.read(now, &mut r, temperature, gpu_power) {
                 self.gpu = None;
             }
         }
@@ -522,6 +538,113 @@ fn engine_counter_luids() -> Option<std::collections::HashSet<String>> {
     (!luids.is_empty()).then_some(luids)
 }
 
+/// 任务管理器同源的 GPU 引擎占用：「GPU Engine(*)\Utilization Percentage」按进程列出每个引擎的占用，
+/// 同一引擎各进程相加，再取最忙的引擎作为总占用。部分电脑（如开了硬件加速 GPU 计划）上
+/// D3DKMT 节点运行时间不再累加，只靠它会一直读成 0%（#400），所以这里是主数据源。
+struct EngineCounter {
+    query: isize,
+    counter: isize,
+    luid: String,
+    buffer: Vec<u64>,
+}
+impl EngineCounter {
+    fn open(luid: LUID) -> Option<Self> {
+        let mut c = Self { query: 0, counter: 0, luid: luid_key(luid), buffer: Vec::new() };
+        if unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut c.query) } != 0 {
+            return None;
+        }
+        if unsafe { PdhAddEnglishCounterW(c.query, w!("\\GPU Engine(*)\\Utilization Percentage"), 0, &mut c.counter) } != 0 {
+            return None;
+        }
+        // 占用率是差值计数器，先采一次打底，下一次才有数。
+        unsafe { PdhCollectQueryData(c.query) };
+        Some(c)
+    }
+    /// 每个实例名和占用值。
+    fn samples(&mut self) -> Option<Vec<(String, f64)>> {
+        if unsafe { PdhCollectQueryData(self.query) } != 0 {
+            return None;
+        }
+        let (mut bytes, mut count) = (0u32, 0u32);
+        let status = unsafe { PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, None) };
+        if status != PDH_MORE_DATA || bytes == 0 {
+            return None;
+        }
+        self.buffer.resize((bytes as usize).div_ceil(8), 0);
+        let items = self.buffer.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+        if unsafe { PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, Some(items)) } != 0 {
+            return None;
+        }
+        let items = unsafe { std::slice::from_raw_parts(items, count as usize) };
+        Some(
+            items
+                .iter()
+                .filter(|i| i.FmtValue.CStatus <= 1)
+                .filter_map(|i| Some((unsafe { i.szName.to_string() }.ok()?, unsafe { i.FmtValue.Anonymous.doubleValue })))
+                .collect(),
+        )
+    }
+    fn read(&mut self) -> Option<(f32, Vec<(&'static str, f32)>)> {
+        let samples = self.samples()?;
+        engine_loads(samples.iter().map(|(n, v)| (n.as_str(), *v)), &self.luid)
+    }
+}
+impl Drop for EngineCounter {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            unsafe { PdhCloseQuery(self.query) };
+        }
+    }
+}
+
+/// 计数器实例名里的引擎类别，按任务管理器的分法起中文名；不常见的类别不单独列出。
+fn engine_kind(engtype: &str) -> Option<&'static str> {
+    match engtype {
+        "3d" => Some("3D"),
+        "videodecode" => Some("视频解码"),
+        "videoencode" => Some("视频编码"),
+        "videoprocessing" => Some("视频处理"),
+        "copy" => Some("复制"),
+        t if t.starts_with("compute") => Some("计算"),
+        _ => None,
+    }
+}
+
+/// 把「pid_…_luid_…_phys_0_eng_0_engtype_3D」这样的实例按引擎汇总：同一引擎各进程相加，
+/// 总占用取最忙的引擎，同类引擎取最忙的一个，按引擎编号排。这块显卡没有任何实例时返回 None。
+fn engine_loads<'a>(samples: impl Iterator<Item = (&'a str, f64)>, luid: &str) -> Option<(f32, Vec<(&'static str, f32)>)> {
+    let mut engines: std::collections::BTreeMap<(u32, u32), (String, f64)> = Default::default();
+    for (name, value) in samples {
+        let name = name.to_ascii_lowercase();
+        let Some(rest) = name.find(luid).map(|i| &name[i + luid.len()..]) else { continue };
+        let mut parts = rest.trim_start_matches('_').split('_');
+        let (Some("phys"), Some(phys), Some("eng"), Some(eng), Some("engtype")) = (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(phys), Ok(eng)) = (phys.parse(), eng.parse()) else { continue };
+        let engtype = parts.collect::<Vec<_>>().join("_");
+        let entry = engines.entry((phys, eng)).or_insert_with(|| (engtype, 0.));
+        if value.is_finite() && value > 0. {
+            entry.1 += value;
+        }
+    }
+    if engines.is_empty() {
+        return None;
+    }
+    let mut kinds: Vec<(&'static str, f32)> = Vec::new();
+    let mut total = 0f32;
+    for (engtype, load) in engines.values() {
+        let load = load.clamp(0., 100.) as f32;
+        total = total.max(load);
+        let Some(kind) = engine_kind(engtype) else { continue };
+        match kinds.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, v)) => *v = v.max(load),
+            None => kinds.push((kind, load)),
+        }
+    }
+    Some((total, kinds))
+}
+
 /// 选性能页显卡时比较的条件。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct GpuCandidate {
@@ -564,6 +687,10 @@ struct Gpu {
     engines: Vec<Option<&'static str>>,
     name: String,
     previous: Option<(Instant, Vec<i64>)>,
+    /// 任务管理器同源的引擎计数器，读得到时以它为准（#400）。
+    counter: Option<EngineCounter>,
+    power: Option<gpu_power::NvidiaPower>,
+    native_vendor: Option<(u32, u32)>,
 }
 
 impl Gpu {
@@ -605,6 +732,11 @@ impl Gpu {
             engines: Vec::new(),
             name,
             previous: None,
+            counter: EngineCounter::open(desc.AdapterLuid),
+            power: None,
+            native_vendor: (matches!(desc.VendorId, 0x1002 | 0x8086)
+                && adapters.iter().filter(|(d, _)| d.VendorId == desc.VendorId).count() == 1)
+                .then_some((desc.VendorId, desc.DeviceId)),
         };
         let info = unsafe { gpu.stat(D3DKMT_QUERYSTATISTICS_ADAPTER, 0)?.AdapterInformation };
         gpu.nodes = info.NodeCount;
@@ -616,6 +748,11 @@ impl Gpu {
         if unsafe { D3DKMTOpenAdapterFromLuid(&mut open) }.is_ok() {
             gpu.handle = Some(open.hAdapter);
             gpu.engines = (0..gpu.nodes).map(|i| gpu.engine(i)).collect();
+            if desc.VendorId == 0x10de && gpu.capacity != 0
+                && adapters.iter().filter(|(d, _)| d.VendorId == 0x10de).count() == 1
+            {
+                gpu.power = adapter_pci_address(open.hAdapter).and_then(gpu_power::NvidiaPower::new);
+            }
         }
         Some(gpu)
     }
@@ -645,7 +782,7 @@ impl Gpu {
     fn stat(&self, kind: D3DKMT_QUERYSTATISTICS_TYPE, index: u32) -> Option<D3DKMT_QUERYSTATISTICS_RESULT> {
         query_stat(self.luid, kind, index)
     }
-    fn read(&mut self, now: Instant, r: &mut Reading, temperature: bool) -> bool {
+    fn read(&mut self, now: Instant, r: &mut Reading, temperature: bool, gpu_power: bool) -> bool {
         let times: Option<Vec<_>> = (0..self.nodes)
             .map(|i| {
                 Some(unsafe {
@@ -679,6 +816,18 @@ impl Gpu {
             }
         }
         self.previous = Some((now, times));
+        if let Some((total, kinds)) = self.counter.as_mut().and_then(EngineCounter::read) {
+            r.gpu = Some(total);
+            r.gpu_engines = kinds;
+        }
+        if let Some(power) = &mut self.power {
+            r.gpu_watts = power.poll(now, gpu_power && r.gpu.is_some_and(|load| load >= 1.));
+        } else if gpu_power {
+            if let Some((watts, kind)) = self.native_vendor.and_then(|(vendor, device)| cpu_native::read_gpu(vendor, device)) {
+                r.gpu_watts = Some(watts);
+                r.gpu_power_kind = Some(kind);
+            }
+        }
         r.gpu_name = self.name.clone();
         if self.capacity > 0 {
             let used = (0..self.segments)
@@ -714,6 +863,18 @@ impl Gpu {
         true
     }
 }
+fn adapter_pci_address(handle: u32) -> Option<[u32; 3]> {
+    let mut address = D3DKMT_ADAPTERADDRESS::default();
+    let mut query = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: handle,
+        Type: KMTQAITYPE_ADAPTERADDRESS,
+        pPrivateDriverData: (&raw mut address).cast(),
+        PrivateDriverDataSize: size_of_val(&address) as u32,
+    };
+    unsafe { D3DKMTQueryAdapterInfo(&mut query) }.is_ok()
+        .then_some([address.BusNumber, address.DeviceNumber, address.FunctionNumber])
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         if let Some(h) = self.handle {
@@ -736,6 +897,41 @@ mod tests {
         assert_eq!(cores, vec![50., 0.]);
         assert_eq!(kernel, Some(15.));
     }
+    #[test]
+    fn engine_counters_sum_processes_per_engine_like_the_task_manager() {
+        let luid = "luid_0x00000000_0x00010375";
+        let samples = [
+            ("pid_100_luid_0x00000000_0x00010375_phys_0_eng_0_engtype_3D", 50.),
+            ("pid_200_luid_0x00000000_0x00010375_phys_0_eng_0_engtype_3D", 31.),
+            ("pid_200_luid_0x00000000_0x00010375_phys_0_eng_1_engtype_VideoDecode", 10.5),
+            ("pid_300_luid_0x00000000_0x00010375_phys_0_eng_2_engtype_Copy", 2.),
+            ("pid_300_luid_0x00000000_0x00010375_phys_0_eng_5_engtype_Compute_0", 0.),
+            ("pid_300_luid_0x00000000_0x00010375_phys_0_eng_6_engtype_Security", 0.),
+            // 其他显卡（副本或核显）的实例不算。
+            ("pid_100_luid_0x00000000_0x0001c4b0_phys_0_eng_0_engtype_3D", 99.),
+        ];
+        let (total, kinds) = engine_loads(samples.into_iter(), luid).unwrap();
+        assert_eq!(total, 81.);
+        assert_eq!(kinds, vec![("3D", 81.), ("视频解码", 10.5), ("复制", 2.), ("计算", 0.)]);
+        // 空闲时有实例就是 0%；这块显卡完全没有实例时交给 D3DKMT。
+        let idle = [("pid_1_luid_0x00000000_0x00010375_phys_0_eng_0_engtype_3D", 0.)];
+        assert_eq!(engine_loads(idle.into_iter(), luid).map(|r| r.0), Some(0.));
+        assert_eq!(engine_loads(samples[6..].iter().copied(), luid), None);
+    }
+
+    #[test]
+    #[ignore = "读本机真实计数器，手动运行"]
+    fn engine_counter_reads_live_gpu_load() {
+        let gpu = Gpu::open().expect("gpu");
+        let mut counter = EngineCounter::open(gpu.luid).expect("counter");
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_secs(1));
+            let t = Instant::now();
+            let r = counter.read();
+            println!("{:?} 用时 {:?}", r, t.elapsed());
+        }
+    }
+
     #[test]
     fn duplicate_adapters_pick_the_one_with_engine_statistics() {
         let card = |dedicated: u64, active: bool, outputs: bool| GpuCandidate { dedicated, counters: true, active, outputs };

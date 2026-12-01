@@ -92,7 +92,7 @@ struct Shell {
     #[cfg(windows)]
     tray: Option<daozai::tray::Tray>,
     #[cfg(windows)]
-    autostart: bool,
+    autostart: (daozai::model::AutostartState, PollClock),
     /// v0.5.4：蓝牙音频设备（后台线程推送）与音量回声的静默窗口。
     #[cfg(windows)]
     bt_rx: Option<daozai::bt::Service>,
@@ -291,12 +291,9 @@ impl Shell {
         let media_enabled=smtc::spawn_poller(media.clone(),cc.egui_ctx.clone());
         media_enabled.store(app.settings.visible_pages[0],std::sync::atomic::Ordering::Relaxed);
         #[cfg(windows)]
-        let autostart = daozai::tray::autostart_enabled();
-        #[cfg(windows)]
         let tray = if profiling_island(){None}else{app.start_tray(daozai::tray::State {
             pet: app.settings.pet,
             minimal: app.settings.minimal,
-            autostart,
         })};
         diagnostics::startup("初始化通知监听");
         #[cfg(windows)]
@@ -423,7 +420,7 @@ impl Shell {
             #[cfg(windows)]
             tray,
             #[cfg(windows)]
-            autostart,
+            autostart: Default::default(),
             #[cfg(windows)]
             bt_rx: None,
             bt: Vec::new(),
@@ -457,21 +454,37 @@ impl Shell {
                     self.app.set_minimal(!self.app.settings.minimal);
                     self.app.say(if self.app.settings.minimal { daozai::tr!("极简刘海已打开", "Minimal notch enabled") } else { daozai::tr!("极简刘海已关闭", "Minimal notch disabled") });
                 }
-                Event::ToggleAutostart => {
-                    let want = !self.autostart;
-                    match tray::set_autostart(want) {
-                        Ok(()) => {
-                            self.autostart = want;
-                            self.app.say(if want { daozai::tr!("已设为开机启动", "Starts with Windows") } else { daozai::tr!("已取消开机启动", "Launch at startup disabled") });
-                        }
-                        Err(e) => self.app.say(e),
-                    }
-                }
+                Event::SetAutostart(on) => self.set_autostart(on),
             }
         }
         if let Some(t) = &self.tray {
-            t.sync(tray::State { pet: self.app.settings.pet, minimal: self.app.settings.minimal, autostart: self.autostart });
+            t.sync(tray::State { pet: self.app.settings.pet, minimal: self.app.settings.minimal });
         }
+    }
+
+    #[cfg(windows)]
+    fn set_autostart(&mut self, on: bool) {
+        use daozai::model::AutostartState;
+        let result = daozai::tray::set_autostart(on);
+        let status = daozai::tray::autostart_status();
+        self.autostart = (status, PollClock::now());
+        if let Err(error) = result {
+            self.app.say(error);
+            return;
+        }
+        let message = match (on, status) {
+            (true, AutostartState::DisabledByWindows) => {
+                if open_path(std::path::Path::new("ms-settings:startupapps")).is_ok() {
+                    daozai::tr!("请在 Windows「启动应用」中启用岛仔", "Enable Daozai in Windows Startup apps")
+                } else {
+                    daozai::tr!("请在任务管理器的「启动应用」中启用岛仔", "Enable Daozai in Task Manager's Startup apps")
+                }
+            }
+            (true, AutostartState::On) => daozai::tr!("已设为开机启动", "Starts with Windows"),
+            (false, AutostartState::Off) => daozai::tr!("已取消开机启动", "Launch at startup disabled"),
+            _ => daozai::tr!("无法确认开机启动状态", "Could not verify startup status"),
+        };
+        self.app.say(message);
     }
 
     #[cfg(windows)]
@@ -1011,12 +1024,13 @@ impl eframe::App for Shell {
                     }),
                     i.events.iter().any(|e|!matches!(e,egui::Event::Screenshot{..})),
                 ));
-                let changed = shot.as_ref().is_some_and(|(image, region)| {
+                let result = shot.as_ref().and_then(|(image, region)| {
                     let start = Instant::now();
-                    let changed = native.present_readback(image.size, image.as_raw(), *region);
-                    readback_trace = (image.size, start.elapsed(), changed);
-                    changed
+                    let result = native.present_readback(image.size, image.as_raw(), *region);
+                    readback_trace = (image.size, start.elapsed(), result == Some(true));
+                    result
                 });
+                let retry_full = shot.is_some() && result.is_none();
                 let startup_capture=(!self.hidden && native.waiting_for_first_layered_frame())
                     .then(||self.frame_at+Duration::from_secs_f64(1.0/60.0));
                 // 若首张截图没产生回调，也继续尝试，直到正常交接或走轮廓回退。
@@ -1027,7 +1041,7 @@ impl eframe::App for Shell {
                     self.layered_capture_bounds = egui::Rect::NOTHING;
                 }
                 let interactive=other_input || capture_transition || startup_capture.is_some();
-                if shot.is_none() || changed || interactive {
+                if result != Some(false) || interactive {
                     // 输入结束后，短暂的切换过渡仍需逐帧交付。
                     let now=Instant::now();
                     match daozai::layered::readback_delay(self.readback_at,now,interactive,out.repaint_after) {
@@ -1036,7 +1050,7 @@ impl eframe::App for Shell {
                             let data=if let Some(deadline)=startup_capture {
                                 egui::UserData::new(eframe::InteractiveCapture { deadline, region: None })
                             } else if capture_transition && self.app.render_compat_running {
-                                let region = native.layered_readback_surface().and_then(|surface| {
+                                let region = native.layered_readback_surface().filter(|_| !retry_full).and_then(|surface| {
                                     self.layered_capture_bounds = self.layered_capture_bounds.union(ctx.paint_bounds()).union(out.region);
                                     daozai::layered::readback_region(surface, self.layered_capture_bounds, ctx.pixels_per_point())
                                 });
@@ -1208,8 +1222,9 @@ impl eframe::App for Shell {
                     }else{self.app.say(daozai::tr!("请稍后再刷新", "Try refreshing again shortly"));}
                 },
                 Cmd::QuotaConnected=>{self.quota_sig=None;},
-                Cmd::ToggleAutostart=>{
-                    #[cfg(windows)] {let want=!self.autostart;match daozai::tray::set_autostart(want){Ok(())=>self.autostart=want,Err(e)=>self.app.say(e)}}
+                Cmd::SetAutostart(on)=>{
+                    #[cfg(windows)] self.set_autostart(on);
+                    #[cfg(not(windows))] let _=on;
                 },
                 Cmd::SetVolume(v)=>{
                     #[cfg(windows)] daozai::system::set_volume(v);
@@ -1257,8 +1272,19 @@ impl eframe::App for Shell {
         }
 
 
-        #[cfg(windows)] let autostart = self.autostart;
-        #[cfg(not(windows))] let autostart = false;
+        #[cfg(windows)]
+        let autostart = {
+            if self.app.settings_open {
+                if self.autostart.1.ready(Duration::from_secs(1)) {
+                    self.autostart = (daozai::tray::autostart_status(), PollClock::now());
+                }
+                ctx.request_repaint_after(Duration::from_secs(1));
+            } else {
+                self.autostart.1 = PollClock::default();
+            }
+            self.autostart.0
+        };
+        #[cfg(not(windows))] let autostart = daozai::model::AutostartState::Off;
         let settings_start=Instant::now();
         self.app.settings_ui(ctx, autostart);
         let settings_cost=settings_start.elapsed();
@@ -1342,8 +1368,8 @@ fn messenger_foreground_sources(pending:&[app::Unread],changed:bool,poll_due:boo
     let mut sources=Vec::new();
     if changed || poll_due{
         for unread in pending{
-            // 办公窗口的前台事件可能早于最小化状态的恢复，同一窗口恢复后无需再次换前台。
-            if !changed && (unread.pid==0 || !app::Messenger::OFFICE.contains(&unread.source)){continue;}
+            // 任务栏窗口切到前台时可能仍在最小化，定期复查已知账号，覆盖同一窗口恢复的情况。
+            if !changed && (unread.pid==0 || unread.source.adapter().capture!=messenger::Capture::Taskbar){continue;}
             if !sources.contains(&unread.source){sources.push(unread.source);}
         }
     }
@@ -1356,15 +1382,16 @@ mod messenger_foreground_tests {
     use app::{Messenger,Unread};
 
     #[test]
-    fn a_restored_office_window_gets_rechecked_without_another_foreground_event(){
+    fn restored_taskbar_clients_get_rechecked_without_another_foreground_event(){
         let pending=[
             Unread{source:Messenger::Feishu,pid:21,window:42},
             Unread::of(Messenger::DingTalk),
             Unread{source:Messenger::Wechat,pid:22,window:43},
+            Unread{source:Messenger::Qq,pid:23,window:44},
         ];
-        assert_eq!(messenger_foreground_sources(&pending,true,false),[Messenger::Feishu,Messenger::DingTalk,Messenger::Wechat]);
+        assert_eq!(messenger_foreground_sources(&pending,true,false),[Messenger::Feishu,Messenger::DingTalk,Messenger::Wechat,Messenger::Qq]);
         assert!(messenger_foreground_sources(&pending,false,false).is_empty());
-        assert_eq!(messenger_foreground_sources(&pending,false,true),[Messenger::Feishu]);
+        assert_eq!(messenger_foreground_sources(&pending,false,true),[Messenger::Feishu,Messenger::Wechat]);
     }
 }
 

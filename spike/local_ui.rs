@@ -445,7 +445,7 @@ fn plugin_switch_sized(ui: &mut egui::Ui, id: &str, on: bool, label: &str, size:
     response.on_hover_text(label).clicked()
 }
 
-fn plugin_setting_switch_row(
+pub(crate) fn plugin_setting_switch_row(
     ui: &mut egui::Ui,
     id: &str,
     title: &str,
@@ -553,13 +553,6 @@ fn option_card(ui: &mut egui::Ui, title: &str, detail: &str, danger: bool) -> bo
 enum PluginPage {
     Market(MarketView),
     Mine,
-}
-
-#[cfg(windows)]
-fn last_market_view(ui: &egui::Ui) -> MarketView {
-    ui.data(|data| data.get_temp::<MarketView>(egui::Id::new("settings-plugins-market-view")))
-        .filter(|view| view.is_read_only())
-        .unwrap_or(MarketView::Online)
 }
 
 /// 「开发者工具」入口：代码图标加正常字色，悬停变紫并出现下划线，一看就能点。
@@ -819,6 +812,17 @@ impl LocalPlugins {
         let mut enhancement_toggle = false;
         let mut enhancement_update = false;
         let component = enhancement.status();
+        if component.busy {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let enhancement_title = match component.verified_install {
+            Some(Some([major, minor, patch])) => crate::tr!(
+                "电量增强 · v{}.{}.{}", "Battery reporting · v{}.{}.{}"; major, minor, patch
+            ),
+            Some(None) => crate::tr!("电量增强 · 版本未知", "Battery reporting · Version unknown").to_owned(),
+            None if component.busy => crate::tr!("电量增强 · 正在准备", "Battery reporting · Preparing").to_owned(),
+            None => crate::tr!("电量增强 · 未安装", "Battery reporting · Not installed").to_owned(),
+        };
         let can_start = enabled && wireless_on;
 
         crate::extras::settings_label(ui, crate::tr!("设备兼容", "Device compatibility"));
@@ -828,7 +832,7 @@ impl LocalPlugins {
             );
             ui.add_enabled_ui(can_start, |ui| {
                 enhancement_toggle = plugin_setting_switch_row(
-                    ui, "wireless-battery-component", crate::tr!("电量增强", "Battery reporting"),
+                    ui, "wireless-battery-component", &enhancement_title,
                     crate::tr!("自动读取已连接的 AirPods 和兼容接收器电量", "Automatically read battery levels for connected AirPods and compatible receivers"),
                     can_start && component.enabled, true,
                 );
@@ -1009,6 +1013,51 @@ impl LocalPlugins {
     }
 
     #[cfg(windows)]
+    pub(crate) fn sidebar_market_listings(&mut self, ui: &egui::Ui, response: &egui::Response) -> bool {
+        let entries: Vec<_> = self.unread_market_listings().collect();
+        if entries.is_empty() {
+            return false;
+        }
+
+        let row = response.rect;
+        let painter = ui.painter();
+        let purple = color(ui.ctx(), Color32::from_rgb(181, 151, 249), Color32::from_rgb(110, 82, 168));
+        let text = color(ui.ctx(), Color32::from_rgb(220, 203, 255), Color32::from_rgb(91, 69, 141));
+        let galley = painter.layout_no_wrap(
+            crate::tr!("上新", "New").to_owned(), egui::FontId::proportional(11.0), text,
+        );
+        let position = row.right_center() - egui::vec2(8.0 + galley.size().x, galley.size().y / 2.0);
+        painter.circle_filled(egui::pos2(position.x - 6.0, row.center().y), 2.5, purple);
+        painter.galley(position, galley, text);
+
+        if response.clicked() {
+            market_browse_ui::open_new_listings(ui, entries.iter().map(|entry| entry.id.clone()).collect());
+            ui.data_mut(|data| data.insert_temp(
+                egui::Id::new("settings-plugins-market"), PluginPage::Market(MarketView::Online),
+            ));
+            self.mark_market_listings_read();
+            ui.ctx().request_repaint();
+            return true;
+        }
+
+        response.clone().on_hover_ui(|ui| {
+            ui.set_max_width(280.0);
+            ui.strong(crate::tr!("插件上新", "New plugins"));
+            for entry in entries.iter().take(5) {
+                let name = &entry.name;
+                let author = &entry.author;
+                ui.label(crate::tr!("{name} · 作者 {author}", "{name} · by {author}";));
+            }
+            if entries.len() > 5 {
+                let remaining = entries.len() - 5;
+                settings_hint(ui, &crate::tr!("另有 {remaining} 款", "{remaining} more";));
+            }
+            settings_hint(ui, crate::tr!("点击查看上新", "Click to see new plugins"));
+        });
+        false
+    }
+
+    #[cfg(windows)]
     pub(crate) fn settings_scroll_id(&self, ui: &egui::Ui) -> egui::Id {
         let page = self.current_page(ui, self.visible_ids().is_empty());
         egui::Id::new(("settings-plugin-list-scroll", page))
@@ -1065,7 +1114,7 @@ impl LocalPlugins {
             ) {
                 market_browse_ui::close_detail(ui);
                 let page = if index == 0 {
-                    let view = last_market_view(ui);
+                    let view = MarketView::Online;
                     forget_covers(ui);
                     if let Err(error) = self.load_market_view(view, true) {
                         self.notice = error.to_string();
@@ -1118,7 +1167,6 @@ impl LocalPlugins {
         }
         #[cfg(windows)]
         if let PluginPage::Market(view) = page {
-            ui.data_mut(|data| data.insert_temp(egui::Id::new("settings-plugins-market-view"), view));
             match self.market(ui, view) {
                 market_browse_ui::MarketNav::Stay => {}
                 market_browse_ui::MarketNav::Mine => {
@@ -1128,11 +1176,6 @@ impl LocalPlugins {
                 market_browse_ui::MarketNav::Source(view) => {
                     forget_covers(ui);
                     self.notice.clear();
-                    if view.is_read_only() {
-                        if let Err(error) = self.load_market_view(view, true) {
-                            self.notice = error.to_string();
-                        }
-                    }
                     ui.data_mut(|data| data.insert_temp(page_id, PluginPage::Market(view)));
                     ui.ctx().request_repaint();
                 }
@@ -1154,7 +1197,7 @@ impl LocalPlugins {
                 settings_hint(ui, crate::tr!("装好后可以在这里管理。", "Installed plugins appear here."));
                 #[cfg(windows)]
                 if ui.add(market_button(ui, crate::tr!("去插件集市", "Browse plugins"))).clicked() {
-                    let view = last_market_view(ui);
+                    let view = MarketView::Online;
                     ui.data_mut(|data| data.insert_temp(page_id, PluginPage::Market(view)));
                 }
             });

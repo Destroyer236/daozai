@@ -220,7 +220,7 @@ pub enum Cmd {
     RequestNotifications,
     RequestQqNotifications,
     DisconnectNotifications,
-    ToggleAutostart,
+    SetAutostart(bool),
     AddFiles,
     DragFile(PathBuf),
     QuotaRefresh,
@@ -982,6 +982,8 @@ pub struct App {
     pub(crate) ly_worker: Option<std::thread::JoinHandle<()>>,
     pub(crate) show_lyrics: bool,
     island_lyric_layout: Option<std::sync::Arc<egui::Galley>>,
+    #[cfg(feature="sdk-js")]
+    island_lyric_style_map: Vec<(usize,bool)>,
     media_anchor: (String, f64, f64, bool),
     pub(crate) media: NowPlaying,
     pub(crate) music_artwork: Option<(std::sync::Arc<egui::ColorImage>,egui::TextureHandle)>,
@@ -1243,6 +1245,8 @@ impl App {
             ly_worker: None,
             show_lyrics: initial_lyrics,
             island_lyric_layout: None,
+            #[cfg(feature="sdk-js")]
+            island_lyric_style_map: Vec::new(),
             media_anchor: (String::new(), 0.0, 0.0, false),
             media: NowPlaying::default(),
             music_artwork: None,
@@ -2172,7 +2176,7 @@ impl App {
     pub(crate) fn go(&mut self, page: usize, dir: f32) {
         if page == self.page || !self.module_on(page) { return; }
         #[cfg(feature="sdk-js")]
-        self.plugins.cancel_browser_link();
+        self.plugins.clear_island_prompts();
         if self.drag_departing {
             self.drag_departing=false;
             self.drag_saved=None;
@@ -2266,6 +2270,8 @@ impl App {
     }
 
     fn update_island_lyric_layout(&mut self,ctx:&egui::Context) {
+        #[cfg(feature="sdk-js")]
+        self.island_lyric_style_map.clear();
         if !self.island_lyrics_active(){self.island_lyric_layout=None;return;}
         let current=self.island_lyric();
         let limited=self.music_lyrics_limited();
@@ -2288,6 +2294,40 @@ impl App {
             if title {job.wrap.max_rows=1;}
             ctx.fonts(|fonts|fonts.layout_job(job))
         };
+        #[cfg(feature="sdk-js")]
+        if let Some((index,_))=current.filter(|_|text.len()<=crate::lyrics_style::STYLED_TEXT_LIMIT && self.settings.island_lyric_style && self.plugins.lyrics_surface(true).is_some()) {
+            let font=theme::font(11.0,W::Semibold);
+            let max=LYRIC_BAR_W-80.0;
+            let (mut job,mut map)=crate::lyrics_style::job(text,font.clone(),ink,max,|s|
+                ctx.fonts(|fonts|fonts.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x));
+            job.halign=egui::Align::Center;
+            job.wrap.break_anywhere=true;
+            let mut galley=ctx.fonts(|fonts|fonts.layout_job(job));
+            if galley.rows.len()>1 {
+                let lyrics=self.ly.lyrics.as_ref().unwrap();
+                let line=&lyrics.lines[index];
+                let end=lyrics.line_end(index,self.media.duration as f32);
+                let progress=if end>line.t {((self.lyric_position()-line.t)/(end-line.t)).clamp(0.0,1.0)}else{0.0};
+                let total=galley.rows.iter().map(|row|row.glyphs.len()).sum::<usize>();
+                let mut count=0;
+                let row=galley.rows.iter().find(|row|{count+=row.glyphs.len();progress*(total as f32)<count as f32}).unwrap_or(galley.rows.last().unwrap());
+                let mut single=egui::text::LayoutJob::default();
+                single.halign=egui::Align::Center;
+                let format=egui::TextFormat::simple(font,ink);
+                let mut new_map=Vec::new();
+                for glyph in &row.glyphs {
+                    if let Some(&source)=map.get(glyph.section_index as usize) {
+                        single.append(glyph.chr.encode_utf8(&mut [0;4]),0.0,format.clone());
+                        new_map.push(source);
+                    }
+                }
+                map=new_map;
+                galley=ctx.fonts(|fonts|fonts.layout_job(single));
+            }
+            self.island_lyric_style_map=map;
+            self.island_lyric_layout=Some(galley);
+            return;
+        }
         let mut galley=layout(text.to_owned());
         if let Some((index,_))=current.filter(|_|galley.rows.len()>1) {
             let lyrics=self.ly.lyrics.as_ref().unwrap();
@@ -2399,6 +2439,11 @@ impl App {
         self.page_content_height() + if self.page_shortcuts_enabled() { PAGE_SHORTCUT_ROW_H } else { 0.0 }
     }
 
+    #[cfg(feature="sdk-js")]
+    fn plugin_page_has_native_dots(&self) -> bool {
+        !self.page_shortcuts_enabled() && self.navigation_pages().nth(1).is_some()
+    }
+
     fn page_content_height(&self)->f32 {
         #[cfg(feature="sdk-js")]
         {
@@ -2409,7 +2454,7 @@ impl App {
                     return crate::codex_live_ui::PAGE_HEIGHT;
                 }
                 let height=page.map_or(
-                    crate::plugin_status_ui::STATUS_PAGE_H, |(id,_)|self.plugins.status_height(id),
+                    crate::plugin_status_ui::STATUS_PAGE_H, |(id,_)|self.plugins.status_height(id, self.plugin_page_has_native_dots()),
                 );
                 #[cfg(windows)]
                 let height = height + page.map_or(0.0, |(id, _)| {
@@ -2507,13 +2552,15 @@ impl App {
         self.resident_power=(env.battery,env.charging);
         let mut layout=Layout::new(self.settings.show_battery&&env.battery.is_some(),self.quota_bar_indices().len(),self.media.is_music()&&!bell,self.pomo.running,bell,self.pet_enabled(),self.weather_pill().is_some());
         let performance_bar=self.performance_on_bar();
+        let performance_requested=self.performance_bar_enabled() && self.settings.performance_bar==crate::performance::BarStyle::Custom;
         let performance_visible=!env.fullscreen_hidden && !env.screen_locked &&
-            (if self.open {self.page==PERFORMANCE_PAGE} else {performance_bar && self.notice.is_none() && !self.island_lyrics_active()});
+            (if self.open {self.page==PERFORMANCE_PAGE} else {(performance_bar || performance_requested) && self.notice.is_none() && !self.island_lyrics_active()});
         let performance_detail=performance_visible && self.open && self.page==PERFORMANCE_PAGE;
-        self.performance.tick(self.module_on(PERFORMANCE_PAGE),performance_visible,performance_detail,self.settings.performance_temperature,&ctx);
+        let resident_power=if performance_requested && performance_visible && !self.open { self.settings.performance_visible_metrics() & crate::performance::Metric::POWER_MASK } else {0};
+        self.performance.tick_requested(self.module_on(PERFORMANCE_PAGE),performance_visible,performance_detail,self.settings.performance_temperature,resident_power,&ctx);
         // 鼠标移开收起再移回来，接着看刚才的详情；切到别的页面才回到设置里的起始页。
         if self.page!=PERFORMANCE_PAGE {self.performance.view=None;}
-        if performance_bar {layout.add_performance(self.settings.performance_bar.width(self.settings.performance_visible_metrics(),&self.settings.performance_metric_order));}
+        if self.performance_on_bar() {layout.add_performance(self.settings.performance_bar.width(self.live_performance_metrics(),&self.settings.performance_metric_order));}
         for (position,extra) in self.quota_balance_layout(&ctx){layout.balance_tail(position,extra);}
         let resident_day=if self.settings.resident_date==model::ResidentDate::Off {None}else{
             chrono::NaiveDate::parse_from_str(&env.today,"%Y-%m-%d").ok()
@@ -2690,7 +2737,11 @@ impl App {
                 self.cancel_edit();
             }
         }
-        if !plugin_notice_detail && (!self.is_editing() || self.todo_choosing) && page_hover && self.open && self.reveal > 0.95 {
+        #[cfg(feature="sdk-js")]
+        let island_prompt_pending = self.plugins.island_prompt_pending();
+        #[cfg(not(feature="sdk-js"))]
+        let island_prompt_pending = false;
+        if !island_prompt_pending && !plugin_notice_detail && (!self.is_editing() || self.todo_choosing) && page_hover && self.open && self.reveal > 0.95 {
             let (scroll, left, right, esc) = ctx.input(|i| (i.raw_scroll_delta.y, i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::Escape)));
             if esc { self.hover_lock = true; }
             if (left || right) && !self.todo_choosing {
@@ -2767,7 +2818,14 @@ impl App {
             && (self.compact_notices() || self.notice.is_none() || self.open);
         let want = plugin_notice_detail || self.hold_open || hover_wants_open || self.open && on_notice || (self.open && self.t<self.forced_open_until) || self.drag_hot || plugin_drop_hovered || volume_dragging || (self.is_editing() && self.open);
         #[cfg(feature="sdk-js")]
-        let want = want || self.plugin_keyboard.is_some() && self.open;
+        let want = {
+            if env.screen_locked || env.fullscreen_hidden || self.status_values_blocked(env) || plugin_notice_detail {
+                self.plugins.clear_island_prompts();
+            } else {
+                self.plugins.expire_island_prompts();
+            }
+            want || self.open && (self.plugin_keyboard.is_some() || self.plugins.island_prompt_pending())
+        };
         let was_open = self.open;
         self.morph(want, inside, env.t, dt);
         // 长条收窄后仍认原来的悬停位置，实际点击和滚轮继续按展开面板命中。
@@ -4000,7 +4058,18 @@ impl App {
             let shown=c.ui.ctx().animate_value_with_time(id,index as f32,0.18);
             let fade=1.0-(index as f32-shown).abs().min(1.0);
             let position=c.pos(left+content_width-LYRIC_BAR_W/2.0,center_y-galley.size().y/2.0+(1.0-fade)*3.0);
-            c.painter.galley(position,galley,if lyric.is_some(){theme::WHITE}else{theme::GRAY});
+            let ink=if lyric.is_some(){theme::WHITE}else{theme::GRAY};
+            #[cfg(feature="sdk-js")]
+            let styled=if let Some((i,lyrics,surface))=lyric.zip(self.ly.lyrics.as_ref()).zip(self.plugins.lyrics_surface(true))
+                .map(|((i,lyrics),surface)|(i,lyrics,surface)).filter(|_|self.settings.island_lyric_style && !self.island_lyric_style_map.is_empty()) {
+                crate::lyrics_style::draw(&c,position,galley.clone(),&self.island_lyric_style_map,
+                    &lyrics.lines[i],self.lyric_position(),lyrics.line_end(i,self.media.duration as f32),
+                    surface,ink,self.media.playing, true);
+                true
+            } else {false};
+            #[cfg(not(feature="sdk-js"))]
+            let styled=false;
+            if !styled {c.painter.galley(position,galley,ink);}
             paint::playback_bars(&c,left+content_width-21.0,center_y,self.t,self.media.playing,theme::WHITE);
             if self.pomo.running {
                 let alpha=smoothstep(0.88,1.0,(width-content_width)/self.lyric_focus_space());
@@ -4586,22 +4655,27 @@ impl App {
             let privacy_blocked=!self.open
                 || self.status_values_blocked(env);
             let visible=self.open && !env.fullscreen_hidden && !env.screen_locked;
-            if !visible && c.live {self.plugins.cancel_browser_link();}
+            if !visible && c.live {self.plugins.clear_island_prompts();}
             let mut page_card=if visible {c.clone()} else {c.ghost()};
             // 标题卡停在原地，切页内容平移时也不能侵入两侧的翻页热区。
             let mut clip = page_card.painter.clip_rect();
             clip.min.x = clip.min.x.max(header.pos(STATUS_BODY_MARGIN, 0.0).x);
             clip.max.x = clip.max.x.min(header.pos(PW - STATUS_BODY_MARGIN, 0.0).x);
             page_card.painter.set_clip_rect(clip);
+            let prompt_pending=self.plugins.island_prompt_pending();
             let interaction=self.plugins.draw_status_controls(&page_card,id,backdrop,privacy_blocked);
+            if prompt_pending {
+                if c.live { self.plugin_form_focused=false; }
+                return;
+            }
             #[cfg(windows)]
             if let Some((label,url,time))=self.plugins.source_attribution(id) {
-                let top=self.plugins.status_height(id);
+                let top=self.plugins.status_height(id, self.plugin_page_has_native_dots());
                 crate::plugin_status_ui::draw_attribution(&page_card,id,top,label,url,time);
             }
             #[cfg(windows)]
             if self.plugins.file_drop_spec(id).is_some() {
-                let mut top = self.plugins.status_height(id);
+                let mut top = self.plugins.status_height(id, self.plugin_page_has_native_dots());
                 if self.plugins.source_attribution(id).is_some() { top += crate::plugin_status_ui::ATTRIBUTION_HEIGHT; }
                 let hovering = self.active_file_drop(env) == Some(id.as_str())
                     && env.cursor.is_some_and(|cursor| c.painter.clip_rect().contains(cursor))

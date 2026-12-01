@@ -82,6 +82,35 @@ action 接收按钮 ID 和表单值，event 接收事件名和事件数据。两
 
 歌词配色包的 `lyrics.json` 写成 `{"active":"#FFC069","inactive":"#9EA8B5"}`，至少填写一个颜色。启用包后在「设置 → 音乐 → 歌词配色」选择，`active` 对应当前歌词，`inactive` 对应其余歌词。省略的颜色沿用内置值。
 
+### 可组合歌词样式（入口版本 2）
+
+仍使用 `runtime: "assets"`、`owner: "appearance"`、`capabilities: ["appearance.lyrics"]`、`entry: "lyrics.json"`。保持 `dataVersion: 1`、`settings: []`、`permissions: {}`；入口 JSON 用独立的 `version: 2`。旧式 `active` / `inactive` 包继续可用。版本 2 需要包含新接口的宿主；不要标为兼容 0.6.72，也不要在宿主发布前上架至正式集市。
+
+```json
+{
+  "version": 2,
+  "island": {
+    "base": "#D1D5DB",
+    "highlight": {"mode": "segment", "colors": ["#38BDF8", "#A78BFA", "#F9A8D4"]},
+    "offsetY": {"from": 0, "to": -2, "driver": "segment", "easing": "pulse"}
+  },
+  "expanded": {
+    "base": "#FFFFFF",
+    "outline": {"color": "#111827", "width": 1}
+  }
+}
+```
+
+上例在岛上按片段渐变跟唱，展开则为无动画描边。也可把高亮、描边、透明度和位移任意组合，不需要为每个效果申报能力。两个位置可单独声明，用户也可在「设置 → 音乐 → 歌词」独立关闭样式，不会关闭原有歌词。
+
+- `base`：当前句基础色，省略时使用宿主当前句颜色；旧字段 `active`、`inactive` 继续提供展开页兼容配色。
+- `highlight`：`line` 给当前句整行上色；`segment` 用歌词源的真实分段时间显示已唱和未唱部分。1 色为纯色，2 至 8 色为渐变；只有逐行或纯文本时不伪造逐字时间。
+- `opacity`（0.25–1）和 `offsetY`（−3 至 3 逻辑点）：由 `line` 或 `segment` 进度驱动，支持 `linear`、`smooth` 或 `pulse`。
+- `outline`：颜色和 0.25–1.5 逻辑点宽度；颜色字段为 `#RRGGBB`。
+- 宿主管理歌词、时间偏移、播放进度和绘制，插件不接收歌词数据，不新增脚本、外部请求或文件权限。暂停不推进，拖动按当前位置重新计算；文字换行仍由宿主管理。
+
+
+
 - 画布字体包的 `fonts.json` 格式为 `{"fonts":[{"name":"站酷快乐体","file":"ZCOOLKuaiLe-Regular.ttf"}]}`。可列出 1 至 4 个名称和文件各不相同的字型，支持 TTF 与 OTF，单个最多 8 MiB，整包最多 16 MiB。包根目录须有 `LICENSE` 或 `OFL.txt`。启用后，画布文字可用 `font:"站酷快乐体"`，宿主以 `plugin:站酷快乐体` 注册。缺字、停用或卸载时沿用岛仔字体。 [站酷快乐体样例](../../spike/examples/font-zh/plugin.json) · [Google Fonts 字体许可](https://github.com/google/fonts/blob/main/ofl/zcoolkuaile/OFL.txt)
 
 - 皮肤包入口最多 4 KiB，例如 `{"base":"cream","colors":{"paper":"#F4F8F6","ink":"#20382F","accent":"#248161"}}`。经典 `classic` 和奶油 `cream` 开放 `paper`（底色）、`ink`（文字）和 `accent`（强调色）。毛玻璃 `glass_light`、`glass_dark` 和悬浮云 `fluid` 开放 `accent`，保留原来的透明度和纹理。至少提供一个 `#RRGGBB` 颜色。缺少的颜色沿用基础皮肤。可参考[青瓷皮肤样例](../../spike/examples/celadon-skin/plugin.json)。
@@ -518,6 +547,24 @@ function refresh({settings}) {
 
 列表最多 8 项，每项可写 `{label, detail?, state?, action?, open?, copy?}`。`action` 是脚本动作 ID。按钮与列表项都可加 `open` 或 `copy`，二者只能选一个。`open` 打开清单 `network.hosts` 声明的 HTTPS 域名下的链接。`copy` 将最多 2000 字写入剪贴板。当行既有脚本动作又有复制内容时，点正文由脚本处理，点行尾「复制」由宿主处理。
 
+#### 岛内交互卡片
+
+声明 action 的状态页插件可在 actions 的一枚按钮上选择性添加 interaction，不与 open / copy 同时使用。只有用户亲自点击该按钮才打开卡片；定时刷新、脚本事件和卡片结果都不能自行打开它。宿主固定「插件交互 · 不授予权限」及插件 ID，插件只提供纯文本标题（32 字）、正文（200 字）和 1–2 个普通选项（各 8 字）。它没有 HTML、网页、系统窗口、权限确认或浏览器代开能力。
+
+~~~js
+// refresh() 返回值中的 actions 项：
+{ id: "pick_view", label: "选视图", interaction: {
+  title: "切换到紧凑视图？", body: "只调整此插件的显示。",
+  buttons: [{ id: "compact", label: "紧凑" }, { id: "detail", label: "详细" }]
+} }
+// action(input) 收到 input.action.interaction：
+// { outcome: "confirm", button: "compact" } / { outcome: "cancel" } / { outcome: "timeout" }
+~~~
+
+卡片最多等待 30 秒；取消按钮和 Esc 返回 cancel，超时返回 timeout。锁屏、隐私遮挡、插件不可用或旧输出失效时宿主直接丢弃请求，不运行插件回调。已有无 interaction 的动作保持原行为。面向旧版宿主的插件应使用原有动作或声明最低岛仔版本。相关 Schema 类型为 $defs.statusIslandInteraction 和 $defs.statusIslandInteractionOutcome。
+
+#### 浏览器打开授权
+
 在 Windows 上，声明 `browser.open`（同时声明 `action`）后，状态页按钮、列表项和画布仍使用原有 `open` 字段，可指向用户保存的 HTTPS 网址。对于不在 `network.hosts` 内的链接，用户点击后岛仔会显示插件名称和实际目的地址；确认后才交给默认浏览器。限制为 HTTPS 域名、默认端口，不接受带账号密码、IP 字面量或本机地址的链接。已在清单白名单内的链接保持原行为。插件刷新和事件不会打开浏览器；此能力不增加联网取数权限。旧版本未支持时请继续提供复制网址，或为新版插件标明最低岛仔版本。
 
 点击脚本动作时，岛仔在后台调用 `action({settings, storage, today, source?, action:{id, form}})`。`form` 是字段键到文字的映射，未填的字段为 `""`。按钮和列表项只在生成它们的状态结果仍有效时接受点击。状态刷新、停用插件、修改设置或关闭所属模块都会使对应的旧结果失效。
@@ -570,6 +617,8 @@ function refresh({settings}) {
 ### 详情、收藏与统计
 
 集市索引可以为每项附上 `presentation`，由集市维护者填写。插件简介用 `description`，更新日期用 `updated_on`（`YYYY-MM-DD`），维护者账号用 `maintainer`。官方发布填 `official`，验收样例填 `sample`。官方插件显示「官方」，旧版官方清单的作者「岛仔」显示为「小唐」。头像可用同目录的 `avatar-*.png`，在 `author_avatar` 中填写文件名。先发布头像文件，再更新索引。缺头像时显示作者名称首字。
+
+集市按各频道的首次上架时间提供「发布时间」排序。发布脚本在同目录的 `catalog.json.published.json` 记录插件 ID 对应的 UTC 时间。插件升级时沿用原发布时间，详情中的更新日期随版本更新。历史条目的首次上架时间取自各频道的索引提交。缺少发布时间的条目排在末尾。
 
 用户可从集市或详情收藏插件，在集市的「收藏」筛选里查看和取消。本机收藏按插件 ID 保存，后续版本和插件启停沿用同一收藏。历史安装条目如果没有封面，管理页显示占位，启停、设置和卸载仍可用。
 

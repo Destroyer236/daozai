@@ -5,6 +5,11 @@
 //! - `model` / `lyrics` / `smtc` / `icons`：数据、歌词、系统媒体、文件图标
 //! - `native` / `tray`：仅 Windows 的窗口区域、命中穿透与托盘
 
+// egui 的尺寸/描边 API 接收 f32，上游界面代码沿用 f64 字面量（如 `Stroke::new(1.5, …)`），
+// Rust 1.100 起报 future-incompatible（未来会变硬错误）。彻底修法是给字面量加 `_f32`，
+// 这里先压住，避免每次合并后都被同一类噪音淹没。
+#![allow(float_literal_f32_fallback)]
+
 #[cfg(any(feature="sdk-js",feature="sdk-wasm"))]
 #[path="../spike/mod.rs"]
 pub mod sdk_spike;
@@ -40,6 +45,8 @@ pub mod skin_paint;
 pub mod icons;
 pub mod input;
 pub mod lyrics;
+#[cfg(feature="sdk-js")]
+mod lyrics_style;
 pub mod mail;
 pub mod microsoft_oauth;
 pub mod mail_format;

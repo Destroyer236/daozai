@@ -4,7 +4,7 @@ import time
 
 import hid
 
-from providers import compx, mchose
+from providers import attackshark_x66, compx, mchose
 from providers.base import DeviceStatus, Provider
 
 
@@ -14,6 +14,7 @@ class _VerifiedReceiverProvider(Provider):
     identity_string = None
     report_proof = None
     approximate = False
+    confirmed_identity = False
 
     def matches(self, row):
         if ((row.get("vendor_id"), row.get("product_id")) != self.receiver
@@ -50,7 +51,8 @@ class _VerifiedReceiverProvider(Provider):
         level, charging = sample
         return [DeviceStatus(self.name, self.device_name, level=level, charging=charging is True,
                              source=self.name, kind=self.kind, charging_known=charging is not None,
-                             approx=f"about {level}%" if self.approximate and level is not None else "")]
+                             approx=f"about {level}%" if self.approximate and level is not None else "",
+                             ui_params={"daozai_identity_confirmed": True} if self.confirmed_identity else {})]
 
     def read_selected_collection(self, device, _row):
         return self.read_battery(device)
@@ -286,6 +288,32 @@ class _RogHeadsetProvider(_VerifiedReceiverProvider):
         return level, charging
 
 
+class RogFalchionWirelessProvider(_VerifiedReceiverProvider):
+    # G-Helper 在 193E 的 MI_01 读取电量，魔导士系列的精确百分比位于第 11 字节。
+    # https://github.com/seerge/g-helper/blob/main/app/Peripherals/Keyboard/Models/Falchion.cs
+    name = "rog_falchion_wireless"
+    device_name = "ROG 魔导士"
+    kind = "keyboard"
+    receiver = (0x0B05, 0x193E)
+    interfaces = (1,)
+    report_lengths = (65, 65, None)
+    report_proof = "rog_falchion_wireless_report_verified"
+
+    @staticmethod
+    def read_battery(device):
+        def decode(reply):
+            if len(reply) == 64:
+                reply = b"\0" + reply
+            if len(reply) != 65 or not reply.startswith(b"\x00\x12\x01"):
+                return None
+            level, charging = reply[11], reply[9]
+            if level > 100 or (level == 0 and charging != 1):
+                return None
+            return level, charging == 1 if charging in (0, 1) else None
+
+        return _read_interrupt_battery(device, b"\x00\x12\x01".ljust(65, b"\0"), decode)
+
+
 class RogDeltaIiProvider(_RogHeadsetProvider):
     # 2.4 GHz 接收器的查询走中断收发，电量和充电状态分别查询。
     # https://github.com/measureer/ROGDeltaTray/blob/main/docs/protocol.md
@@ -345,6 +373,33 @@ class XiaomiMouse4ProProvider(_VerifiedReceiverProvider):
 
     def read_battery(self, device):
         return _read_interrupt_battery(device, b"\x00\x00\x16" + bytes(30), _decode_xiaomi_mouse_4_pro)
+
+
+def _decode_xiaomi_gaming_mouse_2(reply):
+    if (len(reply) != 64 or reply[0] != 5 or reply[2] not in (0, 1, 60)
+            or reply[3] != 0x16 or not 1 <= reply[6] <= 100):
+        return None
+    charging = {1: False, 2: True}.get(reply[5])
+    return reply[6], charging
+
+
+class XiaomiGamingMouse2Provider(_VerifiedReceiverProvider):
+    # 小米 M002 网页驱动的 2.4G 电量查询。Feature 5 的载荷首字节 1 选无线模式。
+    # https://web.mieco.net/yuemi--manual/mouse/h/p/
+    name = "xiaomi_gaming_mouse_2"
+    device_name = "小米电竞鼠标 2"
+    kind = "mouse"
+    receiver = (0x2717, 0x5111)
+    usage = (0xFFEF, 0)
+    report_lengths = (None, None, 64)
+    report_proof = "xiaomi_gaming_mouse_2_report_verified"
+
+    def read_battery(self, device):
+        request = b"\x05\x01\x16" + bytes(61)
+        if device.send_feature_report(request) != len(request):
+            return None
+        time.sleep(0.1)
+        return _decode_xiaomi_gaming_mouse_2(device.get_feature_report(5, 64))
 
 
 class EweadnS9ProProvider(_VerifiedReceiverProvider):
@@ -538,12 +593,7 @@ class MchoseK7UltraProvider(_VerifiedReceiverProvider):
         return None
 
 
-class InphicIn9NearlinkProvider(Provider):
-    # 642C 实机每约 30 秒推送一次，保持只读句柄以便 Windows 缓存报告。
-    # https://github.com/wushuai0802/myfinder-device-battery/issues/959
-    name = "inphic_in9_nearlink"
-    target = (0x7768, 0x642C)
-
+class _PassiveBatteryProvider(Provider):
     def __init__(self, _receiver):
         self._reader = self._path = self._reading = None
 
@@ -555,7 +605,7 @@ class InphicIn9NearlinkProvider(Provider):
 
     def poll(self):
         paths = [row["path"] for row in hid.enumerate(*self.target)
-                 if row.get("inphic_in9_report_verified") is True]
+                 if row.get(self.report_proof) is True]
         if len(paths) != 1:
             self.close()
             return []
@@ -564,7 +614,8 @@ class InphicIn9NearlinkProvider(Provider):
             self._reader = hid.device()
             try:
                 self._reader.open_path(paths[0], read_only=True)
-                if self._reader.get_report_lengths()["input"] != 64:
+                self._size = self._reader.get_report_lengths()["input"]
+                if self._size not in self.input_lengths:
                     self.close()
                     return []
                 self._reader.set_nonblocking(True)
@@ -575,20 +626,55 @@ class InphicIn9NearlinkProvider(Provider):
 
         try:
             for _ in range(64):
-                reply = bytes(self._reader.read(64, 0))
+                reply = bytes(self._reader.read(self._size, 0))
                 if not reply:
                     break
-                # 链路切换会推送临时 0%；第八字节的充电语义尚未确认。
-                if len(reply) == 64 and reply.startswith(b"\x06\xFA\x03\x00\x00\x03") and 1 <= reply[6] <= 100:
-                    self._reading = reply[6], time.monotonic()
+                level = self.decode(reply)
+                if level is not None:
+                    self._reading = level, time.monotonic()
         except OSError:
             self.close()
             return []
         if self._reading is None:
             return []
         level, observed = self._reading
-        return [DeviceStatus(self.name, "英菲克 IN9 星闪版", level, source=self.name,
-                             kind="mouse", charging_known=False, ui_params={"daozai_observed": observed})]
+        return [DeviceStatus(self.name, self.device_name, level, source=self.name,
+                             kind=self.kind, charging_known=False, ui_params={"daozai_observed": observed})]
+
+
+class InphicIn9NearlinkProvider(_PassiveBatteryProvider):
+    # 642C 实机每约 30 秒推送一次，保持只读句柄以便 Windows 缓存报告。
+    # https://github.com/wushuai0802/myfinder-device-battery/issues/959
+    name = "inphic_in9_nearlink"
+    device_name = "英菲克 IN9 星闪版"
+    kind = "mouse"
+    target = (0x7768, 0x642C)
+    report_proof = "inphic_in9_report_verified"
+    input_lengths = (64,)
+
+    @staticmethod
+    def decode(reply):
+        # 链路切换会推送临时 0%；第八字节的充电语义尚未确认。
+        if len(reply) == 64 and reply.startswith(b"\x06\xFA\x03\x00\x00\x03") and 1 <= reply[6] <= 100:
+            return reply[6]
+        return None
+
+
+class AjazzAk820MaxPlusProvider(_PassiveBatteryProvider):
+    # 唤醒时主动上报。电量字节为 0x4E 时原厂界面显示约 80%。
+    # https://github.com/Renly1994/xiaotang-daozai/issues/267#issuecomment-7278965135
+    name = "ajazz_ak820_max_plus"
+    device_name = "黑爵 AK820 MAX PLUS"
+    kind = "keyboard"
+    target = (0x1A2C, 0x8FFF)
+    report_proof = "ajazz_ak820_max_plus_report_verified"
+    input_lengths = (8, 9)
+
+    @staticmethod
+    def decode(reply):
+        if len(reply) == 8 and reply.startswith(b"\xAA\x55\xCC\x33\x0E") and 1 <= reply[5] <= 100:
+            return reply[5]
+        return None
 
 
 class AulaF87ProV2DProvider(_VerifiedReceiverProvider):
@@ -614,34 +700,346 @@ class AulaF87ProV2DProvider(_VerifiedReceiverProvider):
         return None
 
 
-class VgnV87ProV2Provider(_VerifiedReceiverProvider):
-    # VGN HUB 把 2A06 路由到 Bytech V3 的 getBatteryStatus，报告号取自 HID 描述符。
-    # https://drive.vgnlab.com.cn/assets/vendor-bytech-BFFWoupK.js
-    name = "vgn_v87_pro_v2"
-    device_name = "VGN V87 Pro V2"
+class NuphyWh80Provider(_VerifiedReceiverProvider):
+    # FerrisPulse 的 WH80 路径先读当前配置，再从该配置的偏移读取电量。
+    # https://github.com/Ferris-echo/FerrisPulse/blob/main/src/Hardware/NuphyDeviceHelper.cs
+    # 接收器 V105 固件的接口 1 为 0001:0000，无编号的 64 字节载荷。
+    # https://github.com/LOVECHEN/nuphy-firmware/releases/tag/official-wh80-dongle
+    name = "nuphy_wh80"
+    device_name = "NuPhy WH80"
     kind = "keyboard"
-    receiver = 0x391D, 0x2A06
-    usage = 0xFF60, 0x0061
-    interfaces = (3,)
-    identity_string = "product_string", "vgn v87pro v2 2.4g dongle"
-    report_lengths = 64, 64, None
-
-    def matches(self, row):
-        return super().matches(row) and bool(row.get("vgn_v87_pro_v2_report_id"))
+    receiver = 0x19F5, 0x8F01
+    usage = 0x0001, 0x0000
+    interfaces = (1,)
+    report_lengths = 65, 65, None
+    report_proof = "nuphy_wh80_verified"
 
     @staticmethod
-    def read_selected_collection(device, row):
-        report_id = row["vgn_v87_pro_v2_report_id"]
+    def read_battery(device):
+        def read_value(command, offset, size):
+            low, high = offset & 0xFF, offset >> 8
+            request = bytes((0, 0x55, command, 0, (size + low + high) & 0xFF,
+                             size, low, high, 0)).ljust(65, b"\0")
+
+            def decode(reply):
+                if len(reply) == 65 and reply[0] == 0:
+                    reply = reply[1:]
+                if (len(reply) == 64 and reply[0] in (0xAA, 0x55)
+                        and reply[1] == command and reply != request[1:]):
+                    return reply[8]
+                return None
+
+            return _read_interrupt_battery(device, request, decode)
+
+        mode = read_value(0x04, 0, 16)
+        if mode is None or not 0 <= mode <= 3:
+            return None
+        value = read_value(0x05, mode * 64 + 32, 1)
+        if value is None or (value & 0x7F) > 100:
+            return None
+        return value & 0x7F, None
+
+
+class MchoseK7V2UltraPlusProvider(_VerifiedReceiverProvider):
+    # 岛仔 #267 实测 1014 的 0x0900 协议和既有 1018 路线相同。
+    # https://github.com/Renly1994/xiaotang-daozai/issues/267#issuecomment-7238521196
+    name = "mchose_k7_v2_ultra_plus"
+    device_name = "迈从 K7 V2 Ultra+"
+    kind = "keyboard"
+    receiver = 0x3837, 0x1014
+    usage = 0xFF01, 1
+    interfaces = (2,)
+    report_lengths = 64, 64, None
+    report_proof = "mchose_k7_1014_verified"
+
+    def matches(self, row):
+        # 1014 也有 A7 V3 Ultra+ 的反馈，避免在鼠标上运行键盘定时查询。
+        product = (row.get("product_string") or "").strip().casefold()
+        return not product.startswith("mchose a7 ") and super().matches(row)
+
+    @staticmethod
+    def read_battery(device):
+        return _read_interrupt_battery(device, mchose.make_mc_request(), mchose.parse_mc_info)
+
+
+def _decode_mchose_1015_keyboard(reply):
+    payload = mchose.mc_payload(reply)
+    if (payload is None or len(payload) < 20 or payload[:4] != b"\x37\x38\x23\x20"
+            or payload[10] == 0):
+        return None
+    return mchose.parse_mc_info(reply)
+
+
+class Mchose1015KeyboardProvider(_VerifiedReceiverProvider):
+    # K87 V3 的 0900 键盘状态页已有实机记录，同系列两个型号使用同一查询。
+    # https://github.com/ferloom/Wireless-Device-Battery-Monitor/blob/main/src/drivers/mchose_modern.rs
+    # https://github.com/BochengYao/MCHOSE-Keyboard-Battery/blob/main/docs/compatibility.md
+    name = "mchose_1015_keyboard"
+    kind = "keyboard"
+    receiver = target = (0x3837, 0x1015)
+    usage = (0xFF80, 1)
+    report_lengths = (64, 64, None)
+    report_proof = "mchose_1015_keyboard_report_verified"
+    models = {
+        "mchose k87 v3 2.4g": "迈从 K87 V3",
+        "mchose g98 v3 2.4g": "迈从 G98 V3",
+        "mchose g87 v3 2.4g": "迈从 G87 V3",
+    }
+
+    def matches(self, row):
+        product = (row.get("product_string") or "").strip().casefold()
+        return product in self.models and super().matches(row)
+
+    def read_selected_collection(self, device, row):
+        self.device_name = self.models[row["product_string"].strip().casefold()]
+        return _read_interrupt_battery(device, mchose.make_mc_request(), _decode_mchose_1015_keyboard)
+
+
+class _SonixKeyboardStatusProvider(_VerifiedReceiverProvider):
+    kind = "keyboard"
+    usage = 0xFF60, 0x0061
+    report_lengths = 33, 33, None
+    report_proof = "sonix_keyboard_status_verified"
+
+    @staticmethod
+    def read_battery(device):
+        def decode(reply):
+            if len(reply) == 33 and reply[0] == 0:
+                reply = reply[1:]
+            if len(reply) == 32:
+                level = attackshark_x66.parse_reply(reply)
+                if level is not None:
+                    return level, None
+            return None
+
+        return _read_interrupt_battery(device, bytes(attackshark_x66.make_request()), decode, timeout=0.5)
+
+
+class AjazzAk980V2Provider(_SonixKeyboardStatusProvider):
+    # AK980 V2 的实测回包为 20 01 00 64；FEFE 由多款键盘共用，先核对产品名。
+    # https://github.com/YellowHearth1/ajazz-ak980-v2-linux/blob/main/docs/PROTOCOL.md
+    name = "ajazz_ak980_v2"
+    device_name = "黑爵 AK980"
+    receiver = 0x0C45, 0xFEFE
+    interfaces = (3,)
+
+    def matches(self, row):
+        if not super().matches(row):
+            return False
+        product = (row.get("product_string") or "").casefold().split()
+        if product[:1] in (["ajazz"], ["黑爵"]):
+            product = product[1:]
+        return product[:1] in (["ak980"], ["ak980v2"])
+
+
+class GanssGs3104tProProvider(_SonixKeyboardStatusProvider):
+    # 采用 #267 的无线产品串与 FF60:0061，按 GANSS 同系列公开读法查询电量。
+    # https://github.com/Ferris-echo/FerrisPulse/blob/main/src/Hardware/GanssDeviceHelper.cs
+    name = "ganss_gs3104t_pro"
+    device_name = "GANSS GS3104T Pro"
+    receiver = 0x05AC, 0x024F
+    identity_string = "product_string", "gs3104t-pro 2.4g"
+
+
+class VgnDragonfly3TurboPlusProvider(_VerifiedReceiverProvider):
+    # V HUB 的 KC2 设备表与实测 #856 使用相同的 B3/B4 状态报告。
+    # https://github.com/wushuai0802/myfinder-device-battery/issues/856
+    name = "vgn_dragonfly3_turbo_plus"
+    device_name = "VGN 蜻蜓 3 Turbo+"
+    kind = "mouse"
+    receiver = 0x391D, 0x1A21
+    usage = 0xFFC1, 1
+    interfaces = (1,)
+    report_lengths = 64, 64, None
+    report_proof = "vgn_turbo_plus_kc2_verified"
+
+    @staticmethod
+    def read_battery(device):
+        def decode(reply):
+            if len(reply) == 64 and reply[:2] == b"\xB4\x06" and 0 < (reply[20] & 0x7F) <= 100:
+                return reply[20] & 0x7F, None
+            return None
+
+        return _read_interrupt_battery(device, b"\xB3\x06".ljust(64, b"\0"), decode)
+
+
+class VgnF1V5TurboPlusProvider(VgnDragonfly3TurboPlusProvider):
+    name = "vgn_f1_v5_turbo_plus"
+    device_name = "VGN 蜻蜓 F1 V5 Turbo+"
+    receiver = 0x391D, 0x1A23
+
+
+class VgnF2TurboPlusProvider(_VerifiedReceiverProvider):
+    # V HUB 的 Y2 通道先查询 03 在线标记，再读 04 电量。两条指令均不修改设备设置。
+    # https://drive.vgnlab.com.cn/assets/index-zyg6Py1A.js
+    name = "vgn_f2_turbo_plus"
+    device_name = "VGN 蜻蜓 F2 Turbo+"
+    kind = "mouse"
+    receiver = 0x391D, 0x1A31
+    usage = 0xFF02, 2
+    interfaces = (1,)
+    report_lengths = 17, 17, None
+    report_proof = "vgn_f2_turbo_plus_verified"
+
+    @staticmethod
+    def read_battery(device):
+        def status(command):
+            body = bytes((8, command)).ljust(16, b"\0")
+            request = body + bytes((0x55 - sum(body),))
+
+            def decode(reply):
+                if len(reply) == 17 and reply[:4] == bytes((8, command, 0, 0)) and reply != request:
+                    return reply[6], reply[7]
+                return None
+
+            return _read_interrupt_battery(device, request, decode)
+
+        online = status(3)
+        if online is None or online[0] != 1:
+            return None
+        battery = status(4)
+        if battery is None or battery[0] > 100:
+            return None
+        return battery[0], {0: False, 1: True}.get(battery[1])
+
+
+class _VgnBytechKeyboardProvider(_VerifiedReceiverProvider):
+    kind = "keyboard"
+    usage = 0xFF60, 0x0061
+    report_lengths = 64, 64, None
+    report_charging = True
+    drain_reports = 4
+
+    def matches(self, row):
+        return super().matches(row) and bool(row.get(self.report_id_key))
+
+    def read_selected_collection(self, device, row):
+        report_id = row[self.report_id_key]
         request = bytes((report_id, 0x87, 0, 0, 1)).ljust(63, b"\0")
         request += bytes(((255 - sum(request)) & 0xFF,))
 
         def decode(reply):
             if (len(reply) == 64 and reply[:3] == request[:3] and reply[4:6] == b"\x01\x00"
                     and 2 <= reply[6] <= 56 and 1 <= reply[7] <= 100):
-                return reply[7], bool(reply[8] & 0xF0)
+                return reply[7], bool(reply[8] & 0xF0) if self.report_charging else None
             return None
 
-        return _read_interrupt_battery(device, request, decode, timeout=1.0)
+        return _read_interrupt_battery(device, request, decode, drain_reports=self.drain_reports, timeout=1.0)
+
+
+class VgnV87ProV2Provider(_VgnBytechKeyboardProvider):
+    # VGN HUB 把 2A06 路由到 Bytech V3 的 getBatteryStatus，报告号取自 HID 描述符。
+    # https://drive.vgnlab.com.cn/assets/vendor-bytech-BFFWoupK.js
+    name = "vgn_v87_pro_v2"
+    device_name = "VGN V87 Pro V2"
+    receiver = 0x391D, 0x2A06
+    interfaces = (3,)
+    identity_string = "product_string", "vgn v87pro v2 2.4g dongle"
+    report_id_key = "vgn_v87_pro_v2_report_id"
+
+
+class VgnV98ProV4Provider(_VgnBytechKeyboardProvider):
+    # 2A03 已有实测直连回包。2A04 和 TIMI 沿用驱动中的同一只读指令。
+    # https://github.com/wushuai0802/myfinder-device-battery/pull/1333
+    name = "vgn_v98_pro_v4"
+    device_name = "VGN V98 Pro V4"
+    receiver = 0x391D, 0x2A03
+    report_id_key = "vgn_v98_pro_v4_report_id"
+    report_charging = False
+    drain_reports = 64
+
+
+class VgnV98ProV4AlternateProvider(VgnV98ProV4Provider):
+    name = "vgn_v98_pro_v4_alt"
+    receiver = 0x391D, 0x2A04
+
+
+class VgnV98ProV4TimiProvider(VgnV98ProV4Provider):
+    name = "vgn_v98_pro_v4_timi"
+    device_name = "VGN V98 Pro V4 TIMI"
+    receiver = 0x391D, 0x2A0A
+
+
+class _HuafendaDeviceInfoProvider(_VerifiedReceiverProvider):
+    kind = "keyboard"
+    usage = 0xFF60, 0x0061
+    report_lengths = None, None, None
+    report_proof = "huafenda_device_info_verified"
+    confirmed_identity = True
+
+    def matches(self, row):
+        product = (row.get("product_string") or "").strip().casefold()
+        return super().matches(row) and product in self.product_strings
+
+    def read_selected_collection(self, device, row):
+        caps = device.get_report_lengths()
+        size = caps["output"]
+        if size not in (33, 65) or caps["input"] != size:
+            return None
+        chunk = min(self.info_size, size - 9)
+        # 型号和电量都在第一个分包，只需读取地址 0。
+        request = bytes((0, 0xAA, 0x10, chunk, 0, 0, 0, int(chunk == self.info_size))).ljust(size, b"\0")
+
+        def decode(reply):
+            if len(reply) == size and reply[0] == 0:
+                reply = reply[1:]
+            if (len(reply) != size - 1 or reply[:2] != b"\x55\x10"
+                    or not 19 <= reply[2] <= chunk or reply[3:5] != b"\0\0"):
+                return None
+            return self.device_info(reply[8:], row)
+
+        return _read_interrupt_battery(device, request, decode, timeout=0.5)
+
+
+class EweadnX87V2Provider(_HuafendaDeviceInfoProvider):
+    # E HUB 3.0 的 2.4G 设备信息。FEF9 还被 X87 Neon 等型号使用。
+    # https://www.eweadn.com/driveDownload
+    name = "eweadn_x87_v2"
+    device_name = "前行者 X87 V2"
+    receiver = 0x0C45, 0xFEF9
+    product_strings = ("2.4g dongle", "x87 v2")
+    info_size = 56
+
+    def is_model(self, info, row):
+        if info[12:16] == b"\x03\x00\x0a\x00":
+            return False
+        product = (row.get("product_string") or "").strip().casefold()
+        return product == "x87 v2" or info[4:8] == b"\x45\x0c\xbb\x80"
+
+    def device_info(self, info, row):
+        if info[16] != 2 or not self.is_model(info, row):
+            return None
+        level = info[17]
+        charging = {0: False, 1: True, 2: True}.get(info[18])
+        if level > 100 or (level == 0 and charging is not True):
+            return None, None
+        return level, charging
+
+
+class EweadnX87V2OneKProvider(EweadnX87V2Provider):
+    name = "eweadn_x87_v2_1k"
+    device_name = "前行者 X87 V2 (1K)"
+    receiver = 0x0C45, 0xFEFA
+    product_strings = ("eweadn x87",)
+
+    def is_model(self, info, _row):
+        return info[14:16] == b"\x7e\x00" or info[4:8] == b"\x45\x0c\xb3\x80"
+
+
+class ZornherZh980Provider(_HuafendaDeviceInfoProvider):
+    # 佐赫驱动按厂商 10 和产品 2 匹配 ZH980。有线版也使用同一 VID/PID。
+    # https://zuohe.driveall.cn/
+    name = "zornher_zh980"
+    device_name = "佐赫 ZH980"
+    receiver = 0x05AC, 0x024F
+    product_strings = ("2.4g dongle",)
+    info_size = 48
+
+    @staticmethod
+    def device_info(info, _row):
+        if info[12:16] == b"\x0a\x00\x02\x00":
+            return None, None
+        return None
 
 
 class HecateG4mProProvider(_VerifiedReceiverProvider):

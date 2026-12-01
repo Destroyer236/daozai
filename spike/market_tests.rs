@@ -197,6 +197,11 @@ fn raw_fallback_requires_rate_limiting_and_the_same_gitee_file() -> Result<()> {
     let raw = gitee_raw_url(&source).unwrap();
     let raw_path = "/xiaotangtoken/xiaotang-daozai-plugins/raw/master/preview/catalog.json";
     assert_eq!(raw.as_str(), format!("https://gitee.com{raw_path}"));
+    let publications = Url::parse(&format!("{base}preview/{PUBLICATIONS_FILE}?ref=master"))?;
+    assert_eq!(
+        gitee_raw_url(&publications),
+        Some(Url::parse(&format!("https://gitee.com{raw_path}.published.json"))?)
+    );
     assert!(gitee_raw_url(&Url::parse(&format!(
         "{base}stable/avatar-author.png?ref=master"
     ))?)
@@ -360,6 +365,30 @@ fn market_author_template_is_valid_and_preserves_existing_files() -> Result<()> 
 }
 
 #[test]
+fn market_publication_dates_keep_channel_history_and_cached_new_releases() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let path = fixture.0.join("catalog.json");
+    let entry = |id| json!({
+        "id": id, "name": id, "author": "测试", "version": "1.4.0",
+        "size": 1, "sha256": "0".repeat(64), "presentation": {"updated_on": "2026-11-29"}
+    });
+    fs::write(&path, serde_json::to_vec(&json!({
+        "format": 1, "plugins": [entry("daozai.days"), entry("example.new")]
+    }))?)?;
+    let index = |channel| Url::parse(&format!("https://gitee.com{}?ref=master", official_index_path(channel)));
+    let stable = Catalog::restore_official(path.clone(), index("stable")?)?;
+    let preview = Catalog::restore_official(path.clone(), index("preview")?)?;
+    assert_eq!(stable.published_at("daozai.days"), Some("2026-11-25T09:18:26Z".parse()?));
+    assert_eq!(preview.published_at("daozai.days"), Some("2026-11-25T06:37:39Z".parse()?));
+    assert_eq!(stable.published_at("example.new"), None);
+
+    fs::write(publications_path(&path), br#"{"example.new":"2026-11-30T03:00:00Z"}"#)?;
+    let stable = Catalog::restore_official(path, index("stable")?)?;
+    assert_eq!(stable.published_at("example.new"), Some("2026-11-30T03:00:00Z".parse()?));
+    Ok(())
+}
+
+#[test]
 fn market_author_packages_and_submits_immutable_versions() -> Result<()> {
     let fixture = Fixture::new()?;
     let catalog_path = fixture.0.join("catalog.json");
@@ -367,10 +396,14 @@ fn market_author_packages_and_submits_immutable_versions() -> Result<()> {
     pack(&fixture.project("1.2.9")?, &first)?;
     assert!(pack(&fixture.project("1.2.9")?, &first).is_err());
     let submitted_on = chrono::Local::now().date_naive();
+    let submitted_after = chrono::Utc::now();
     submit(&first, &catalog_path)?;
 
     let catalog = Catalog::open(&catalog_path)?;
     let original = &catalog.entries[0];
+    let publication_path = fixture.0.join("catalog.json.published.json");
+    let publication_bytes = fs::read(&publication_path)?;
+    assert!((submitted_after..=chrono::Utc::now()).contains(&catalog.published_at(&original.id).unwrap()));
     let first_presentation = original.presentation.as_ref().expect("提交应记录更新日期");
     let first_date = first_presentation.updated_on.as_deref().expect("更新日期缺失");
     let date = chrono::NaiveDate::parse_from_str(first_date, "%Y-%m-%d")?;
@@ -416,6 +449,7 @@ fn market_author_packages_and_submits_immutable_versions() -> Result<()> {
         "1.2.10"
     );
     assert_eq!(fs::read(&original_path)?, original_bytes);
+    assert_eq!(fs::read(&publication_path)?, publication_bytes);
     assert!(submit(&first, &catalog_path).is_err());
 
     let entry = &catalog.entries[0];
@@ -750,28 +784,105 @@ fn wait_for_catalog_action(host: &mut LocalPlugins) {
 }
 
 #[test]
-fn online_market_material_requires_the_matching_official_channel() -> Result<()> {
-    let preview = Url::parse(&format!("https://gitee.com{}?ref=master", official_index_path("preview")))?;
-    let stable = Url::parse(&format!("https://gitee.com{}?ref=master", official_index_path("stable")))?;
-    assert!(allows_market_material(None, false));
-    assert!(allows_market_material(None, true));
-    assert!(allows_market_material(Some(&preview), true));
-    assert!(!allows_market_material(Some(&preview), false));
-    assert!(allows_market_material(Some(&stable), false));
-    assert!(allows_market_material(Some(&stable), true));
+fn market_listings_only_notify_for_new_official_plugin_ids() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let index = Url::parse("http://127.0.0.1:1/catalog.json")?;
+    let cache = official_cache_path(&fixture.0, &index);
+    let entry = |id: &str, version: &str| {
+        json!({
+            "id": id, "name": id, "author": "测试作者", "version": version,
+            "size": 1, "sha256": "0".repeat(64)
+        })
+    };
+    let open = |entries: &[Value]| -> Result<LocalPlugins> {
+        fs::write(&cache, serde_json::to_vec(&json!({"format": CATALOG_FORMAT, "plugins": entries}))?)?;
+        let mut host = LocalPlugins::open(fixture.0.clone());
+        host.set_official_test_index(index.clone());
+        host.ensure_official_catalog();
+        Ok(host)
+    };
 
-    for (trusted, preview_build) in [(&preview, true), (&stable, false), (&stable, true)] {
-        for untrusted in [
-            trusted.as_str().replace("ref=master", "ref=main"),
-            trusted.as_str().replace("https://", "http://"),
-            trusted.as_str().replace("gitee.com/", "example.com/"),
-            trusted.as_str().replace("gitee.com/", "gitee.com:8443/"),
-            trusted.as_str().replace(GITEE_REPOSITORY, "another/daozai-plugins"),
-            trusted.as_str().replace("catalog.json", "alternate.json"),
-        ] {
-            let index = Url::parse(&untrusted)?;
-            assert!(!allows_market_material(Some(&index), preview_build), "{untrusted}");
-        }
+    let original = entry("example.original", "1.0.0");
+    let host = open(&[original])?;
+    assert!(host.unread_market_listings().next().is_none());
+    drop(host);
+
+    let updated = entry("example.original", "1.1.0");
+    let host = open(std::slice::from_ref(&updated))?;
+    assert!(host.unread_market_listings().next().is_none());
+    drop(host);
+
+    let new = entry("example.new", "2.0.0");
+    let catalog = [updated.clone(), new.clone()];
+    for _ in 0..2 {
+        let host = open(&catalog)?;
+        assert_eq!(
+            host.unread_market_listings().map(|plugin| plugin.id.as_str()).collect::<Vec<_>>(),
+            ["example.new"],
+        );
+    }
+
+    use super::super::management_test::{click, frame, has_text};
+    use eframe::egui;
+
+    let mut host = open(&catalog)?;
+    let ctx = egui::Context::default();
+    crate::theme::load_fonts(&ctx);
+    let mut sidebar = |ui: &mut egui::Ui| {
+        let (_, row) = ui.allocate_exact_size(egui::vec2(160.0, 28.0), egui::Sense::click());
+        host.sidebar_market_listings(ui, &row);
+    };
+    assert!(has_text(&frame(&ctx, vec![], &mut sidebar), "上新"));
+    click(&ctx, "上新", &mut sidebar);
+    assert!(!has_text(&frame(&ctx, vec![], &mut sidebar), "上新"));
+    let market = frame(&ctx, vec![], |ui| {
+        host.manage(ui, true, true, true, #[cfg(feature = "sdk-material")] None);
+    });
+    assert!(has_text(&market, "发布时间"));
+    drop(host);
+    assert!(open(&catalog)?.unread_market_listings().next().is_none());
+
+    let mut revoked = entry("example.revoked", "1.0.0");
+    revoked["revoked"] = json!(["1.0.0"]);
+    assert!(open(&[updated.clone(), revoked])?.unread_market_listings().next().is_none());
+    let recovered = entry("example.revoked", "1.1.0");
+    let mut host = open(&[updated, new, recovered])?;
+    assert!(host.unread_market_listings().next().is_none());
+
+    let local = fixture.0.join("catalog.json");
+    fs::write(&local, serde_json::to_vec(&json!({
+        "format": CATALOG_FORMAT, "plugins": [entry("example.local", "1.0.0")]
+    }))?)?;
+    host.set_market_catalog(&local)?;
+    assert!(host.unread_market_listings().next().is_none());
+    Ok(())
+}
+
+#[test]
+fn online_market_uses_one_stable_catalog_and_only_trusts_that_route() -> Result<()> {
+    let stable = official_index_url()?;
+    assert_eq!(stable.path(), official_index_path("stable"));
+    assert_eq!(stable.query(), Some("ref=master"));
+    let preview = Url::parse(&stable.as_str().replace("/stable/", "/preview/"))?;
+    let dir = Path::new("cache");
+    let stable_cache = official_cache_path(dir, &stable);
+    let preview_cache = official_cache_path(dir, &preview);
+    assert_ne!(stable_cache, preview_cache);
+    assert!(is_legacy_preview_origin(dir, &preview_cache, &stable_cache));
+    assert!(!is_legacy_preview_origin(dir, &stable_cache, &preview_cache));
+    assert!(!is_legacy_preview_origin(dir, Path::new("local/catalog.json"), &stable_cache));
+    assert!(allows_market_material(None));
+    assert!(allows_market_material(Some(&stable)));
+    assert!(!allows_market_material(Some(&preview)));
+    for candidate in [
+        stable.as_str().replace("ref=master", "ref=main"),
+        stable.as_str().replace("https://", "http://"),
+        stable.as_str().replace("gitee.com/", "example.com/"),
+        stable.as_str().replace("gitee.com/", "gitee.com:8443/"),
+        stable.as_str().replace(GITEE_REPOSITORY, "another/daozai-plugins"),
+        stable.as_str().replace("catalog.json", "alternate.json"),
+    ] {
+        assert!(!allows_market_material(Some(&Url::parse(&candidate)?)), "{candidate}");
     }
     Ok(())
 }
@@ -796,7 +907,7 @@ fn stable_market_accepts_another_wgsl_material() -> Result<()> {
     let raw = fs::read(&bundle)?;
 
     let stable = Url::parse(&format!("https://gitee.com{}?ref=master", official_index_path("stable")))?;
-    let material = decode_zip(&raw, allows_market_material(Some(&stable), false))?;
+    let material = decode_zip(&raw, allows_market_material(Some(&stable)))?;
     assert!(material.manifest.is_material());
     assert_eq!(material.manifest.id, "example.other-material");
     assert_eq!(material.manifest.version, "2.1.0");
@@ -813,16 +924,12 @@ fn market_material_packs_and_installs_liquid_glass_locally() -> Result<()> {
     pack(&project, &bundle)?;
     let raw = fs::read(&bundle)?;
     assert!(decode_zip(&raw, false).is_err());
-    let preview = Url::parse(&format!("https://gitee.com{}?ref=master", official_index_path("preview")))?;
     submit(&bundle, &catalog_path)?;
 
     let catalog = Catalog::open(&catalog_path)?;
     let entry = &catalog.entries[0];
     let stable = Url::parse(&format!("https://gitee.com{}?ref=master", official_index_path("stable")))?;
-    let preview_package = decode_zip(&raw, allows_market_material(Some(&preview), true))?;
-    assert!(preview_package.manifest.is_material());
-    assert_eq!(preview_package.cover_png().as_deref(), Some(include_bytes!("examples/liquid-glass/cover.png").as_slice()));
-    assert!(decode_zip(&raw, allows_market_material(Some(&stable), false))?.manifest.is_material());
+    assert!(decode_zip(&raw, allows_market_material(Some(&stable)))?.manifest.is_material());
     let id = "cayww.liquid-glass";
     assert_eq!(entry.id, id);
     assert_eq!(entry.author, "轻九九九（@cayww）");

@@ -54,7 +54,7 @@ mod package_data;
 mod storage_backup;
 #[path = "local_ui.rs"]
 mod ui;
-pub(crate) use ui::{plugin_tag, sidebar_plugin_tag, SettingsNavigation};
+pub(crate) use ui::{plugin_setting_switch_row, plugin_tag, sidebar_plugin_tag, SettingsNavigation};
 use super::{fail, Result};
 use crate::plugin_status::{PluginStatus, StatusHealth, StatusLayout};
 use crate::plugin_canvas::Canvas;
@@ -1137,7 +1137,7 @@ impl Package {
             input["codexTasks"] = codex.clone();
         }
         #[cfg(windows)]
-        let is_action = matches!(&call, Call::Action { .. });
+        let can_request_host_launch = call.can_request_host_launch();
         let now = match mock.and_then(|mock| mock.now) {
             Some(millis) => chrono::DateTime::from_timestamp_millis(millis)
                 .ok_or_else(|| fail("模拟输入 now 超出 Unix 毫秒时间戳的范围"))?,
@@ -1186,7 +1186,7 @@ impl Package {
         }
         #[cfg(windows)]
         if output.open_codex_task.as_ref().is_some_and(|task| {
-            !is_action || codex.is_none() || !self.manifest.has_capability("codex.tasks")
+            !can_request_host_launch || codex.is_none() || !self.manifest.has_capability("codex.tasks")
                 || !crate::plugin_status::valid_text(&task.id, 128)
         }) {
             return Err(fail("打开 Codex 会话需要用户点击已授权的 Codex 任务动作"));
@@ -1380,8 +1380,6 @@ pub struct LocalPlugins {
     #[cfg(windows)]
     official_market: market_state::OfficialMarket,
     #[cfg(windows)]
-    stable_market: market_state::OfficialMarket,
-    #[cfg(windows)]
     market_job: Option<market_state::MarketJob>,
     #[cfg(windows)]
     market_favorites: BTreeMap<String, String>,
@@ -1389,8 +1387,6 @@ pub struct LocalPlugins {
     market_browse_preferences: MarketBrowsePreferences,
     #[cfg(windows)]
     market_metrics: market_metrics::MarketMetrics,
-    #[cfg(windows)]
-    stable_market_metrics: Option<market_metrics::MarketMetrics>,
     invalid: std::collections::BTreeSet<String>,
     dir: PathBuf,
     records: BTreeMap<String, Record>,
@@ -1438,8 +1434,6 @@ impl LocalPlugins {
             #[cfg(windows)]
             official_market: Default::default(),
             #[cfg(windows)]
-            stable_market: Default::default(),
-            #[cfg(windows)]
             market_job: None,
             #[cfg(windows)]
             market_favorites: Default::default(),
@@ -1447,9 +1441,6 @@ impl LocalPlugins {
             market_browse_preferences: MarketBrowsePreferences::read(&dir),
             #[cfg(windows)]
             market_metrics: market_metrics::MarketMetrics::open(&dir),
-            #[cfg(windows)]
-            stable_market_metrics: market::IS_PREVIEW_BUILD
-                .then(|| market_metrics::MarketMetrics::open_stable_view(&dir)),
             invalid: Default::default(),
             #[cfg(feature = "sdk-material")]
             selected_material: Self::read_material_id(&dir),
@@ -2341,6 +2332,7 @@ impl LocalPlugins {
                 #[cfg(not(windows))]
                 let settings_due = false;
                 !self.jobs.contains_key(*id)
+                    && !self.interactions.holds_page(id)
                     && !self.interactions.notices.contains_key(*id)
                     && r.enabled
                     && r.package.as_ref().is_some_and(|pkg| {
@@ -2376,7 +2368,7 @@ impl LocalPlugins {
             #[cfg(not(windows))]
             let settings_refresh = false;
             let call = if settings_refresh { Call::Refresh } else { self.interactions.pop_call(&id) };
-            let is_action = matches!(&call, Call::Action { .. });
+            let is_action = matches!(&call, Call::Action { .. } | Call::Interaction { .. });
             let keyboard_event = call.host_event_id(EventName::KeyboardKey).map(str::to_owned);
             let mut r = self.records[&id].clone();
             let today = today.to_owned();

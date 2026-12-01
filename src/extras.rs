@@ -1749,6 +1749,101 @@ pub(crate) fn settings_control_row(ui:&mut egui::Ui,title:&str,label_width:f32,c
         content
     }).inner
 }
+fn wechat_shortcut_control(ui: &mut egui::Ui, value: &mut String) {
+    use crate::model::WechatWakeShortcut;
+    ui.push_id("wechat-shortcut-control", |ui| {
+        let state_id = ui.id().with("recorder");
+        let manual_id = ui.id().with("manual");
+        let active = ui.data(|d| d.get_temp::<egui::Id>(state_id));
+        let mut manual = ui.data(|d| d.get_temp::<bool>(manual_id)).unwrap_or_default();
+        let recording = active.is_some_and(|id| ui.memory(|m| m.has_focus(id)))
+            && ui.input(|i| i.focused);
+        if active.is_some() && !recording {
+            ui.data_mut(|d| d.remove::<egui::Id>(state_id));
+        }
+
+        let mut clear = false;
+        let response = settings_control_row(ui, crate::tr!("组合键", "Shortcut"), SETTINGS_LABEL_W, |ui| {
+            let caption = if recording {
+                crate::tr!("请按下组合键", "Press shortcut")
+            } else if value.is_empty() {
+                crate::tr!("点击设置", "Click to set")
+            } else {
+                value.as_str()
+            };
+            let mut button = egui::Button::new(caption).min_size(egui::vec2(138.0, 26.0));
+            if recording {
+                button = button.stroke(ui.visuals().selection.stroke);
+            }
+            let r = ui.add(button);
+            if !value.is_empty() {
+                clear = ui.small_button("×")
+                    .on_hover_text(crate::tr!("清除微信组合键", "Clear WeChat shortcut")).clicked();
+            }
+            r
+        });
+        let mut stop = active.is_some() && !recording;
+        if recording {
+            let outside_click = ui.input(|i| {
+                i.pointer.any_pressed() && !i.pointer.interact_pos().is_some_and(|p| response.rect.contains(p))
+            });
+            if outside_click {
+                stop = true;
+            } else {
+                let event = ui.input(|i| i.events.iter().rev().find_map(|event| match event {
+                    egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
+                    _ => None,
+                }));
+                if let Some((key, modifiers)) = event {
+                    let key_name = key.name();
+                    let mut parts = Vec::with_capacity(4);
+                    if modifiers.ctrl { parts.push("Ctrl"); }
+                    if modifiers.alt { parts.push("Alt"); }
+                    if modifiers.shift { parts.push("Shift"); }
+                    parts.push(key_name);
+                    let candidate = parts.join("+");
+                    if key == egui::Key::Escape || (!modifiers.mac_cmd && WechatWakeShortcut::parse(&candidate).is_some()) {
+                        ui.input_mut(|i| i.consume_key(modifiers, key));
+                        if key != egui::Key::Escape { *value = candidate; }
+                        stop = true;
+                    }
+                }
+            }
+        } else if response.clicked() && !stop && !clear {
+            response.request_focus();
+            ui.data_mut(|d| d.insert_temp(state_id, response.id));
+            ui.ctx().request_repaint();
+        }
+        if clear {
+            value.clear();
+            stop = true;
+        }
+        if stop {
+            if let Some(id) = active { ui.memory_mut(|m| m.surrender_focus(id)); }
+            ui.data_mut(|d| d.remove::<egui::Id>(state_id));
+            ui.ctx().request_repaint();
+        }
+        settings_control_row(ui, "", SETTINGS_LABEL_W, |ui| {
+            ui.horizontal(|ui| {
+                let r = ui.small_button(if manual {
+                    crate::tr!("收起手动输入", "Hide manual input")
+                } else {
+                    crate::tr!("手动输入", "Enter manually")
+                });
+                if r.clicked() {
+                    manual = !manual;
+                    ui.data_mut(|d| d.insert_temp(manual_id, manual));
+                }
+                if manual {
+                    ui.add(egui::TextEdit::singleline(value).desired_width(124.0).char_limit(48)
+                        .hint_text("Ctrl+Alt+W"));
+                }
+                r
+            }).inner
+        });
+    });
+}
+
 fn mail_connection_choice(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, use_windows_proxy: &mut bool) -> bool {
     let before = *use_windows_proxy;
     let direct = crate::tr!("直连（默认）", "Direct (default)");
@@ -1997,11 +2092,16 @@ impl App {
         #[cfg(feature="sdk-js")]
         let icon = settings_tab_module(start).and_then(|page|self.plugins.appearance_icon(page,true)).unwrap_or(icon);
         let selected = (start..=end).contains(&self.settings_tab);
-        if settings_sidebar_row(
+        let response = settings_sidebar_row(
             ui, name, icon, row_h, selected, start == SETTINGS_TAB_WIRELESS, None,
             #[cfg(feature="sdk-js")]
             None,
-        ).clicked() && !selected {
+        );
+        #[cfg(all(windows, feature="sdk-js"))]
+        let opened_listings = start == SETTINGS_TAB_PLUGINS && self.plugins.sidebar_market_listings(ui, &response);
+        #[cfg(not(all(windows, feature="sdk-js")))]
+        let opened_listings = false;
+        if opened_listings || (response.clicked() && !selected) {
             self.settings_tab = start;
             #[cfg(feature="sdk-js")]
             { self.settings_plugin = None; }
@@ -2066,7 +2166,8 @@ impl App {
         }
         self.module_on(page)
     }
-    pub fn settings_ui(&mut self,ctx:&egui::Context,autostart:bool){
+    pub fn settings_ui(&mut self,ctx:&egui::Context,autostart:impl Into<crate::model::AutostartState>){
+        let autostart=autostart.into();
         // 设置弹窗独立于页面的灰显区域。模块关掉后撤下弹窗，避免继续操作。
         if !self.module_on(crate::app::MAIL_PAGE) {self.mail.form.open=false;}
         if !self.module_on(crate::app::CALENDAR_PAGE) {self.calendar.form.dismiss_add_dialog();}
@@ -2105,6 +2206,8 @@ impl App {
             }
             if ctx.input(|i|i.viewport().close_requested()){self.settings_open=false;self.quota_close_connection();self.calendar.form.dismiss_add_dialog();}
             let before=format!("{:?}",self.settings);
+            #[cfg(all(windows, feature="sdk-js"))]
+            ctx.request_repaint_after(self.plugins.poll_market_listings());
             #[cfg(feature="sdk-js")]
             let plugin_pages: Vec<_> = self.plugins.standalone_settings_pages()
                 .map(|(id, name)| (id.to_owned(), name.to_owned())).collect();
@@ -2506,9 +2609,14 @@ impl App {
                         });
                         settings_label(ui,crate::tr!("启动", "Startup"));
                         settings_card(ui,|ui|{
-                            let mut a=autostart;
-                            setting_row(ui,crate::tr!("开机启动", "Start with Windows"),"",&mut a);
-                            if a!=autostart{self.pending.push(Cmd::ToggleAutostart);}
+                            use crate::model::AutostartState;
+                            let enabled=autostart==AutostartState::On;
+                            let mut a=enabled;
+                            let hint=if autostart==AutostartState::DisabledByWindows {
+                                crate::tr!("Windows 已禁用此启动项。点击开关前往系统设置。", "Windows has disabled this startup entry. Use the switch to open Windows Settings.")
+                            }else{""};
+                            setting_row(ui,crate::tr!("开机启动", "Start with Windows"),hint,&mut a);
+                            if a!=enabled{self.pending.push(Cmd::SetAutostart(a));}
                             ui.separator();
                             setting_row(ui,crate::tr!("全屏时隐藏", "Hide in Full Screen"),crate::tr!("全屏隐藏岛仔，健康提醒静默保留", "Hide Daozai during full-screen activity. Health alerts stay quiet."),&mut self.settings.hide_fullscreen);
                             ui.separator();
@@ -2688,7 +2796,23 @@ impl App {
                                 setting_row(ui,crate::tr!("展开时显示歌词", "Lyrics in Expanded View"),crate::tr!("在播放器右侧同步滚动", "Scroll synced lyrics beside playback controls"),&mut self.settings.lyrics_enabled);
                                 self.show_lyrics=self.settings.lyrics_enabled;
                                 #[cfg(feature="sdk-js")]
-                                self.plugins.appearance_picker(ui,crate::sdk_spike::local::appearance_assets::Kind::Lyrics,None);
+                                {
+                                    self.plugins.appearance_picker(ui,crate::sdk_spike::local::appearance_assets::Kind::Lyrics,None);
+                                    if self.plugins.lyrics_surface(true).is_some() {
+                                        if crate::sdk_spike::local::plugin_setting_switch_row(ui,"island-lyric-style",
+                                            crate::tr!("岛上歌词样式","Island lyric styling"),
+                                            crate::tr!("收起时使用所选插件样式","Use the selected plugin style when collapsed"),self.settings.island_lyric_style,true) {
+                                            self.settings.island_lyric_style=!self.settings.island_lyric_style;
+                                        }
+                                    }
+                                    if self.plugins.lyrics_surface(false).is_some() {
+                                        if crate::sdk_spike::local::plugin_setting_switch_row(ui,"expanded-lyric-style",
+                                            crate::tr!("展开页歌词样式","Expanded lyric styling"),
+                                            crate::tr!("展开时使用所选插件样式","Use the selected plugin style in the expanded view"),self.settings.expanded_lyric_style,true) {
+                                            self.settings.expanded_lyric_style=!self.settings.expanded_lyric_style;
+                                        }
+                                    }
+                                }
                                 ui.separator();
                                 let mut advance=-self.settings.lyric_delay_ms as f64/1000.0;
                                 if setting_number(ui,crate::tr!("时间偏移", "Timing Offset"),&mut advance,-5.0,5.0,crate::tr!(" 秒", " sec"),0.1){self.settings.lyric_delay_ms=(-advance*1000.0).round()as i32;}
@@ -2826,13 +2950,10 @@ impl App {
                                             WechatWakeMethod::Shortcut=>crate::tr!("适合微信单开且缩进托盘。点击提醒时模拟一次按键，未能唤起时改用系统托盘。", "Use with one WeChat account in the tray. Clicking an alert tries the shortcut first, then the system tray."),
                                         });
                                         if self.settings.wechat_wake_method==WechatWakeMethod::Shortcut {
-                                            settings_control_row(ui,crate::tr!("组合键", "Shortcut"),SETTINGS_LABEL_W,|ui|{
-                                                ui.add(egui::TextEdit::singleline(&mut self.settings.wechat_wake_shortcut)
-                                                    .desired_width(160.0).char_limit(48).hint_text(crate::tr!("例如 Ctrl+Alt+W", "e.g. Ctrl+Alt+W")))
-                                            });
-                                            settings_hint(ui,crate::tr!("填入微信「设置 → 快捷键」里的「显示/隐藏窗口」组合键。微信改键后，请在这里同步更新。", "Enter the Show/Hide Window shortcut from WeChat Settings → Shortcuts. Update it here if it changes in WeChat."));
+                                            wechat_shortcut_control(ui, &mut self.settings.wechat_wake_shortcut);
+                                            settings_hint(ui,crate::tr!("先在岛仔录入组合键，再到微信「设置 → 快捷键」，把「显示/隐藏窗口」设成同一组键。如果微信已占用这组键，请在岛仔点「手动输入」。", "Record the shortcut in Daozai first, then set the same keys for Show/Hide Window in WeChat Settings → Shortcuts. If WeChat already uses those keys, choose Enter manually in Daozai."));
                                             if !self.settings.wechat_wake_shortcut.trim().is_empty() && WechatWakeShortcut::parse(&self.settings.wechat_wake_shortcut).is_none() {
-                                                ui.add(egui::Label::new(egui::RichText::new(crate::tr!("当前使用系统托盘。组合键需用 Ctrl、Alt 或 Shift 搭配字母、数字或 F1–F12。", "Using the system tray. Use Ctrl, Alt, or Shift with a letter, number, or F1–F12.")).size(11.5).color(Color32::from_rgb(230,150,40))).wrap());
+                                                ui.add(egui::Label::new(egui::RichText::new(crate::tr!("当前使用系统托盘。组合键需用 Ctrl、Alt 或 Shift 搭配字母、数字、空格或 F1–F12。", "Using the system tray. Use Ctrl, Alt, or Shift with a letter, number, Space, or F1–F12.")).size(11.5).color(Color32::from_rgb(230,150,40))).wrap());
                                             }
                                         }
                                     });});
