@@ -39,6 +39,16 @@ impl Fixture {
         settle(&mut host);
         Ok(host)
     }
+
+    fn pinned_host(&self, script: &str) -> Result<LocalPlugins> {
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&self.manifest)?)?;
+        manifest["capabilities"].as_array_mut().unwrap().extend([json!("island.pinned"), json!("status.canvas")]);
+        fs::write(&self.manifest, manifest.to_string())?;
+        fs::write(self.root.join("main.js"), script)?;
+        let mut host = self.host()?;
+        host.set_pinned(ID, true)?;
+        Ok(host)
+    }
 }
 
 impl Drop for Fixture {
@@ -77,6 +87,113 @@ fn queue_note(host: &mut LocalPlugins, current: u64, note: &str) -> bool {
         current,
         ClickTarget::Button(0),
     )
+}
+
+#[test]
+fn pinned_entry_refresh_and_action_follow_the_clicked_view() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut host = fixture.pinned_host(r#"
+function refresh({storage, pinnedEntry, supports_pinned_primary}) {
+    const detail = pinnedEntry && pinnedEntry.view + "/" + pinnedEntry.item;
+    return {
+        status: {state:"idle", label:detail || "全部", actions:[{id:"save",label:"保存"}]},
+        pinned: {text:"今日", primary:supports_pinned_primary ? {view:"tasks",item:"today"} : undefined},
+        storage: detail ? {...storage, seen:(storage?.seen || 0) + 1} : storage
+    };
+}
+function action(input) {
+    const output = refresh(input);
+    output.storage = {...input.storage, clicked:output.status.label};
+    return output;
+}"#)?;
+    assert_eq!(shown(&host), "全部");
+    assert!(!host.open_pinned_entry(ID, "tasks", Some("other")));
+    assert!(!host.open_pinned_entry("another.plugin", "tasks", Some("today")));
+    assert!(host.open_pinned_entry(ID, "tasks", Some("today")));
+    host.tick(true, true, TODAY);
+    assert!(host.jobs.contains_key(ID));
+    host.clear_pinned_entry();
+    settle(&mut host);
+    assert_eq!(shown(&host), "全部");
+    assert!(host.records[ID].storage["seen"].is_null());
+
+    assert!(host.open_pinned_entry(ID, "tasks", Some("today")));
+    settle(&mut host);
+    assert_eq!(shown(&host), "tasks/today");
+    assert_eq!(host.records[ID].storage["seen"], 1);
+    assert!(host.submit_action(&egui::Context::default(), ID, revision(&host), ClickTarget::Button(0)));
+    host.clear_pinned_entry();
+    settle(&mut host);
+    assert_eq!(shown(&host), "全部");
+    assert_eq!(host.records[ID].storage["clicked"], "tasks/today");
+
+    host.set_pinned(ID, false)?;
+    assert!(!host.open_pinned_entry(ID, "tasks", Some("today")));
+    Ok(())
+}
+
+#[test]
+fn pinned_shortcuts_match_the_current_button_and_report_only_its_own_result() -> Result<()> {
+    use PinnedActionResult::*;
+    let fixture = Fixture::new()?;
+    let mut host = fixture.pinned_host(r#"
+function refresh({storage}) {
+    const actions = [{id:"save",label:"记一次"}, {id:"copy",label:"复制",copy:"7832"}, {id:"fail",label:"失败"}];
+    const canvas = actions.map(({id,label}) => ({
+        width:32, nodes:[{rect:[1,1,12,12],fill:"$accent"}], primary:{action:id,label}
+    }));
+    return {status:{state:"idle",label:"便签",actions}, pinned:{canvas}, storage};
+}
+
+function action(input) {
+    if (input.action.id === "fail") throw Error("模拟操作失败");
+    return refresh({storage:{count:(input.storage?.count || 0) + 1}});
+}"#)?;
+    let ctx = egui::Context::default();
+    let out = ctx.run(Default::default(), |ctx| {
+        assert_eq!(host.submit_pinned_action(ctx, ID, "copy", "记一次"), Unavailable);
+        assert_eq!(host.submit_pinned_action(ctx, ID, "copy", "复制"), Copied);
+    });
+    assert!(out.platform_output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(s) if s == "7832")));
+    assert!(!host.interactions.has_call(ID));
+    assert_eq!(host.submit_pinned_action(&ctx, ID, "save", "记一次"), Queued);
+    assert_eq!(host.submit_pinned_action(&ctx, ID, "save", "记一次"), Unavailable);
+    assert_eq!(host.take_pinned_action_result(), None);
+    settle(&mut host);
+    assert_eq!(host.records[ID].storage["count"], 1);
+    assert_eq!(host.take_pinned_action_result(), Some(true));
+    assert_eq!(host.take_pinned_action_result(), None);
+    assert_eq!(host.submit_pinned_action(&ctx, ID, "fail", "失败"), Queued);
+    settle(&mut host);
+    assert_eq!(host.take_pinned_action_result(), Some(false));
+    assert_eq!(host.records[ID].storage["count"], 1);
+    host.enable(ID, false)?;
+    assert_eq!(host.submit_pinned_action(&ctx, ID, "copy", "复制"), Unavailable);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn pinned_shortcut_keeps_the_browser_confirmation_on_the_host() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut manifest: Value = serde_json::from_str(MANIFEST)?;
+    manifest["capabilities"].as_array_mut().unwrap().push(json!("browser.open"));
+    fs::write(&fixture.manifest, manifest.to_string())?;
+    let mut host = fixture.pinned_host(r#"
+function refresh() {
+    return {pinned:{text:"书签",primary:{action:"open",label:"打开"}},
+            status:{state:"idle",label:"书签",actions:[{id:"open",label:"打开",open:"https://example.org/notes"}]}};
+}"#)?;
+    let ctx = egui::Context::default();
+    let out = ctx.run(Default::default(), |ctx| {
+        assert_eq!(host.submit_pinned_action(ctx, ID, "open", "打开"), PinnedActionResult::NeedsPage);
+    });
+    assert!(!out.platform_output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::OpenUrl(_))));
+    assert!(host.island_prompt_pending());
+    host.cancel_browser_link();
+    assert!(!host.island_prompt_pending());
+    assert!(!host.interactions.has_call(ID));
+    Ok(())
 }
 
 #[test]
@@ -290,6 +407,88 @@ fn duplicate_focus_event_is_discarded_and_disabled_plugins_do_not_replay_it() ->
 
 #[cfg(windows)]
 #[test]
+fn input_status_component_defaults_to_pinned_without_a_page_and_keeps_unpin() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let dir = fixture.root.join("component");
+    let mut host = LocalPlugins::open(dir.clone());
+    let id = "daozai.input-status";
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples/input-status/plugin.json");
+    host.install(&path)?;
+    host.enable(id, true)?;
+    host.set_input_state(crate::input::PluginInputState {caps_lock:true, ..Default::default()});
+    settle(&mut host);
+    assert_eq!(host.pinned_displays(false).0.len(), 1);
+    assert!(host.status_pages().next().is_none());
+    assert!(host.independent_status_page_preferences().next().is_none());
+    assert!(host.standalone_settings_pages().next().is_none());
+    assert_eq!(host.settings_destination(id), Some(crate::extras::SETTINGS_TAB_PAGES));
+
+    host.set_pinned(id, false)?;
+    host.enable(id, false)?;
+    drop(host);
+    let mut host = LocalPlugins::open(dir);
+    host.enable(id, true)?;
+    host.set_input_state(crate::input::PluginInputState {caps_lock:true, ..Default::default()});
+    settle(&mut host);
+    assert!(host.pinned_displays(false).0.is_empty(), "重新启用应保留取消常驻的选择");
+    host.set_pinned(id, true)?;
+    assert_eq!(host.pinned_displays(false).0.len(), 1);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn input_state_refreshes_subscribers_with_the_latest_snapshot() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("main.js"), r#"
+function refresh(input) {
+    const state = input.inputState;
+    const label = state === undefined ? "无订阅" : state === null ? "等待采样" :
+        [+state.capsLock, +state.numLock, +state.scrollLock, state.language, state.mode, state.method].join("/");
+    return {status:{state:"idle",label}};
+}"#)?;
+    let mut host = fixture.host()?;
+    assert_eq!(shown(&host), "无订阅");
+    let initial = crate::input::PluginInputState {
+        caps_lock: false, num_lock: true, scroll_lock: false, language: Some("zh-CN".into()),
+        mode: Some("native".into()), method: Some("微软拼音".into()),
+    };
+    let original = revision(&host);
+    host.set_input_state(initial.clone());
+    settle(&mut host);
+    assert_eq!(revision(&host), original);
+    host.uninstall(ID, false)?;
+    drop(host);
+
+    let mut manifest: Value = serde_json::from_str(MANIFEST)?;
+    manifest["capabilities"].as_array_mut().unwrap().push(json!("input.state"));
+    fs::write(&fixture.manifest, manifest.to_string())?;
+    let mut host = fixture.host()?;
+    assert_eq!(shown(&host), "等待采样");
+    host.set_input_state(initial.clone());
+    host.tick(true, true, TODAY);
+    assert!(host.jobs.contains_key(ID));
+    let mut latest = initial.clone();
+    latest.mode = Some("alphanumeric".into());
+    host.set_input_state(latest.clone());
+    settle(&mut host);
+    assert_eq!(shown(&host), "0/1/0/zh-CN/alphanumeric/微软拼音");
+    let current = revision(&host);
+    host.set_input_state(latest);
+    settle(&mut host);
+    assert_eq!(revision(&host), current);
+
+    host.enable(ID, false)?;
+    host.set_input_state(initial);
+    settle(&mut host);
+    host.enable(ID, true)?;
+    settle(&mut host);
+    assert_eq!(shown(&host), "0/1/0/zh-CN/native/微软拼音");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
 fn device_use_consent_is_per_plugin_and_revoking_it_discards_queued_events() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut manifest: Value = serde_json::from_str(MANIFEST)?;
@@ -375,7 +574,7 @@ fn notices_respect_disable_deduplication_cooldown_and_restart() -> Result<()> {
 }
 
 #[test]
-fn status_page_egui_button_submits_form_and_updates_output() -> Result<()> {
+fn status_page_egui_button_submits_masked_form_and_updates_output() -> Result<()> {
     use super::super::management_test::{click, click_at, frame, has_text};
     use crate::paint::Card;
 
@@ -384,13 +583,16 @@ fn status_page_egui_button_submits_form_and_updates_output() -> Result<()> {
     let current = revision(&host);
     let ctx = egui::Context::default();
     crate::theme::load_fonts(&ctx);
+    let block_actions = std::cell::Cell::new(true);
     let mut draw = |ui: &mut egui::Ui| {
         let card = Card::new(ui, egui::Pos2::ZERO, ui.max_rect());
         host.draw_status_controls(
             &card,
             ID,
             crate::plugin_status_ui::StatusBackdrop { palette: None, island: eframe::egui::Color32::BLACK },
-            false,
+            true,
+            block_actions.get(),
+            crate::display_layout::DEFAULT_INTERACTION_INTERVAL,
         );
     };
     let before = frame(&ctx, vec![], &mut draw);
@@ -404,6 +606,8 @@ fn status_page_egui_button_submits_form_and_updates_output() -> Result<()> {
         vec![egui::Event::Text("今天整理素材".into())],
         &mut draw,
     );
+    click(&ctx, "添加", &mut draw);
+    block_actions.set(false);
     click(&ctx, "添加", draw);
     settle(&mut host);
 
@@ -413,7 +617,9 @@ fn status_page_egui_button_submits_form_and_updates_output() -> Result<()> {
             &card,
             ID,
             crate::plugin_status_ui::StatusBackdrop { palette: None, island: eframe::egui::Color32::BLACK },
+            true,
             false,
+            crate::display_layout::DEFAULT_INTERACTION_INTERVAL,
         );
     });
     assert!(has_text(&after, "便签 1 / 8"));
@@ -428,7 +634,9 @@ fn status_page_egui_button_submits_form_and_updates_output() -> Result<()> {
             &card,
             ID,
             crate::plugin_status_ui::StatusBackdrop { palette: None, island: eframe::egui::Color32::BLACK },
+            true,
             false,
+            crate::display_layout::DEFAULT_INTERACTION_INTERVAL,
         );
     });
     settle(&mut host);
@@ -456,7 +664,10 @@ fn canvas_fields_stay_in_the_canvas_and_submit_the_focused_draft() -> Result<()>
     fs::write(&fixture.manifest, manifest.to_string())?;
     fs::write(fixture.root.join("main.js"), r#"
 function refresh({storage}) {
-    return {canvas: {height: 230, nodes: [{rect:[0,0,387,230],fill:"$card"}]},
+    return {canvas: {height: 230, nodes: [
+        {rect:[0,0,387,230],fill:"$card"},
+        {rect:[4,65,106,26],fill:"$accent",hit:{action:"canvas-click"}},
+    ]},
         storage,
         status: {
             state:"idle",label:"便签",
@@ -478,7 +689,9 @@ function action({action}) {
         host.draw_status_controls(
             &card, ID,
             crate::plugin_status_ui::StatusBackdrop { palette: None, island: egui::Color32::BLACK },
+            true,
             false,
+            crate::display_layout::DEFAULT_INTERACTION_INTERVAL,
         );
     };
     let page = frame(&ctx, vec![], &mut draw);
@@ -506,6 +719,22 @@ function action({action}) {
     settle(&mut host);
     assert_eq!(host.records[ID].storage["id"], "search");
     assert_eq!(host.records[ID].storage["form"]["search"], "素材");
+
+    let mut draw = |ui: &mut egui::Ui| {
+        let card = Card::new(ui, egui::Pos2::ZERO, ui.max_rect());
+        host.draw_status_controls(
+            &card, ID,
+            crate::plugin_status_ui::StatusBackdrop { palette: None, island: egui::Color32::BLACK },
+            true, false,
+            crate::display_layout::DEFAULT_INTERACTION_INTERVAL,
+        );
+    };
+    frame(&ctx, vec![], &mut draw);
+    // Canvas starts 42 points below the top, with node coordinates scaled by the viewport.
+    let scale = crate::plugin_status_ui::STATUS_CANVAS_SCALE;
+    click_at(&ctx, egui::pos2(crate::app::STATUS_BODY_MARGIN + 50.0 * scale, 42.0 + 78.0 * scale), draw);
+    settle(&mut host);
+    assert_eq!(host.records[ID].storage["id"], "canvas-click");
     Ok(())
 }
 
@@ -647,7 +876,12 @@ fn saved_browser_links_require_an_explicit_confirmation() -> Result<()> {
         assert!(host.submit_action(&ctx, ID, current, ClickTarget::Item(0)));
         let bounds = egui::Rect::from_min_size(min, egui::vec2(350., 192.));
         let mut draw = |ui: &mut egui::Ui| {
-            host.draw_browser_link_confirmation(&Card::new(ui, bounds.min, bounds), ID, false);
+            host.draw_status_controls(
+                &Card::new(ui, bounds.min, bounds), ID,
+                crate::plugin_status_ui::StatusBackdrop { palette: None, island: egui::Color32::BLACK },
+                true, false,
+                crate::display_layout::DEFAULT_INTERACTION_INTERVAL,
+            );
         };
         frame(&ctx, vec![], &mut draw);
         let out = frame(&ctx, vec![], &mut draw);
@@ -691,7 +925,7 @@ fn declarative_island_interactions_are_bounded_and_return_typed_results() -> Res
         (InteractionOutcome::Timeout, json!({"outcome":"timeout"})),
     ] {
         let mut input = json!({});
-        let call = Call::Interaction { id:"choose".into(), form: Values::new(), outcome };
+        let call = Call::Interaction { id:"choose".into(), form: Values::new(), outcome, entry: None };
         #[cfg(windows)]
         assert!(!call.can_request_host_launch());
         let entry = call.prepare(&mut input);
@@ -699,7 +933,7 @@ fn declarative_island_interactions_are_bounded_and_return_typed_results() -> Res
         assert_eq!(input["action"], json!({"id":"choose","form":{},"interaction":expected}));
     }
     #[cfg(windows)]
-    assert!(Call::Action { id: "launch".into(), form: Values::new() }.can_request_host_launch());
+    assert!(Call::Action { id: "launch".into(), form: Values::new(), entry: None }.can_request_host_launch());
     Ok(())
 }
 
@@ -723,7 +957,14 @@ fn status_click_opens_only_declarative_prompt_and_finishes_once() -> Result<()> 
     assert!(host.island_prompt_pending() && !host.interactions.has_call(ID));
     {
         let bounds = egui::Rect::from_min_size(egui::pos2(70.,22.), egui::vec2(345.,184.));
-        let mut draw = |ui: &mut egui::Ui| host.draw_plugin_prompt(&Card::new(ui,bounds.min,bounds),ID,false);
+        let mut draw = |ui: &mut egui::Ui| {
+            host.draw_status_controls(
+                &Card::new(ui, bounds.min, bounds), ID,
+                crate::plugin_status_ui::StatusBackdrop { palette: None, island: egui::Color32::BLACK },
+                true, false,
+                crate::display_layout::DEFAULT_INTERACTION_INTERVAL,
+            );
+        };
         let initial = frame(&ctx, vec![], &mut draw);
         assert!(initial.platform_output.commands.iter().all(|cmd| !matches!(cmd, egui::OutputCommand::OpenUrl(_))));
         click(&ctx, "Compact", draw);

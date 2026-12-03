@@ -26,7 +26,8 @@ mod navigation_icon;
 pub(crate) use navigation_icon::NavigationIcon;
 #[path = "pinned.rs"]
 mod pinned;
-pub(crate) use pinned::PinnedDisplay;
+pub(crate) use pinned::{PinnedDisplay, PinnedPrimary};
+pub(crate) use interactions::PinnedActionResult;
 #[path = "cover.rs"]
 mod cover;
 #[cfg(windows)]
@@ -41,6 +42,12 @@ mod market_state;
 #[cfg(windows)]
 #[path = "source_https.rs"]
 mod source_https;
+#[cfg(windows)]
+#[path = "source_request.rs"]
+mod source_request;
+#[cfg(windows)]
+#[path = "source_secrets.rs"]
+mod source_secrets;
 #[path = "source_read.rs"]
 mod source_read;
 #[path = "script_settings.rs"]
@@ -61,7 +68,7 @@ use crate::plugin_canvas::Canvas;
 use crate::quota_plugin::PluginQuota;
 use capabilities::Surface;
 use cover::{CoverPng, COVER_FILE};
-use interactions::{Call, EventName, InteractionState, NoticeHistory, ScriptNotice};
+use interactions::{Call, EventName, InteractionState, NoticeHistory, PinnedEntry, ScriptNotice};
 use script_settings::{valid_field, valid_fields, Choice};
 use package_data::PackageData;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -338,7 +345,7 @@ impl Record {
                 && package_data::valid_snapshot(&manifest.data, &package.data)
                 && package.settings_info_rows().is_ok()
                 && (package.canvas_images.is_empty()
-                    || manifest.has_capability("status.canvas") && canvas_images::valid_snapshot(&package.canvas_images))
+                    || manifest.supports_canvas_images() && canvas_images::valid_snapshot(&package.canvas_images))
                 && package.validate_mail_view().is_ok()
                 && package.validate_page_shortcut_colors().is_ok()
                 && package.validate_appearance().is_ok()
@@ -517,6 +524,14 @@ impl Manifest {
         self.runtime == "assets" && self.capabilities.as_slice() == ["navigation.shortcuts"]
     }
 
+    fn is_pinned_component(&self) -> bool {
+        self.owner == "pages" && self.runtime == "js" && self.has_capability("island.pinned")
+    }
+
+    fn supports_canvas_images(&self) -> bool {
+        self.is_pinned_component() || self.has_capability("status.canvas")
+    }
+
     fn appearance_kind(&self) -> Option<appearance_assets::Kind> {
         appearance_assets::Kind::of(self)
     }
@@ -636,6 +651,9 @@ impl Manifest {
         }
         if (m.has_capability("codex.tasks") || m.has_capability("file.drop")) && (!cfg!(windows) || m.owner != "status") {
             return Err(fail("Codex 任务与文件拖放需要 Windows 独立状态页"));
+        }
+        if m.has_capability("input.state") && (!cfg!(windows) || m.owner != "status" && !m.is_pinned_component()) {
+            return Err(fail("输入状态需要 Windows 状态页或页面管理中的常驻组件"));
         }
         #[cfg(windows)]
         {
@@ -899,7 +917,7 @@ impl Package {
         if let Some(entry) = package.font_entry() {
             package.font_assets = font_assets::read_local(entry, &base, package.font_base_size()?)?;
         }
-        if package.manifest.has_capability("status.canvas") {
+        if package.manifest.supports_canvas_images() {
             package.canvas_images = canvas_images::read(&base)?;
         }
         Ok(package)
@@ -1115,7 +1133,7 @@ impl Package {
         mock: Option<&devtools::MockInput>,
         logs: &mut Vec<String>,
     ) -> Result<(Output, String)> {
-        self.render_input_with_context(values, storage, today, source, call, mock, None, logs)
+        self.render_input_with_context(values, storage, today, source, call, mock, None, None, None, logs)
     }
 
     fn render_input_with_context(
@@ -1127,14 +1145,25 @@ impl Package {
         call: Call,
         mock: Option<&devtools::MockInput>,
         codex: Option<&Value>,
+        pinned_entry: Option<&PinnedEntry>,
+        input_state: Option<&crate::input::PluginInputState>,
         logs: &mut Vec<String>,
     ) -> Result<(Output, String)> {
         let mut input = json!({"settings":values,"storage":storage,"today":today});
-        if self.manifest.has_capability("island.pinned") && self.manifest.has_capability("status.canvas") {
+        if self.manifest.has_capability("island.pinned") && self.manifest.is_status_page() {
+            input["supports_pinned_primary"] = Value::Bool(true);
+            if let Some(entry) = pinned_entry {
+                input["pinnedEntry"] = serde_json::to_value(entry)?;
+            }
+        }
+        if self.manifest.has_capability("island.pinned") && self.manifest.supports_canvas_images() {
             input["supports_pinned_side_canvas"] = Value::Bool(true);
         }
         if let Some(codex) = codex.filter(|_| self.manifest.has_capability("codex.tasks")) {
             input["codexTasks"] = codex.clone();
+        }
+        if self.manifest.has_capability("input.state") {
+            input["inputState"] = serde_json::to_value(mock.and_then(|input| input.input_state.as_ref()).or(input_state))?;
         }
         #[cfg(windows)]
         let can_request_host_launch = call.can_request_host_launch();
@@ -1256,6 +1285,7 @@ impl Package {
         }
         if let Some(pinned) = &output.pinned {
             pinned.validate_canvas(self)?;
+            pinned.validate_primary(self, output.status.as_ref())?;
         }
         if !ready {
             output.status = None;
@@ -1337,6 +1367,8 @@ struct Job {
     cancelled: Arc<AtomicBool>,
     reading_source: bool,
     is_action: bool,
+    is_refresh: bool,
+    pinned_entry: Option<PinnedEntry>,
     settings_refresh: bool,
     keyboard_event: Option<String>,
     #[cfg(windows)]
@@ -1400,6 +1432,7 @@ pub struct LocalPlugins {
     status: BTreeMap<String, std::result::Result<(u64, PluginStatus), StatusHealth>>,
     interactions: InteractionState,
     keyboard_jump: Option<(String, usize)>,
+    input_state: Option<crate::input::PluginInputState>,
     #[cfg(windows)]
     device_use: device_use::Monitor,
     #[cfg(windows)]
@@ -1455,6 +1488,7 @@ impl LocalPlugins {
             status: BTreeMap::new(),
             interactions: InteractionState::default(),
             keyboard_jump: None,
+            input_state: None,
             #[cfg(windows)]
             device_use: Default::default(),
             #[cfg(windows)]
@@ -1559,7 +1593,18 @@ impl LocalPlugins {
         if !r.enabled || r.package.is_none() {
             self.forget_appearance(id)?;
         }
-        crate::model::atomic_write(&self.path(id), &serde_json::to_vec(&r)?)?;
+        let encoded = serde_json::to_vec(&r)?;
+        let pin_on_install = r.package.as_ref().is_some_and(|pkg| pkg.manifest.is_pinned_component())
+            && !self.is_pinned_component(id) && !self.pinned.order.iter().any(|item| item == id);
+        if pin_on_install {
+            let mut order = self.pinned.order.clone();
+            order.push(id.to_owned());
+            self.pinned.save(&self.dir, order)?;
+        }
+        if let Err(error) = crate::model::atomic_write(&self.path(id), &encoded) {
+            if pin_on_install { self.set_pinned(id, false)?; }
+            return Err(error.into());
+        }
         self.records.insert(id.into(), r);
         self.restore_pins();
         if shortcuts_changed {
@@ -1573,6 +1618,10 @@ impl LocalPlugins {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn is_pinned_component(&self, id: &str) -> bool {
+        self.records.get(id).and_then(|r| r.package.as_ref()).is_some_and(|pkg| pkg.manifest.is_pinned_component())
     }
 
     fn refresh_page_shortcuts(&mut self) {
@@ -1850,54 +1899,6 @@ impl LocalPlugins {
         self.records.get(id)?.source_grant()
     }
 
-    #[cfg(windows)]
-    fn set_source_grant(&mut self, id: &str, grant: Option<SourceGrant>) -> Result<()> {
-        self.set_source_grant_with_secret(id, grant, None)
-    }
-
-    #[cfg(windows)]
-    fn set_source_grant_with_secret(&mut self, id: &str, grant: Option<SourceGrant>, secret: Option<&str>) -> Result<()> {
-        let mut record = self.installed(id)?;
-        let kind = record.source_kind().ok_or_else(|| fail("此插件未声明数据源"))?;
-        if grant.as_ref().is_some_and(|grant| grant.kind() != kind) {
-            return Err(fail("数据源类型与插件申请不一致"));
-        }
-        let credential = record.network().and_then(|network| network.credential.as_ref());
-        let previous_secret = if let Some(grant) = grant.as_ref().filter(|grant| grant.kind() == SourceKind::Https) {
-            if !record.network().is_some_and(|network| network.accepts(grant)) {
-                return Err(fail("授权范围与插件的 HTTPS 数据源声明不一致"));
-            }
-            if let Some(config) = credential {
-                let secret = secret.ok_or_else(|| fail("请输入数据源密钥"))?;
-                config.header_value(secret)?;
-                self.forget_view(id);
-                let previous = source_https::load_secret(id)?;
-                source_https::save_secret(id, secret)?;
-                Some(previous)
-            } else {
-                None
-            }
-        } else {
-            if credential.is_some() && grant.is_none() {
-                self.forget_view(id);
-                source_https::delete_secret(id)?;
-            }
-            None
-        };
-        if record.source_grant != grant {
-            record.source_grant = grant;
-            if let Err(error) = self.put(id, record) {
-                match previous_secret {
-                    Some(Some(previous)) => source_https::save_secret(id, &previous)?,
-                    Some(None) => source_https::delete_secret(id)?,
-                    None => {}
-                }
-                return Err(error);
-            }
-            self.forget_view(id);
-        }
-        Ok(())
-    }
     fn save(&mut self, id: &str, v: Values) -> Result<()> {
         let mut r = self.installed(id)?;
         #[cfg(windows)]
@@ -1989,6 +1990,17 @@ impl LocalPlugins {
         Ok(())
     }
 
+    pub(crate) fn set_input_state(&mut self, state: crate::input::PluginInputState) {
+        if self.input_state.as_ref() == Some(&state) {
+            return;
+        }
+        self.input_state = Some(state);
+        self.next.retain(|id, _| !self.records.get(id).is_some_and(|record| {
+            record.enabled && record.source_kind().is_none()
+                && record.package.as_ref().is_some_and(|pkg| pkg.manifest.has_capability("input.state"))
+        }));
+    }
+
     #[cfg(windows)]
     fn poll_codex_tasks(&mut self) {
         let active = |record: &Record| {
@@ -2006,12 +2018,16 @@ impl LocalPlugins {
     }
 
     fn uninstall(&mut self, id: &str, keep: bool) -> Result<()> {
-        let mut r = self.installed(id)?;
+        let record = self.installed(id)?;
         #[cfg(windows)]
-        if r.network().is_some_and(|network| network.credential.is_some()) {
-            self.forget_view(id);
-            source_https::delete_secret(id)?;
-        }
+        return source_secrets::with_changes(id, &source_secrets::cleared(record.network()), || {
+            self.finish_uninstall(id, keep, record)
+        });
+        #[cfg(not(windows))]
+        self.finish_uninstall(id, keep, record)
+    }
+
+    fn finish_uninstall(&mut self, id: &str, keep: bool, mut r: Record) -> Result<()> {
         #[cfg(feature = "sdk-material")]
         if self.selected_material.as_deref() == Some(id) {
             self.activate_material(None, false)?;
@@ -2184,6 +2200,10 @@ impl LocalPlugins {
                     && status.state != crate::plugin_status::StatusState::Offline)
             });
             let result = job.result.join().unwrap_or_else(|_| Err("插件线程退出".into()));
+            let stale_view = job.pinned_entry.as_ref() != self.interactions.entry_for(&id);
+            if stale_view && job.is_refresh {
+                continue;
+            }
             #[cfg(windows)]
             if let Ok(Rendered::Output(output, _)) = &result {
                 if let Some(task) = &output.open_codex_task {
@@ -2193,6 +2213,7 @@ impl LocalPlugins {
                         Err("请先授权 Codex 任务")
                     };
                     if let Err(error) = opened {
+                        self.interactions.finish_pinned_action(&id, false);
                         self.errors.insert(id, error.to_owned());
                         continue;
                     }
@@ -2209,6 +2230,9 @@ impl LocalPlugins {
                     }
                     Ok(Some(output))
                 });
+            if job.is_action {
+                self.interactions.finish_pinned_action(&id, matches!(&result, Ok(Some(_))));
+            }
             if let Some(next) = self.next.get_mut(&id) {
                 next.record_result(matches!(&result, Ok(Some(_))));
             }
@@ -2220,13 +2244,15 @@ impl LocalPlugins {
                     if let Some((event, page)) = job.keyboard_event.zip(goto.as_deref().and_then(plugin_keyboard::builtin_page)) {
                         self.keyboard_jump = Some((event, page));
                     }
-                    self.interactions.forms.remove(&id);
                     #[cfg(windows)]
                     if let Some(notice) = notice {
                         self.interactions.notices.insert(id.clone(), notice);
                     }
                     #[cfg(not(windows))]
                     let _ = notice;
+                    // 切页前受理的动作和事件照常生效，页面由新入口的刷新绘制。
+                    if stale_view { continue; }
+                    self.interactions.forms.remove(&id);
                     self.errors.remove(&id);
                     let Some(manifest) = self
                         .records
@@ -2291,6 +2317,7 @@ impl LocalPlugins {
                         }
                     }
                 }
+                _ if stale_view => {}
                 Ok(None) if preserve_status => {}
                 Ok(None) => {
                     self.errors.remove(&id);
@@ -2368,7 +2395,10 @@ impl LocalPlugins {
             #[cfg(not(windows))]
             let settings_refresh = false;
             let call = if settings_refresh { Call::Refresh } else { self.interactions.pop_call(&id) };
+            let pinned_entry = call.pinned_entry(self.interactions.entry_for(&id)).cloned();
+            let worker_entry = pinned_entry.clone();
             let is_action = matches!(&call, Call::Action { .. } | Call::Interaction { .. });
+            let is_refresh = matches!(&call, Call::Refresh);
             let keyboard_event = call.host_event_id(EventName::KeyboardKey).map(str::to_owned);
             let mut r = self.records[&id].clone();
             let today = today.to_owned();
@@ -2402,6 +2432,8 @@ impl LocalPlugins {
             let script_logs = self.devtools.logs.clone();
             #[cfg(windows)]
             let codex = self.codex_tasks_granted(&id).then(|| self.codex_snapshot.clone());
+            let input_state = r.package.as_ref().filter(|pkg| pkg.manifest.has_capability("input.state"))
+                .and(self.input_state.as_ref()).cloned();
             let plugin_id = id.clone();
             let result = std::thread::Builder::new().name("daozai-plugin-read".into()).spawn(move || {
                 let source = match (cached_source, r.source_grant()) {
@@ -2449,7 +2481,7 @@ impl LocalPlugins {
                 #[cfg(not(windows))]
                 let codex_input: Option<Value> = None;
                 let output = package.render_input_with_context(
-                    &r.values, &r.storage, &today, source, call, None, codex_input.as_ref(), &mut logs,
+                    &r.values, &r.storage, &today, source, call, None, codex_input.as_ref(), worker_entry.as_ref(), input_state.as_ref(), &mut logs,
                 );
                 if worker_cancelled.load(Ordering::Acquire) {
                     return Err("读取已取消".into());
@@ -2484,6 +2516,8 @@ impl LocalPlugins {
                         cancelled,
                         reading_source,
                         is_action,
+                        is_refresh,
+                        pinned_entry,
                         settings_refresh,
                         keyboard_event,
                         #[cfg(windows)]
@@ -2496,6 +2530,7 @@ impl LocalPlugins {
                         next.record_result(false);
                     }
                     let message = if is_action {
+                        self.interactions.finish_pinned_action(&id, false);
                         "暂时无法启动插件操作，请稍后重试"
                     } else {
                         self.status.remove(&id);

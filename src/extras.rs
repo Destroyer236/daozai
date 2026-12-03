@@ -195,7 +195,9 @@ pub(crate) fn device_icon(c: &Card, kind: crate::bt::DeviceKind, x: f32, y: f32,
     device_icon_tinted(c,kind,x,y,size,Color32::WHITE);
 }
 pub(crate) fn device_icon_tinted(c: &Card, kind: crate::bt::DeviceKind, x: f32, y: f32, size: f32, tint: Color32) {
-    let icon=device_icon_source(kind);
+    monochrome_icon(c,device_icon_source(kind),x,y,size,tint);
+}
+fn monochrome_icon(c:&Card,icon:egui::ImageSource<'static>,x:f32,y:f32,size:f32,tint:Color32) {
     let rect=c.rect(x,y,size,size);
     let egui::ImageSource::Bytes{uri,bytes}=icon else{return};
     let pixels=(rect.width()*c.ui.ctx().pixels_per_point()).ceil() as u32;
@@ -224,9 +226,9 @@ fn notice_icon(c:&Card,x:f32,y:f32,a:&Alert) {
         },
         "大写锁定"=>{
             let ink=if a.body=="已开启"{theme::GREEN}else{theme::GRAY};
-            c.poly(&[(x-8.0,y-1.0),(x,y-9.0),(x+8.0,y-1.0)],ink);
-            c.fill(x-3.0,y-1.5,6.0,6.5,0.5,ink);
-            c.fill(x-4.0,y+7.0,8.0,2.0,0.8,ink);
+            const SVG:&[u8]=concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d=""#,include_str!("../assets/settings-icons/caps-lock.path"),r#""/></svg>"#).as_bytes();
+            let icon=egui::ImageSource::Bytes{uri:"bytes://caps-lock.svg".into(),bytes:SVG.into()};
+            monochrome_icon(c,icon,x-12.0,y-12.0,24.0,ink);
         },
         "键盘输入语言"=>{
             c.stroke(x-10.0,y-8.5,20.0,17.0,4.0,1.2,theme::GRAY);
@@ -839,7 +841,7 @@ impl App {
                         if a.page==4 {
                             let order=self.todos.display_order(&self.today);
                             if let Some(index)=order.iter().position(|&i|self.todos.items[i].text==a.body && !self.todos.items[i].done_for(&self.today)){
-                                self.todo_first=index.min(order.len().saturating_sub(3));
+                                self.todo_first=index;
                             }
                         }
                     }else{self.settings_tab=6;self.open_settings();}
@@ -2194,7 +2196,7 @@ impl App {
             // 侧栏边框已去掉，这里是唯一的一条：浅色模式一条淡线，深色模式不画线，靠两块底色区分。
             style.visuals.widgets.noninteractive.bg_stroke=if dark{egui::Stroke::NONE}else{egui::Stroke::new(1.0,Color32::from_rgb(226,229,234))};
             ctx.set_style(style);
-            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if dark{egui::SystemTheme::Dark}else{egui::SystemTheme::Light}));
+            self.window_layout().apply_theme(ctx,dark);
             if self.settings.settings_theme==crate::settings_theme::SettingsTheme::System {
                 ctx.request_repaint_after(std::time::Duration::from_secs(1));
             }
@@ -2447,6 +2449,7 @@ impl App {
                                 self.module_on(crate::app::QUOTA_PAGE),&mut self.quota.config.compact);
                             if before!=self.quota.config.compact {self.quota.config.save();}
                         });
+                        #[cfg(feature="sdk-js")] self.plugins.settings(ui,"pages",true);
                         settings_label(ui,crate::tr!("功能页面", "Feature Pages"));
                         settings_card(ui,|ui|{
                             #[cfg(feature = "sdk-js")]
@@ -3469,6 +3472,13 @@ impl App {
                             ui.horizontal(|ui|{
                                 ui.label(egui::RichText::new(crate::tr!("版本 {}", "Version {}";env!("CARGO_PKG_VERSION"))).size(13.0));
                                 ui.add_space(8.0);
+                                let toggle = ui.add_enabled(crate::updates::AUTO_UPDATE_AVAILABLE, egui::Checkbox::new(
+                                    &mut self.settings.auto_update, crate::tr!("自动更新", "Automatic updates")));
+                                if toggle.changed() {
+                                    self.updates.set_auto_update(self.settings.auto_update);
+                                }
+                                toggle.on_hover_text(crate::tr!("后台下载，从托盘退出岛仔时安装，下次打开即生效。", "Download updates in the background and install when you quit from the tray."))
+                                    .on_disabled_hover_text(crate::tr!("自动更新仅在 Windows 正式版中可用。", "Automatic updates are available in Windows release builds."));
                                 ui.vertical(|ui|self.updates.ui(ui));
                             });
                             ui.label(egui::RichText::new(crate::tr!("桌面顶部的音乐、专注、提醒与日程小助手。", "Music, focus timers, alerts, and your calendar at the top of your desktop.")).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));

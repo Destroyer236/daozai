@@ -56,7 +56,7 @@ action 接收按钮 ID 和表单值，event 接收事件名和事件数据。两
 
 ## 3. 用户去哪里用，去哪里调
 
-岛仔用一张能力表核对清单（[能力表](../../spike/capabilities.rs)）。每种能力写明需要的运行环境、落在哪里，以及能否和别的能力同时声明。`owner` 只决定插件设置放在哪个设置页，以及哪个模块关掉时整个插件暂停。脚本插件的归属可选 tasks、calendar、quota、status，并且至少要带上这个归属自己的输出：tasks 带 card，calendar 带 card 或 calendar.marker，quota 带 quota.source，status 带 status.page。材质、皮肤、图标、表情、快捷切换和无线设备兼容包各自独占一个包。外观资源包只声明一种能力，`permissions` 填 `{}`，`settings` 填 `[]`。
+岛仔用一张能力表核对清单（[能力表](../../spike/capabilities.rs)）。每种能力写明需要的运行环境、落在哪里，以及能否和别的能力同时声明。`owner` 只决定插件设置放在哪个设置页，以及哪个模块关掉时整个插件暂停。脚本插件的归属可选 tasks、calendar、quota、status、pages，并且至少要带上这个归属自己的输出：tasks 带 card，calendar 带 card 或 calendar.marker，quota 带 quota.source，status 带 status.page，pages 带 island.pinned。材质、皮肤、图标、表情、快捷切换和无线设备兼容包各自独占一个包。外观资源包只声明一种能力，`permissions` 填 `{}`，`settings` 填 `[]`。
 
 外观资源包由 `plugin.json`、入口文件和 `cover.png` 组成，本地开发目录也可带说明文件。皮肤、图标、表情和吉祥物角色的集市 ZIP 上限为 832 KiB，字体包另有文件限制。各类入口使用 UTF-8 JSON。
 
@@ -129,9 +129,24 @@ action 接收按钮 ID 和表单值，event 接收事件名和事件数据。两
 
 ### 岛上常驻位（实验）
 
-插件保留原有归属和对应输出能力，并在清单增加 `island.pinned`。`pinned.text` 最长 12 字，`value` 可用数字、最多 24 字的文字、`{counter:{…}}` 或 `{countdown:{…}}`。实时参数与状态页共用，由宿主按需重绘。`icon` 可选 `clock`、`chart`、`coin`、`calendar`、`cup`、`cloud`。通过 `pinned.sensitive:true` 隐藏值，计数器自身的 `sensitive:true` 也会生效。
+纯常驻插件使用 `owner:"pages"` 和 `island.pinned`，设置放在「页面管理 → 岛上显示」，启用时直接显示。它可以直接返回常驻画布和侧边画布。其他插件保留原有归属和对应输出能力，并在清单增加 `island.pinned`。`pinned.text` 最长 12 字，`value` 可用数字、最多 24 字的文字、`{counter:{…}}` 或 `{countdown:{…}}`。实时参数与状态页共用，由宿主按需重绘。`icon` 可选 `clock`、`chart`、`coin`、`calendar`、`cup`、`cloud`。通过 `pinned.sensitive:true` 隐藏值，计数器自身的 `sensitive:true` 也会生效。
 
 在插件所属设置页开启「在岛上常驻显示」，再到岛的设置调整顺序。各插件随收起的岛一起显示，上下停靠时横向并排，左右停靠时纵向排列。多个内容按各自宽度排布，空间不足时由岛体统一适配。通知弹窗（含接入为通知的来电）和岛上歌词优先显示。展开、锁屏、全屏隐藏或极简模式时让出位置。关闭插件或其所属模块会立即撤下内容。
+
+#### 点击常驻胶囊
+
+声明了 `status.page` 的插件可以为胶囊指定一个主点击。收到 `input.supports_pinned_primary === true` 时再输出 `primary`，旧宿主可继续显示原来的常驻内容。指定主点击后，指针停在该胶囊上只高亮，移到岛上其他位置仍按用户的悬停设置展开。
+
+| 点击效果 | 插件输出 | 用户体验 |
+| --- | --- | --- |
+| 临时查看指定内容 | `pinned: {text: "今日待办", value: "2 项", primary: {view: "tasks", item: "today"}}` | 点击直达本插件的今日待办。收起后回到原先的页面。在查看期间主动切页会保留新选择。 |
+| 执行一个快捷动作 | `pinned: {text: "取件码", primary: {action: "copy_code", label: "复制"}}` | 点击执行同次输出中 `status.actions` 的对应按钮。复制取件码时可保持岛收起。 |
+
+`view` 是插件自己的视图标识。`item` 可省略，可传分组（如 `today`）或记录 ID，最长 128 字。临时查看期间，插件可在 `refresh(input)` 中读取 `input.pinnedEntry?.view` 和 `input.pinnedEntry?.item`，决定功能页显示的内容。普通打开页面时按默认视图渲染。
+
+快捷动作还需声明 `action` 能力。`action` 和 `label` 分别对应当前按钮的 `id` 和 `label`，比如 `{id: "copy_code", label: "复制", copy: "7832"}`。`view` 和动作 ID 都为小写英文字母开头，最多 40 位，其余字符可用小写字母、数字、下划线或连字符。按钮名称为 1 至 6 字。原动作的域名授权和交互确认同样适用。
+
+每张轮播画布和专用侧边画布都可单独设置 `primary`，省略时继承 `pinned.primary`。按下胶囊时锁定当时显示的目标。敏感值被遮盖时，胶囊只保留原来的普通页面入口。画布常驻样例的金额卡打开今日累计，便签卡复制便签内容。[查看样例](../../spike/examples/canvas-pinned-demo/main.js)
 
 ## 4. 关闭后会发生什么
 
@@ -173,7 +188,11 @@ JS 卡片可用空权限，或申请一个本地只读数据源。材质插件�
 - HTTPS 每次请求都按白名单核对地址，只连接解析出的公网地址，使用 443 端口。每个来源禁用代理和重定向，超时 10 秒，响应最多 256 KiB UTF-8。
 - 脚本收到状态和响应文本。路径、地址、密钥及文件和网络操作留在宿主。
 
-需要密钥的清单可声明 `credential`。宿主将密钥保存在 Windows 凭据管理器，按声明的请求头和前缀向每个来源发送。撤销授权或卸载会删除密钥。更新时改动域名白名单、来源或凭据配置，需要重新确认授权。以下是使用 GoldAPI.io 的清单片段。
+每个 HTTPS 来源都可以选择自己的凭据。在 `network.credentials` 声明 1 至 3 个条目，每个条目填写 `id`、给用户看的 `label`、请求头 `header`，有前缀时再填 `prefix`。ID 以英文字母开头，后面可用英文字母、数字、下划线或连字符，最多 40 个字符，忽略大小写后也须唯一。每个 `sources[].credential` 填写大小写完全相同的 ID。多个来源可以复用同一份凭据，省略引用的来源匿名访问。例如一个插件同时展示 DeepSeek 余额与用量时，可让余额来源引用 API Key，用量来源单独引用用户授权的会话令牌。
+
+各凭据由宿主分开保存在 Windows 凭据管理器。用户可以单独填写或更换其中一项，其他来源继续使用自己的凭据。撤销整个数据源授权或卸载会清除插件的凭据。更新改动域名、来源、凭据绑定或公开请求头时，需要重新确认授权。
+
+原有 `network.credential` 继续向所有来源注入同一份凭据。`network.credential` 和 `network.credentials` 只能选一种。命名凭据搭配 `network.sources` 使用。以下是沿用单份凭据的 GoldAPI.io 清单片段。
 
 ```json
 {
@@ -198,11 +217,21 @@ JS 卡片可用空权限，或申请一个本地只读数据源。材质插件�
 
 `network.sources` 按清单中的 key 向脚本提供 `sources`，例如 `sources.gold`。文件、本机 HTTP 和旧版单一 HTTPS 仍使用 `source`。每个来源未授权为 `{status:"unconfigured"}`，无法读取为 `{status:"offline"}`，读取成功为 `{status:"ready",text:"…"}`。校验和打包时传入 `unconfigured`。单个来源失败后独立退避，间隔依次为正常值的 1、2、4、8 倍，退避上限为 30 分钟，并遵守用户设置的正常间隔。成功一次后恢复正常周期。
 
+报表的时间范围可以写在 `sources[].url` 的路径或查询串。同一轮刷新使用同一个 UTC 时刻。Unix 格式是整秒，ISO 格式形如 `2026-12-01T00:00:00Z`。
+
+| 时刻 | Unix 格式 | ISO 格式 |
+| --- | --- | --- |
+| 当天 00:00 UTC | `{time.dayStartUnix}` | `{time.dayStartIso}` |
+| 当月 1 日 00:00 UTC | `{time.monthStartUnix}` | `{time.monthStartIso}` |
+| 本轮刷新时刻 | `{time.nowUnix}` | `{time.nowIso}` |
+
+需要声明 API 版本的来源可填写 `sources[].headers`。目前支持 `anthropic-version` 和 `anthropic-beta` 两个固定公开请求头，只随该来源的 GET 请求发送。头名忽略大小写，同名只能出现一次，并且要与凭据请求头区分。值长 1 至 128 个可见 ASCII 字符，中间可以有空格。密钥和令牌由 `credential` 注入。
+
 `timer` 按 `refreshSeconds` 调度。声明 `minRefreshSeconds` 后，所属插件设置页提供「刷新间隔」，可在该值至 86400 秒之间选择，未设置时使用 `refreshSeconds` 下限校正后的值。清单可选填 `attribution`，宿主在状态页和已安装详情显示来源与最近成功取数时间。
 
 `refreshSeconds` 默认为 60，通常可填 60 至 86400 秒。JS 插件使用 `owner: "status"`、声明 `timer` 并使用 `permissions: {"source.read": "loopback"}` 时，可填 5 至 86400 秒。用户授权本机地址后，该插件的状态页展开且正在显示，或该插件的常驻卡片正在岛上显示时，岛仔才按低于 60 秒的间隔刷新。两个位置均不可见或 Windows 锁屏时，后台刷新间隔至少为 60 秒。连续取数失败时，宿主逐步延长重试间隔。
 
-`network.credential.exchange` 可把用户授权的 API 密钥换成短效令牌。以下是 WPS Agent API 的凭据声明。交换地址和数据源各自使用的域名都要列在 `network.hosts`。岛仔向交换地址发送固定 JSON POST，之后在只读 GET 中填入 `header` 和 `prefix`。令牌只在宿主内存中缓存，到续期时间后随下次读取换取。
+单份凭据和每个命名凭据均可声明 `exchange`，把用户授权的 API 密钥换成短效令牌。以下是 WPS Agent API 的凭据声明。交换地址和数据源各自使用的域名都要列在 `network.hosts`。岛仔向交换地址发送固定 JSON POST，之后在只读 GET 中填入 `header` 和 `prefix`。令牌在宿主内存中按凭据缓存，到续期时间后随下次读取换取。
 
 ```json
 {
@@ -245,10 +274,21 @@ function refresh({ source }) {
 }
 ```
 
-- `windows` 可提供 1 至 3 项，每项填写 `label`。百分比使用 `remaining_pct`，范围为 0 到 100。真实数值使用非负的 `remaining` 和 `unit`，可另填正数 `limit`，保留原单位。
+- `windows` 可提供 1 至 3 项，每项填写 `label`。剩余百分比用 `remaining_pct`（0 至 100），剩余数量用 `remaining` 和 `unit`，已用数量或费用用 `used` 和 `unit`。三种写法每项选一种。`remaining` 和 `used` 均为非负数，可另填正数 `limit`。实际用量可以超过限额。
 - 每项可填 `period_secs` 和 `reset_at`，分别是周期秒数和重置 Unix 时间戳。整份额度可选 `expires_at`，用于显示到期 Unix 时间戳。到期与重置各自独立。
 - 可返回 `quota: null` 撤下当前读数。申请取数权限的插件，在未授权或读取失败时由宿主管理撤下；其他来源的数据和选中设置可继续使用。暂停额度页或停用插件时，该来源会撤下。面板手动刷新会同时触发已启用的额度插件。
 - 额度输出保留在本次运行中。若插件声明了 `storage`，脚本可额外返回自己的私有存储。打包校验时源状态为 `unconfigured`，入口应能处理该状态。
+
+#### OpenAI 和 Claude 的本月 API 费用
+
+[本月 API 费用样例](../../spike/examples/ai-monthly-cost)显示两家组织从 UTC 月初起已报告的 API 费用。打开插件的「授权数据源」，可只填写其中一家的组织管理密钥。
+
+| 来源 | 凭据和时间范围 | 费用字段 |
+| --- | --- | --- |
+| OpenAI `/v1/organization/costs` | OpenAI 组织 Admin API Key，`Authorization: Bearer …`。用 `start_time={time.monthStartUnix}&limit=31` 覆盖本月的每日分桶。 | 将各分桶中以 `usd` 计的 `results[].amount.value` 相加。 |
+| Claude `/v1/organizations/analytics/cost` | Claude Console 组织 Admin API Key，`x-api-key`。用 `starting_at={time.monthStartIso}` 查询本月，另送 `anthropic-version` 与 `anthropic-beta`。 | `data[].cost.amount` 是美元的美分字符串，除以 100 后显示美元。 |
+
+清单为两个来源各自引用一个凭据 ID。脚本只读取 `sources.openai` 和 `sources.claude`，按已收到的完整报表返回 `{label:"OpenAI 本月", used:12.34, unit:"美元"}` 等额度项。来源未就绪、报表仍有下一页，或 Claude 尚未发布该区间的数据时，样例省略对应项。数据更新频率以服务商为准。[完整清单](../../spike/examples/ai-monthly-cost/plugin.json) · [OpenAI 组织费用 API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs) · [Claude 用量与费用 API](https://platform.claude.com/docs/en/manage-claude/usage-cost-analytics-api)
 
 ### 结构化状态卡和详情页
 
@@ -445,7 +485,7 @@ version 是插件版本，api 是需要的接口主版本，dataVersion 是存�
 
 `list` 声明 1 至 7 个子设置 `item`，用 `maxItems` 指定最多 20 行。子设置支持 text、choice、number、date、time、switch、timezone、icon、color。保存为 JSON 数组字符串，每行对象的值仍为字符串，例如 `[{"city":"北京","zone":"Asia/Shanghai"}]`。脚本可用 `JSON.parse(settings.cities)` 读取。
 
-`icon` 与 `color` 用于列表子项，保存名字字符串。`icon` 可选 `heart`（爱心）、`cake`（蛋糕）、`ring`（戒指）、`plane`（飞机）、`star`（星星）、`gift`（礼物）、`flag`（旗子）、`calendar`（日历）、`coffee`（咖啡）、`coin`（硬币）、`sun`（太阳）、`moon`（月亮）。
+`icon` 与 `color` 用于列表子项，保存名字字符串。`icon` 可选 `heart`（爱心）、`cake`（蛋糕）、`ring`（戒指）、`plane`（飞机）、`star`（星星）、`gift`（礼物）、`flag`（旗子）、`calendar`（日历）、`coffee`（咖啡）、`coin`（硬币）、`sun`（太阳）、`moon`（月亮）、`caps-lock`（大写锁定，和系统提示共用图形）。
 
 | `color` 值 | 对应颜色 |
 | --- | --- |
@@ -522,7 +562,7 @@ JS 插件和无线设备兼容包可在 `api: 2` 的清单中用 `settingsInfo` 
 
 在「设置 → 插件 → 开发者工具」打开「监视文件变化」。保存本地安装的插件清单、入口或包内数据文件后，岛仔会自动重载并保留私有数据。脚本可调用 `console.log(...values)`，每次最多 20 行、每行 200 字。开发者工具保留最近 100 行，日志只在本次运行期间可见。
 
-运行 `daozai.exe --plugin-test plugin.json` 可试跑 JavaScript 插件的 `refresh`，查看返回值、运行耗时、报错位置及能力自检。追加 `--input mock.json` 传入可选的 `settings`、`storage`、`now`（Unix 毫秒）和 `sources`。只读 `input.source` 的插件可用 `{"sources":{"default":{"status":"ready","text":"模拟响应"}}}` 试跑。
+运行 `daozai.exe --plugin-test plugin.json` 可试跑 JavaScript 插件的 `refresh`，查看返回值、运行耗时、报错位置及能力自检。追加 `--input mock.json` 传入可选的 `settings`、`storage`、`now`（Unix 毫秒）、`inputState` 和 `sources`。只读 `input.source` 的插件可用 `{"sources":{"default":{"status":"ready","text":"模拟响应"}}}` 试跑。
 
 先保留业务算法和测试，再把输入、展示结果和存储写成函数。喝水提醒原有设置限制为 5 至 180 分钟，可在清单的数字设置中声明范围，函数读取用户输入并返回展示内容。
 
@@ -572,9 +612,12 @@ function refresh({settings}) {
 清单声明 `event` 并列出 `"events":["focus.finished"]`。每次专注计时结束只投递一次。同一个插件已有调用时，事件按顺序等候。插件停用或所属模块关闭期间的事件不补发。全局函数 `event(input)` 收到与 `refresh` 相同的通用字段及 `event:{name, id, at, minutes}`，`at` 为 Unix 秒，`minutes` 为本轮配置的专注分钟数。
 
 - **设备占用**。Windows 独立状态页可把 `device.use` 加入 `events`。用户在所属设置页打开「设备占用」后，收到 `event:{name,id,at,kind,devices}`。`kind` 可为 `snapshot`、`changed` 或 `unavailable`。`devices` 是 `{camera:[应用名],microphone:[应用名]}`，每次包含当前所有占用项。Windows 记录不可用时 `devices` 为 `null`。宿主提供 Windows 实际记录的当前用户活动，密集变更合并为最新快照。
+- **输入状态**。Windows 的独立状态页或纯常驻插件声明 `input.state` 后，各脚本入口可读 `input.inputState`。首次采样前为 `null`。快照中的 `capsLock`、`numLock`、`scrollLock` 是布尔值。`language` 是当前输入布局的语言标记（如 `zh-CN`），`method` 是输入法显示名，`mode` 的 `native` 和 `alphanumeric` 分别表示本地文字和字母数字模式。这三个字段各自可能为 `null`。
+  - 插件启用时取当前快照，前台输入状态或锁定灯变化后自动刷新，连续变化合并成最新值。单独展示输入状态时无需定时器，可搭配 `island.pinned` 常驻。同时声明外部数据源的插件随原有取数节奏读取最新快照。
+  - `--plugin-test` 的模拟 JSON 可给出顶层 `inputState` 字段，例如 `{"inputState":{"capsLock":false,"numLock":true,"scrollLock":false,"language":"zh-CN","mode":"alphanumeric","method":"微软拼音"}}`。未提供模拟值时按尚未采样处理。
 - **数字键切页**。独立状态页同时声明 `event`、`navigation.goto`、`events: ["keyboard.key"]` 和 `keyboardKeys: ["1","2"]`。用户点击插件页标题旁的「键盘切页」，岛仔获得焦点后才发送声明过的单个数字 `event:{name,id,at,key}`。收起、失焦、编辑输入、锁屏或按 Esc 时退出。事件可返回 `{goto:"music"}`，只跳到已开启的内置页面。页面键与 `navigation.shortcuts` 一致。
-- **拖放并另存**。Windows 独立状态页声明 `file.drop` 和 `fileDrop: {extensions:["xml","srt","csv"]}`。用户把文件放到展开的插件页，宿主将本次文本文件交给 `fileDrop({files,settings})`。每项为 `{name,text}`，不含文件路径。输入最多 8 项，单文件 128 KiB，合计 512 KiB，仅 UTF-8。返回 `{files:[{source:0,text,extension:"xml"}]}`，`source` 按输入从 0 编号。每个输入最多对应一个输出，省略 `extension` 沿用源扩展名。用户确认保存后，岛仔在源文件旁创建新文件，遇到重名自动加入序号。
-- **Codex 任务**。 Windows 独立状态页声明 `codex.tasks`，向用户申请本机任务状态。接入 Hook、读取快照和点击回到会话见 [Codex 任务插件](codex-tasks.md)。
+- **拖放并另存**。Windows 的独立状态页或纯常驻插件声明 `file.drop` 和 `fileDrop: {extensions:["xml","srt","csv"]}`。用户把文件放到展开的插件页，宿主将本次文本文件交给 `fileDrop({files,settings})`。每项为 `{name,text}`，不含文件路径。输入最多 8 项，单文件 128 KiB，合计 512 KiB，仅 UTF-8。返回 `{files:[{source:0,text,extension:"xml"}]}`，`source` 按输入从 0 编号。每个输入最多对应一个输出，省略 `extension` 沿用源扩展名。用户确认保存后，岛仔在源文件旁创建新文件，遇到重名自动加入序号。
+- **Codex 任务**。 Windows 的独立状态页或纯常驻插件声明 `codex.tasks`，向用户申请本机任务状态。接入 Hook、读取快照和点击回到会话见 [Codex 任务插件](codex-tasks.md)。
 - **DeepSeek Harness**。通过本机通知来源接入，支持完成提醒、状态卡、审批和答题。[DeepSeek Harness 接入说明](deepseek-harness.md)
 - **图片拖放**。将 `fileDrop` 写为 `{mode:"image",extensions:["png","jpg","jpeg","webp"]}`。每项输入为 `{name,width,height,format}`。脚本可返回 `{files:[{source:0,format:"jpeg",maxSide:1600,quality:82}]}`，由岛仔等比缩小、转码并在用户确认后另存。可输出 `png`、`jpeg` 或无损 `webp`。`quality` 仅适用于 JPEG，范围 1 至 100，默认 82。输入支持最多 8 张静态图片，单张 8 MiB，最长边 8192 像素，每张最多 16,777,216 像素。单批输入和输出各最多 24 MiB。[图片压缩与转码样例](../../spike/examples/image-file-drop/plugin.json)
 
