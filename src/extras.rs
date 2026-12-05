@@ -3030,14 +3030,14 @@ impl App {
                         ui.add_enabled_ui(on,|ui|{
                         settings_label(ui,crate::tr!("设置", "Settings"));
                         settings_card(ui,|ui|{
-                            setting_row(ui,crate::tr!("仅提醒验证码邮件", "Only Alert for Verification Codes"),crate::tr!("所有邮箱共用。其他邮件静默收进列表，可随时查看。", "Applies to all accounts. Other mail still appears in the inbox."),&mut self.settings.mail_code_only_notifications);
+                            setting_row(ui,crate::tr!("仅提醒验证邮件", "Only Alert for Verification Mail"),crate::tr!("验证码或验证链接邮件才提醒；其他邮件静默收进列表，可随时查看。", "Only verification codes and links alert you. Other mail still appears in the inbox."),&mut self.settings.mail_code_only_notifications);
                             ui.separator();
                             setting_row(ui,crate::tr!("验证码高亮", "Highlight Verification Codes"),crate::tr!("识别到验证码时在岛上放大显示，点击即复制", "Show a large code on the island. Click to copy."),&mut self.settings.mail_code);
                             ui.separator();
+                            setting_row(ui,crate::tr!("验证时自动弹出邮件", "Open Mail for Verification"),crate::tr!("收到验证码或验证链接时，岛仔自动切到邮件页并展开，点击即可复制或打开链接", "When a code or verification link arrives, open the mail page and expand it. Click to copy the code or open the link."),&mut self.settings.mail_auto_open);
+                            ui.separator();
                             ui.add_enabled_ui(self.settings.mail_code,|ui|{
-                                setting_row(ui,crate::tr!("验证时自动弹出邮件", "Open Mail for Verification"),crate::tr!("收到验证码或验证链接时，岛仔自动切到邮件页并展开，点击即可复制或打开链接", "When a code or verification link arrives, open the mail page and expand it. Click to copy the code or open the link."),&mut self.settings.mail_auto_open);
-                                ui.separator();
-                                setting_row(ui,crate::tr!("避让时弹出验证码", "Show Codes While Hidden"),crate::tr!("自动避让时短暂显示新收到的验证码，点击即可复制", "Briefly show new codes even when the island hides automatically. Click to copy."),&mut self.settings.mail_code_popup);
+                                setting_row(ui,crate::tr!("避让时弹出验证码", "Show Codes While Hidden"),crate::tr!("自动避让时短暂显示新收到的验证码，点击即可复制；需要开启「浏览器前台时极简」", "Briefly show new codes even when the island hides automatically. Requires the browser minimal mode. Click to copy."),&mut self.settings.mail_code_popup);
                             });
                             ui.separator();
                             let sync_before=self.settings.mail_sync_operations;

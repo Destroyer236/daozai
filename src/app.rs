@@ -652,6 +652,8 @@ pub(crate) struct MailState {
     pub recent: Vec<mail::Item>,
     /// 等当前帧确认避让状态后再决定通知样式。
     code_alerts: Vec<(String, u32, String)>,
+    /// 全屏避让、锁屏时画面看不见：先记下这封验证邮件，等能显示时再弹。新的在前。
+    deferred: Vec<(String, u32)>,
     /// 设置页里「测试连接」的结果。
     pub note: String,
     pub testing: Option<String>,
@@ -1385,10 +1387,9 @@ impl App {
         let enabled = self.settings.mail_code_popup && self.settings.mail_code && self.settings.notifications && self.mail_active();
         let quiet = env.fullscreen_hidden || env.screen_locked;
         let avoiding = self.browser_minimal_active && !self.open && !self.hold_open && self.position_drag.is_none();
-        let pending = std::mem::take(&mut self.mail.code_alerts);
-        let mail = &self.mail;
         let now = self.t;
         let hide_seconds = self.settings.mail_code_hide_seconds;
+        let mail = &self.mail;
         let allowed = |a: &Alert| match &a.source {
             MailCode(account, uid) => enabled && !quiet && avoiding && now - a.at < a.duration
                 && mail.alert_code_item(account, *uid, now, hide_seconds).is_some(),
@@ -1397,13 +1398,51 @@ impl App {
         self.alerts.retain(&allowed);
         if self.notice.as_ref().is_some_and(|a| !allowed(a)) { self.notice = None; }
         if self.hud_notice.as_ref().is_some_and(|a| !allowed(a)) { self.hud_notice = None; }
+        // 全屏或锁屏时岛上什么都看不见：队列原样留着，等画面恢复再弹，不能直接丢掉。
         if quiet { return; }
+        self.flush_deferred_mail();
+        let pending = std::mem::take(&mut self.mail.code_alerts);
         for (account, uid, body) in pending {
+            // 已经不在列表里（被删除或清空）的邮件不再补弹；还在的照旧按避让状态选样式。
+            let known = self.mail.recent.iter().any(|item| item.uid == uid
+                && item.account.eq_ignore_ascii_case(&account));
+            if !known { continue; }
             if enabled && avoiding && self.mail.alert_code_item(&account, uid, now, hide_seconds).is_some() {
                 self.mail_code_alert(account, uid, body);
             } else {
                 self.new_mail_alert(body);
             }
+        }
+    }
+
+    /// 退出全屏或解锁后补弹：取最新一封还在列表里的验证邮件，按当前设置弹邮件页或提醒。
+    fn flush_deferred_mail(&mut self) {
+        if self.mail.deferred.is_empty() { return; }
+        let deferred = std::mem::take(&mut self.mail.deferred);
+        for (account, uid) in deferred {
+            let item = self.mail.recent.iter()
+                .find(|item| item.uid == uid && item.account.eq_ignore_ascii_case(&account))
+                .cloned();
+            let Some(item) = item else { continue; };
+            let code = item.code.clone();
+            let body = format!("{} · {}", item.from, item.subject);
+            let body = code.as_ref().map(|code| crate::mail_privacy::mask(&body, code)).unwrap_or(body);
+            // 排队期间已经过了显示窗口的，只在列表里留一条普通新邮件提醒，不再弹码或弹页。
+            let expired = self.mail_code_hidden(&item) || self.mail_link_hidden(&item);
+            let code_banner = code.is_some() && self.settings.mail_code_popup
+                && self.settings.mail_code && self.settings.notifications;
+            // 验证码仍受「验证码高亮」管；验证链接没有验证码，不受它影响。
+            if !expired && Self::mail_is_verification(&item) && self.settings.mail_auto_open
+                && (code.is_none() || self.settings.mail_code) {
+                let hold = self.settings.mail_code_hide_seconds.clamp(15, 300) as f64;
+                self.show_page_for(MAIL_PAGE, hold);
+                self.mail.bell_at = Some(self.t);
+            } else if !expired && code_banner {
+                self.mail_code_alert(account, uid, body);
+            } else {
+                self.new_mail_alert(body);
+            }
+            return;
         }
     }
     /// 同一封邮件、同一段正文只解析一次排版，避免每帧重复切分几百个段落。
@@ -1470,28 +1509,39 @@ impl App {
                 self.mail
                     .recent
                     .retain(|m| !(m.account.eq_ignore_ascii_case(&item.account) && m.uid == item.uid));
-                let notify = new && (!self.settings.mail_code_only_notifications || item.code.is_some());
+                // 验证链接邮件也算「验证邮件」：只看验证码会让它被静默掉，连带自动弹出和铃铛一起失效。
+                let verification = Self::mail_is_verification(&item);
+                let notify = new && (!self.settings.mail_code_only_notifications || verification);
                 self.mail.recent.insert(0, item);
                 self.mail.recent.truncate(60);
                 if new{self.mail.manage.next_refresh=0.0;}
                 self.mail.privacy.retain(self.mail.recent.iter().chain(&self.mail.manage.trash).chain(&self.mail.reading));
                 if notify {
-                    let item = &self.mail.recent[0];
-                    let body = format!("{} · {}", item.from, item.subject);
-                    let body = item.code.as_ref().map(|code| crate::mail_privacy::mask(&body, code)).unwrap_or(body);
+                    let (account, uid, code, body) = {
+                        let item = &self.mail.recent[0];
+                        let body = format!("{} · {}", item.from, item.subject);
+                        let body = item.code.as_ref().map(|code| crate::mail_privacy::mask(&body, code)).unwrap_or(body);
+                        (item.account.clone(), item.uid, item.code.clone(), body)
+                    };
                     // 收到验证码或验证链接：按设置自动切到邮件页，让卡片直接出现在岛上。
-                    let opened = Self::mail_is_verification(item)
-                        && self.settings.mail_auto_open
-                        && self.settings.mail_code
-                        && self.settings.visible_pages[MAIL_PAGE];
+                    // 验证码仍受「验证码高亮」管；验证链接本身不是验证码，不受它影响。
+                    let can_show = !self.fullscreen_hidden;
+                    let opened = verification && self.settings.mail_auto_open && can_show
+                        && (code.is_none() || self.settings.mail_code);
                     if opened {
                         // 卡片停留多久，岛就展开多久：到点卡片和岛一起收回，不再一直挂着。
                         let hold = self.settings.mail_code_hide_seconds.clamp(15, 300) as f64;
                         self.show_page_for(MAIL_PAGE, hold);
                         self.mail.bell_at = Some(self.t);
-                    } else if item.code.is_some() && self.settings.mail_code_popup && self.settings.mail_code && self.settings.notifications {
+                    } else if verification && !can_show {
+                        // 全屏避让或锁屏时岛是藏起来的，此时展开只会空耗停留时长：先记下，等看得见再弹。
+                        self.mail.deferred.retain(|(account, known)| !(known == &uid && account.eq_ignore_ascii_case(&self.mail.recent[0].account)));
+                        self.mail.deferred.insert(0, (account, uid));
+                        self.mail.deferred.truncate(8);
+                        self.mail.bell_at = Some(self.t);
+                    } else if code.is_some() && self.settings.mail_code_popup && self.settings.mail_code && self.settings.notifications {
                         // 先排队，等下一帧确认真的在避让时再决定是大卡还是普通提醒。
-                        if first_new { self.mail.code_alerts.push((item.account.clone(), item.uid, body)); }
+                        if first_new { self.mail.code_alerts.push((account, uid, body)); }
                     } else {
                         self.new_mail_alert(body);
                     }

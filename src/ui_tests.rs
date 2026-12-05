@@ -7444,6 +7444,71 @@ fn verification_link_card_hides_after_the_configured_time(){
 }
 
 #[test]
+fn code_only_alerts_still_pop_verification_link_mail(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.mail_enabled=true;h.app.settings.mail_code=true;h.app.settings.mail_auto_open=true;
+    h.app.settings.mail_code_only_notifications=true;
+    h.app.mail.accounts=vec![crate::mail::Account{use_windows_proxy:false,custom:None,email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,enabled:true}];
+    h.app.mail_event(crate::mail::Event::Mail{item:crate::mail::Item{received_unix:None,account:"a@qq.com".into(),from:"Oxylabs".into(),subject:"邮箱验证".into(),time:"12:16".into(),code:None,html:String::new().into(),
+        summary:"请点击下方按钮验证您的电子邮箱地址。".into(),
+        links:vec![crate::mail::Link{label:"验证邮箱".into(),url:"https://oxylabs.io/verify?token=abc".into()}],meeting:None,uid:9},new:true});
+    assert_eq!(h.app.page,5,"只提醒验证邮件时，验证链接邮件仍应自动弹出邮件页");
+    assert!(h.app.open,"验证链接邮件到达应展开岛");
+    assert!(h.app.mail.bell_at.is_some(),"验证链接邮件也要亮铃铛");
+}
+
+#[test]
+fn verification_mail_waits_for_fullscreen_to_end(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.mail_enabled=true;h.app.settings.mail_code=true;h.app.settings.mail_auto_open=true;
+    h.app.settings.hide_fullscreen=true;
+    h.app.mail.accounts=vec![crate::mail::Account{use_windows_proxy:false,custom:None,email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,enabled:true}];
+    h.fullscreen=true;
+    h.frame(vec![]);
+    h.app.mail_event(crate::mail::Event::Mail{item:crate::mail::Item{received_unix:None,account:"a@qq.com".into(),from:"Z.ai".into(),subject:"邮箱验证".into(),time:"09:41".into(),code:Some("482913".into()),html:String::new().into(),summary:"验证码 482913".into(),links:vec![],meeting:None,uid:7},new:true});
+    assert_ne!(h.app.page,5,"全屏被藏起来时不能空弹");
+    h.fullscreen=false;
+    h.frame(vec![]);
+    assert_eq!(h.app.page,5,"退出全屏后应补弹邮件页");
+    assert!(h.app.open,"退出全屏后岛应展开");
+}
+
+#[test]
+fn verification_link_card_counts_from_arrival_not_first_view(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.mail_enabled=true;h.app.settings.mail_code=true;h.app.settings.mail_auto_open=false;
+    h.app.settings.mail_code_hide_seconds=15;
+    h.app.mail.accounts=vec![crate::mail::Account{use_windows_proxy:false,custom:None,email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,enabled:true}];
+    h.app.mail_event(crate::mail::Event::Mail{item:crate::mail::Item{received_unix:None,account:"a@qq.com".into(),from:"Oxylabs".into(),subject:"邮箱验证".into(),time:"12:16".into(),code:None,html:String::new().into(),
+        summary:"请点击下方按钮验证您的电子邮箱地址。".into(),
+        links:vec![crate::mail::Link{label:"验证邮箱".into(),url:"https://oxylabs.io/verify?token=abc".into()}],meeting:None,uid:9},new:true});
+    // 20 秒后才打开邮件页：卡片按到达时间算，早就该收了。
+    h.hover(Pos2::new(600.0,WIN_H+30.0),20.0);
+    h.app.show_page(5);
+    h.hover(H::local(300.0,60.0),0.5);
+    let card=h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()=="验证链接"));
+    assert!(!card,"超过停留时长后再打开邮件页，不应重新出现验证链接卡片");
+}
+
+#[test]
+fn verification_link_card_ignores_the_code_highlight_switch(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.mail_enabled=true;h.app.settings.mail_code=false;
+    h.app.mail.accounts=vec![crate::mail::Account{use_windows_proxy:false,custom:None,email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,enabled:true}];
+    h.app.mail_event(crate::mail::Event::Mail{item:crate::mail::Item{received_unix:None,account:"a@qq.com".into(),from:"Oxylabs".into(),subject:"邮箱验证".into(),time:"12:16".into(),code:None,html:String::new().into(),
+        summary:"请点击下方按钮验证您的电子邮箱地址。".into(),
+        links:vec![crate::mail::Link{label:"验证邮箱".into(),url:"https://oxylabs.io/verify?token=abc".into()}],meeting:None,uid:9},new:true});
+    h.app.show_page(5);
+    h.hover(H::local(300.0,60.0),0.5);
+    let card=h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()=="验证链接"));
+    assert!(card,"关掉验证码高亮不应连带关掉验证链接卡片");
+}
+
+#[test]
 fn ordinary_mail_never_pops_the_mail_page(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();

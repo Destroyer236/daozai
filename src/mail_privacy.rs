@@ -84,14 +84,18 @@ impl Privacy {
         let start=if let Some(seen)=self.seen.get(&key(item)).filter(|seen|seen.new){seen.at}else{
             let id=(item.account.to_ascii_lowercase(),item.uid);
             let mut links=self.links.borrow_mut();
-            if links.len()>=64{links.clear();}
+            // 只淘汰最旧的一条：整表清空会让已经过期的卡片再活一轮。
+            if links.len()>=64{
+                if let Some(oldest)=links.iter().min_by(|a,b|a.1.total_cmp(b.1)).map(|(k,_)|k.clone()){links.remove(&oldest);}
+            }
             *links.entry(id).or_insert(now)
         };
         now-start>=fallback.clamp(15,300) as f64
     }
     pub fn retain<'a>(&mut self,items:impl IntoIterator<Item=&'a Item>){
         let all:Vec<&Item>=items.into_iter().collect();
-        let keys:std::collections::HashSet<_>=all.iter().filter(|i|i.code.is_some()).map(|i|key(i)).collect();
+        // 验证链接邮件没有验证码也要留下 seen：卡片按到达时间起算，不能每来一封新邮件就重置。
+        let keys:std::collections::HashSet<_>=all.iter().map(|i|key(i)).collect();
         self.seen.retain(|k,_|keys.contains(k));self.revealed.retain(|k,_|keys.contains(k));
         self.bodies.get_mut().retain(|k,_|keys.contains(k));
         let ids:std::collections::HashSet<_>=all.iter().map(|i|(i.account.to_ascii_lowercase(),i.uid)).collect();
