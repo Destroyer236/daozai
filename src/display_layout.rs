@@ -601,9 +601,38 @@ pub fn hide_for_fullscreen(enabled:bool,fullscreen:Option<Bounds>,island:Option<
     enabled && fullscreen.is_some() && fullscreen==island
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fullscreen {
+    pub monitor: Bounds,
+    pub game: bool,
+}
+
+impl Fullscreen {
+    pub fn hides_island(self, settings: &crate::model::Settings, island: Option<Bounds>, dragging: bool) -> bool {
+        let enabled = (settings.hide_fullscreen && !dragging) || (settings.fullscreen_game_guard && self.game);
+        hide_for_fullscreen(enabled, Some(self.monitor), island)
+    }
+}
+
 #[cfg(test)]
 mod fullscreen_tests {
     use super::*;
+    #[test]
+    fn fullscreen_switches_work_independently_on_the_island_monitor() {
+        let monitor = Bounds { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let other = Bounds { left: 1920, right: 3840, ..monitor };
+        for hide in [false, true] {
+            for guard in [false, true] {
+                let settings = crate::model::Settings { hide_fullscreen: hide, fullscreen_game_guard: guard, ..Default::default() };
+                for game in [false, true] {
+                    let activity = Fullscreen { monitor, game };
+                    assert_eq!(activity.hides_island(&settings, Some(monitor), false), hide || guard && game);
+                    assert_eq!(activity.hides_island(&settings, Some(monitor), true), guard && game);
+                    assert!(!activity.hides_island(&settings, Some(other), false));
+                }
+            }
+        }
+    }
     #[test]
     fn fullscreen_on_another_monitor_keeps_island_visible(){
         let primary=Bounds{left:0,top:0,right:1920,bottom:1080};
