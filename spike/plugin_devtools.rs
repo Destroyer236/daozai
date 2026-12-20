@@ -388,6 +388,7 @@ pub(super) fn capability_report(manifest: &Value) -> String {
                     | "timer"
                     | "appearance.material"
                     | "mail.view"
+                    | "music.bar"
                     | "navigation.shortcuts"
                     | "wireless.receivers" => "可用",
                     _ => "实验",

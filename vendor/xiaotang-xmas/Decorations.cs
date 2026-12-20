@@ -69,6 +69,23 @@ internal sealed partial class Decorations
         return set;
     }
 
+    internal void ReleaseGlows(float scale)
+    {
+        Bitmap[,] set;
+        if (!glows.TryGetValue(scale, out set)) return;
+        glows.Remove(scale);
+        foreach (var image in set) image.Dispose();
+    }
+
+    internal static Rectangle SceneryBounds(ScreenLayer layer)
+    {
+        // 底图只包含地面积雪、装饰和提示，顶部余量留给树上的提示框。
+        int edge = layer.WorkArea.Bottom;
+        int top = edge - (int)Math.Ceiling((TreeCanvasTop + 64) * layer.Scale);
+        int bottom = edge + (int)Math.Ceiling(28 * layer.Scale);
+        return Rectangle.Intersect(layer.Bounds, Rectangle.FromLTRB(layer.Bounds.Left, top, layer.Bounds.Right, bottom));
+    }
+
     // ---------------- 灯串 ----------------
 
     internal void DrawLights(Graphics g, ScreenLayer layer, float t)

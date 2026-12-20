@@ -82,13 +82,14 @@ VID = 0x1D57
 # (#228), the X11 shape under a model code of its own.
 PIDS = {
     0xFA65: ("Inphic In9 Pro", (0x95, 0x90, 0x93, 0x99, 0x3F)),
-    0xFA60: ("Attack Shark X11 / R1 / X3 Max", (0x55, 0x10, 0x4E)),
+    0xFA60: ("Attack Shark X11 / R1 / X3 Max", (0x55, 0x10, 0x4E, 0x41)),
 }
 # PR #407, pinned 675198a6b37bb221, Delux M900 Pro receiver capture:
 # 1D57:FA65, input 03 3F 40 01 4A = 74%. This adds a passive observed
 # model, not a request or a claim about its FA60 sibling.
 # 主仓 PR #373 在 IN10 上抓到 03 93 40 01 32，0x93 也在厂商的共用名单里。
 MODEL_NAMES = {
+    (0xFA60, 0x41): "英菲克 IN6",
     (0xFA65, 0x3F): "Delux M900 Pro",
     (0xFA65, 0x93): "英菲克 8K 无线鼠标",
 }
@@ -147,6 +148,11 @@ def parse_frame(frame, models) -> Optional[Tuple[Optional[int], bool]]:
         return None
     if f[0] not in models or f[1] != CMD_BATTERY:
         return None
+    if f[0] == 0x41:
+        # 英菲克 IN6 的充电帧仍带真实百分比，不套用其他共用型号的满电标志。
+        if len(f) != 4 or f[2] not in (1, 2, 3) or not 0 <= f[3] <= 100:
+            return None
+        return f[3], f[2] in (2, 3)
     if f[0] == X6_EVENT:
         # Captured on an R1 via its receiver: 03 10 40 03 07 while charging,
         # then 03 10 40 01 08 on battery. The level stays valid in both states.

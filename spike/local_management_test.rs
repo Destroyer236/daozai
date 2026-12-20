@@ -1776,3 +1776,75 @@ fn guide_opens_from_the_market_copies_a_prompt_and_stacks_the_template_form() {
     ));
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn invalid_settings_show_where_the_problem_is() -> Result<()> {
+    const ID: &str = "example.invalid-settings";
+    let dir = std::env::temp_dir().join(format!(
+        "daozai-invalid-settings-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let mut host = LocalPlugins::open(dir.clone());
+    host.install(&Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples/payday/plugin.json"))?;
+    let mut record = host.records["example.payday"].clone();
+    let package = record.package.as_mut().unwrap();
+    package.manifest.id = ID.into();
+    package.manifest.name = "设置报错测试".into();
+    package.manifest.owner = "tasks".into();
+    package.manifest.capabilities = vec!["card".into(), "settings".into()];
+    package.manifest.settings = serde_json::from_value(json!([
+        {"key":"note", "label":"说明", "type":"text", "default":"第一行"},
+        {"key":"links", "label":"站点", "type":"list", "default":"[]", "maxItems":8,
+         "item":[
+            {"key":"name","label":"名字","type":"text","default":"站点"},
+            {"key":"url","label":"网址","type":"text","default":"https://example.com"}
+         ]}
+    ]))?;
+    package.source = "function refresh() { return {card: '设置报错测试'}; }".into();
+    package.manifest.validate()?;
+    record.values = package.settings_values(&Values::new());
+    host.put(ID, record)?;
+    host.enable(ID, true)?;
+
+    let ctx = egui::Context::default();
+    crate::theme::load_fonts(&ctx);
+
+    // 用户已经把文本改超长、把列表第 2 行的网址贴成了长链接，草稿就是这份。
+    let long = "长".repeat(81);
+    let bad_links = json!([
+        {"name": "第一行", "url": "https://example.com"},
+        {"name": "第二行", "url": format!("https://example.com/{}", "a".repeat(90))}
+    ])
+    .to_string();
+    let mut draft = host.records[ID].values.clone();
+    draft.insert("note".into(), long.clone());
+    draft.insert("links".into(), bad_links);
+    host.drafts.insert(ID.into(), draft);
+
+    let mut draw = |ui: &mut egui::Ui| host.settings(ui, "tasks", true);
+    let out = frame(&ctx, vec![], &mut draw);
+    assert!(
+        has_text(&out, &format!("⚠ 最多 80 个字符（当前 {} 个）", long.chars().count())),
+        "文本字段下方要标出原因"
+    );
+    assert!(
+        has_text(&out, "⚠ 第 2 行的「网址」最多 80 个字符（当前 110 个）"),
+        "列表要指出第几行的哪个子设置"
+    );
+    assert!(has_text(&out, "第 2 行 · 第二行"), "第三方插件的列表行要有行号");
+
+    click(&ctx, "保存设置", &mut draw);
+    let after = frame(&ctx, vec![], &mut draw);
+    assert!(
+        has_text(&after, "「说明」最多 80 个字符（当前 81 个）"),
+        "保存失败的提示要带字段名"
+    );
+    drop(draw);
+    assert_eq!(host.records[ID].values["note"], "第一行", "保存失败时不能写入");
+    drop(host);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

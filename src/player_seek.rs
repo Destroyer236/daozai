@@ -33,12 +33,12 @@ unsafe fn window(source:&str)->Option<HWND>{
         let search=&mut *(param.0 as *mut Search<'_>);
         let mut name=[0u16;80];let n=if search.apple{GetWindowTextW(hwnd,&mut name)}else{GetClassNameW(hwnd,&mut name)};
         let name=String::from_utf16_lossy(&name[..n.max(0)as usize]);
-        let player_window=search.source.eq_ignore_ascii_case("KuGou.exe") || name==(if search.apple{"Apple Music"}else{"TXGuiFoundation"});
+        let player_window=name==(if search.apple{"Apple Music"}else{"TXGuiFoundation"});
         if player_window && IsWindowVisible(hwnd).as_bool() && GetWindow(hwnd,GW_OWNER).is_err() && GetWindowTextLengthW(hwnd)>0 && matches_player(hwnd,search.source){search.found=Some(hwnd);return BOOL(0);}
         BOOL(1)
     }
     let apple=super::apple_music::is_source(source);
-    let mut search=Search{source:if apple{"AppleMusic.exe"}else{source},apple,found:None};let _=EnumWindows(Some(visit),LPARAM(&mut search as *mut _ as isize));search.found
+    let mut search=Search{source,apple,found:None};let _=EnumWindows(Some(visit),LPARAM(&mut search as *mut _ as isize));search.found
 }
 
 unsafe fn qq_bar(ui:&IUIAutomation,root:&IUIAutomationElement,duration:f64)->Option<IUIAutomationElement>{
@@ -77,50 +77,16 @@ fn apple_value(range:&IUIAutomationRangeValuePattern,duration:f64)->Option<(f64,
             && value.is_finite() && (min..=max).contains(&value)).then_some((value,max))
     }
 }
-fn kugou_scale(max:f64, duration:f64, clocks:Option<&str>)->Option<(f64,f64)> {
-    let duration=clocks.and_then(|value|value.split_once('/')).and_then(|(pos,total)|{
-        let pos=seconds(pos)?;let total=seconds(total)?;(total>0.0 && pos<=total).then_some(total)
-    }).unwrap_or(duration);
-    if !max.is_finite() || max<=0.0 || !duration.is_finite() || duration<=0.0 {return None;}
-    if (max-duration).abs()<1.0 || (max/1000.0-duration).abs()<1.0 || max==100.0 {
-        Some((duration/max,duration))
-    }else{None}
-}
-
-/// 仅使用酷狗窗口中有明确播放语义的进度滑块，音量等其他滑块不会参与。
-pub(super) fn kugou_progress(duration:f64, seek:Option<f64>)->Option<(f64,f64)> {
-    unsafe {
-        let hwnd=window("KuGou.exe")?;
-        let ui=automation()?;
-        let root=ui.ElementFromHandle(hwnd).ok()?;
-        let kind=ui.CreatePropertyCondition(UIA_ControlTypePropertyId,&VARIANT::from(UIA_SliderControlTypeId.0)).ok()?;
-        let sliders=root.FindAll(TreeScope_Descendants,&kind).ok()?;
-        for i in 0..sliders.Length().ok()?.min(64) {
-            let slider=sliders.GetElement(i).ok()?;
-            let name=slider.CurrentName().unwrap_or_default().to_string();
-            if !matches!(name.trim(),"播放进度"|"歌曲进度"|"播放进度条"|"歌曲进度条"|"Playback progress"|"Seek") {continue;}
-            let Some(range)=slider.GetCurrentPattern(UIA_RangeValuePatternId).ok().and_then(|p|p.cast::<IUIAutomationRangeValuePattern>().ok()) else{continue;};
-            if range.CurrentMinimum().ok()?!=0.0 {continue;}
-            let max=range.CurrentMaximum().ok()?;
-            let clocks=slider.GetCurrentPattern(UIA_ValuePatternId).ok().and_then(|p|p.cast::<IUIAutomationValuePattern>().ok())
-                .and_then(|p|p.CurrentValue().ok()).map(|s|s.to_string());
-            let Some((scale,total))=kugou_scale(max,duration,clocks.as_deref()) else{continue;};
-            if let Some(target)=seek {
-                if range.CurrentIsReadOnly().ok()?.as_bool() || !target.is_finite() || !(0.0..=total).contains(&target) {return None;}
-                range.SetValue(target/scale).ok()?;
-            }
-            let current=range.CurrentValue().ok()?;
-            return (0.0..=max).contains(&current).then_some((current*scale,total));
-        }
-        None
-    }
+// 酷狗 20.1.61 遍历无障碍控件可能卡死播放器，只允许已适配的窗口使用 UI Automation。
+fn automation_target(source:&str)->Option<&'static str>{
+    if super::apple_music::is_source(source){Some("AppleMusic.exe")}
+    else if super::is_qqmusic(source){Some("QQMusic.exe")}
+    else{None}
 }
 
 pub(super) fn seek(source:&str,position:f64,duration:f64)->bool{
+    let Some(source)=automation_target(source) else{return false;};
     let apple=super::apple_music::is_source(source);
-    if !apple && !super::is_qqmusic(source){return false;}
-    // 窗口按进程映像名核对：新版的会话身份名（Tencent.QQMusic）不是文件名，统一换成 QQMusic.exe。
-    let source=if apple {source} else {"QQMusic.exe"};
     unsafe { (||->Option<()> {
         let _dpi=DpiContext(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
         let hwnd=window(source)?;
@@ -152,11 +118,10 @@ pub(super) fn seek(source:&str,position:f64,duration:f64)->bool{
 #[cfg(test)]
 mod tests{
     use super::*;
-    #[test] fn kugou_slider_requires_a_known_duration_or_visible_times() {
-        assert_eq!(kugou_scale(100.0,0.0,Some("0:45 / 3:20")),Some((2.0,200.0)));
-        assert_eq!(kugou_scale(200000.0,200.0,None),Some((0.001,200.0)));
-        assert_eq!(kugou_scale(100.0,0.0,None),None);
-        assert_eq!(kugou_scale(255.0,200.0,None),None);
+    #[test] fn kugou_never_uses_window_automation(){
+        for source in ["kugou","KuGou.exe","KUGOU.EXE"]{assert_eq!(automation_target(source),None);}
+        assert_eq!(automation_target("Tencent.QQMusic"),Some("QQMusic.exe"));
+        assert_eq!(automation_target("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"),Some("AppleMusic.exe"));
     }
     #[test] fn progress_coordinates_follow_control_bounds_and_reject_invalid_input(){
         for left in [-31000,100,2300]{let r=RECT{left,top:500,right:left+260,bottom:524};

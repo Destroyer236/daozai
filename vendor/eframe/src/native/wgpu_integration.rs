@@ -210,6 +210,7 @@ impl<'app> WgpuWinitApp<'app> {
         egui_ctx: &egui::Context,
         window: Window,
     ) -> Result<(Arc<Window>, egui_wgpu::winit::Painter)> {
+        super::winit_integration::install_windows_dpi_change_workaround(&window);
         #[allow(unsafe_code, unused_mut, unused_unsafe)]
         let mut painter = pollster::block_on(egui_wgpu::winit::Painter::new(
             egui_ctx.clone(),
@@ -994,6 +995,7 @@ impl Viewport {
 
         match egui_winit::create_window(egui_ctx, event_loop, &self.builder) {
             Ok(window) => {
+                super::winit_integration::install_windows_dpi_change_workaround(&window);
                 windows_id.insert(window.id(), viewport_id);
 
                 let window = Arc::new(window);
@@ -1107,25 +1109,33 @@ fn render_immediate_viewport(
         return;
     };
 
-    {
-        profiling::scope!("set_window");
-        if let Err(err) = pollster::block_on(painter.set_window(ids.this, Some(window.clone()))) {
-            log::error!(
-                "when rendering viewport_id={:?}, set_window Error {err}",
-                ids.this
-            );
+    if window.is_minimized() == Some(true) {
+        // 最小化的窗口没有可用画面，每次取帧都会失败并重建交换链，单次 60 毫秒以上，
+        // 主窗口的动画跟着卡住。共享纹理仍要更新，绘制等恢复窗口后再做。
+        painter.update_textures(&textures_delta);
+    } else {
+        {
+            profiling::scope!("set_window");
+            if let Err(err) =
+                pollster::block_on(painter.set_window(ids.this, Some(window.clone())))
+            {
+                log::error!(
+                    "when rendering viewport_id={:?}, set_window Error {err}",
+                    ids.this
+                );
+            }
         }
-    }
 
-    let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
-    painter.paint_and_update_textures(
-        ids.this,
-        pixels_per_point,
-        [0.0, 0.0, 0.0, 0.0],
-        &clipped_primitives,
-        &textures_delta,
-        vec![],
-    );
+        let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+        painter.paint_and_update_textures(
+            ids.this,
+            pixels_per_point,
+            [0.0, 0.0, 0.0, 0.0],
+            &clipped_primitives,
+            &textures_delta,
+            vec![],
+        );
+    }
 
     egui_winit.handle_platform_output(window, platform_output);
 

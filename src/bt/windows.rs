@@ -23,7 +23,7 @@ fn wait<T:RuntimeType+'static>(op:windows::core::Result<IAsyncOperation<T>>,stop
 }
 
 #[derive(Clone)]
-struct PnpNode {address:String,container:Option<String>,battery:Option<u8>,airpods_model:Option<u16>}
+struct PnpNode {address:String,container:Option<String>,battery:Option<u8>,airpods_model:Option<u16>,phone:bool}
 struct DeviceSet(HDEVINFO);
 impl Drop for DeviceSet {fn drop(&mut self){unsafe {let _=SetupDiDestroyDeviceInfoList(self.0);}}}
 
@@ -32,8 +32,18 @@ fn property(set:HDEVINFO,data:&SP_DEVINFO_DATA,key:&DEVPROPKEY)->Option<(DEVPROP
     unsafe {SetupDiGetDevicePropertyW(set,data,key,&mut kind,Some(&mut bytes),Some(&mut size),0).ok()?;}
     Some((kind,bytes.get(..size as usize)?.to_vec()))
 }
+fn is_classic_phone_cod(cod: u32) -> bool {
+    (cod >> 8) & 0x1f == 2
+}
+fn pnp_is_phone(nodes: &[PnpNode], address: Option<&str>, container: Option<&str>, kind: DeviceKind) -> bool {
+    nodes.iter().any(|n| n.phone && (address == Some(n.address.as_str())
+        || kind == DeviceKind::Other && container.is_some_and(|c| n.container.as_deref() == Some(c))))
+}
 fn pnp_nodes()->Option<Vec<PnpNode>> {
     const BATTERY:DEVPROPKEY=DEVPROPKEY{fmtid:GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5),pid:2};
+    // DEVPKEY_Bluetooth_ClassOfDevice ({2BD67D8B-8BEB-48D5-87E0-6CDA3428040A}, pid 10)。
+    // 双模手机仅通过 BLE 短连接时可能不上报 BLE 外观码，但同 MAC / 容器的经典蓝牙 PnP 节点保留着 CoD 类别。
+    const CLASS_OF_DEVICE:DEVPROPKEY=DEVPROPKEY{fmtid:GUID::from_u128(0x2bd67d8b_8beb_48d5_87e0_6cda3428040a),pid:10};
     let set=DeviceSet(unsafe {SetupDiGetClassDevsW(None,PCWSTR::null(),HWND::default(),DIGCF_PRESENT|DIGCF_ALLCLASSES).ok()?});
     let mut nodes=vec![];
     for i in 0..u32::MAX {
@@ -44,13 +54,18 @@ fn pnp_nodes()->Option<Vec<PnpNode>> {
         let instance=String::from_utf16_lossy(&text[..(size as usize).saturating_sub(1).min(text.len())]);
         let Some(address)=pnp_address(&instance) else {continue};
         let root = instance.split('\\').nth(1).is_some_and(|s| s.to_ascii_uppercase().starts_with("DEV_"));
+        let classic_root = root && instance.to_ascii_uppercase().starts_with("BTHENUM\\");
         let container=root.then(||property(set.0,&data,&DEVPKEY_Device_ContainerId)).flatten().and_then(|(ty,bytes)|{
             (ty==DEVPROP_TYPE_GUID&&bytes.len()==16&&bytes.iter().any(|b|*b!=0)).then(||bytes.iter().map(|b|format!("{b:02X}")).collect())
         });
         let battery=property(set.0,&data,&BATTERY).and_then(|(ty,bytes)|{
             (ty==DEVPROP_TYPE_BYTE&&bytes.len()==1).then(||bytes[0]).filter(|v|*v<=100)
         });
-        nodes.push(PnpNode{address,container,battery,airpods_model:airpods_pnp_model(&instance)});
+        let phone = classic_root
+            && property(set.0, &data, &CLASS_OF_DEVICE)
+                .and_then(|(ty, bytes)| (ty == DEVPROP_TYPE_UINT32 && bytes.len() == 4).then(|| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])))
+                .is_some_and(is_classic_phone_cod);
+        nodes.push(PnpNode{address,container,battery,airpods_model:airpods_pnp_model(&instance),phone});
     }
     Some(nodes)
 }
@@ -89,6 +104,10 @@ fn airpods_model(info:&DeviceInformation,address:Option<&str>,nodes:&[PnpNode])-
     models.all(|other|other==model).then_some(model)
 }
 
+fn connected_selector(selector:&HSTRING)->HSTRING {
+    HSTRING::from(format!("({selector}) AND System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#True AND System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True"))
+}
+
 fn discover(previous:&[Endpoint],nodes:&[PnpNode],stop:&AtomicBool,enhanced:bool)->Option<Vec<Endpoint>> {
     let selectors=[(false,BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected).ok()?),
         (true,BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected).ok()?)];
@@ -98,7 +117,7 @@ fn discover(previous:&[Endpoint],nodes:&[PnpNode],stop:&AtomicBool,enhanced:bool
         let mut properties=vec![HSTRING::from(category)];
         if enhanced {properties.extend([HSTRING::from(BLUETOOTH_VENDOR),HSTRING::from(BLUETOOTH_PRODUCT)]);}
         let properties=IIterable::<HSTRING>::try_from(properties).ok();
-        let selector=HSTRING::from(format!("({selector}) AND System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#True"));
+        let selector=connected_selector(&selector);
         // 任何一个传输枚举失败，都不把不完整快照当作设备断开。
         let infos=properties.as_ref().and_then(|properties| {
             wait(DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&selector,properties),stop)
@@ -126,8 +145,10 @@ fn discover(previous:&[Endpoint],nodes:&[PnpNode],stop:&AtomicBool,enhanced:bool
                 let address=address.and_then(|a|normalize_address(&format!("{a:012X}"))).or_else(||normalize_address(native_id.rsplit('-').next().unwrap_or_default()));
                 (address,device_kind(&name,!ble,class),address_type)
             };
-            let kind=if uint16_property(&info,category)==Some(if ble {1} else {2}) {DeviceKind::Phone} else {kind};
             let container=address.as_ref().and_then(|a|nodes.iter().find(|n|&n.address==a&&n.container.is_some())).and_then(|n|n.container.clone());
+            let kind=if uint16_property(&info,category)==Some(if ble {1} else {2})
+                || pnp_is_phone(nodes, address.as_deref(), container.as_deref(), kind)
+            {DeviceKind::Phone} else {kind};
             let airpods_model=if paired {airpods_model(&info,address.as_deref(),nodes)} else {None};
             found.push(Endpoint{id:native_id,address,container,name,kind,ble,airpods_model,paired_address_type:address_type.filter(|_|paired)});
         }
@@ -275,6 +296,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bluetooth_discovery_requires_both_pairing_and_connection() {
+        let filter=connected_selector(&HSTRING::from("classic OR ble")).to_string();
+        assert!(filter.starts_with("(classic OR ble) AND "));
+        for key in ["IsConnected","IsPaired"] {
+            assert!(filter.contains(&format!(" AND System.Devices.Aep.{key}:=System.StructuredQueryType.Boolean#True")), "{filter}");
+        }
+    }
+
+    #[test]
     fn bluetooth_poll_interval_and_reconnect() {
         let now=Instant::now();
         let ids=vec![("le".to_string(),1)];
@@ -309,7 +339,7 @@ mod tests {
             kind:DeviceKind::Other,container:Some("group".into()),ble:true,airpods_model:None,paired_address_type:None};
         state.discover(vec![ep("a","001122334455"),ep("b","001122334456")],now);
         let targets=state.targets();
-        let node=|addr:&str,battery|PnpNode{address:addr.into(),battery,container:None,airpods_model:None};
+        let node=|addr:&str,battery|PnpNode{address:addr.into(),battery,container:None,airpods_model:None,phone:false};
         let nodes=[node("001122334455",None),node("001122334456",Some(32)),node("001122334455",Some(70)),node("001122334457",Some(1))];
         let mut samples=windows_samples(&targets,&nodes,now);
         assert_eq!(samples.len(),1);
@@ -321,6 +351,36 @@ mod tests {
         let later=now+FRESH_FOR+Duration::from_secs(1);
         for s in windows_samples(&targets,&[node("001122334455",Some(30))],later) {state.ingest(s);}
         assert_eq!(state.devices(later)[0].battery,Some(30));
+    }
+
+    #[test]
+    fn ble_phone_inherits_classic_pnp_class_of_device() {
+        // 一加 Ace 6T 实测经典蓝牙 ClassOfDevice = 5915148 (0x5A020C, Major=2 Phone)。
+        assert!(is_classic_phone_cod(0x5A020C));
+        assert!(!is_classic_phone_cod(0x240418)); // 耳机 Audio/Video
+        assert!(!is_classic_phone_cod(0x0508));   // 手柄 Peripheral
+        let nodes = [
+            PnpNode {
+                address: "AABBCCDDEE01".into(),
+                container: Some("11223344556677889900AABBCCDDEEFF".into()),
+                battery: None,
+                airpods_model: None,
+                phone: is_classic_phone_cod(0x5A020C),
+            },
+            PnpNode {
+                address: "AABBCCDDEE02".into(),
+                container: Some("FFEEDDCCBBAA00998877665544332211".into()),
+                battery: Some(90),
+                airpods_model: None,
+                phone: is_classic_phone_cod(0x240418),
+            },
+        ];
+        assert!(pnp_is_phone(&nodes, Some("AABBCCDDEE01"), None, DeviceKind::Other));
+        let group = nodes[0].container.as_deref();
+        assert!(pnp_is_phone(&nodes, Some("AABBCCDDEE03"), group, DeviceKind::Other));
+        assert!(pnp_is_phone(&nodes, None, group, DeviceKind::Other));
+        assert!(!pnp_is_phone(&nodes, Some("AABBCCDDEE02"), group, DeviceKind::Earbuds));
+        assert!(!pnp_is_phone(&nodes, Some("AABBCCDDEE02"), nodes[1].container.as_deref(), DeviceKind::Other));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-"""共用 1018 的迈从鼠标仅在自身刚产生输入时读取电量。"""
+"""使用 MC 控制通道的迈从鼠标仅在自身刚产生输入时读取电量。"""
 
 import threading
 import time
@@ -29,6 +29,8 @@ class MchoseA7Provider(Provider):
     name = "mchose_a7_v3_ultra_plus"
     poll_on_activity = True
     receiver_pid = PID
+    product_names = MCHOSE_MOUSE_1018_NAMES
+    parse_info = staticmethod(mchose.parse_mc_info)
 
     def __init__(self):
         self.activity = None
@@ -71,7 +73,7 @@ class MchoseA7Provider(Provider):
         hid = mchose.hid
         rows = hid.enumerate(mchose.NEW_VID, self.receiver_pid)
         controls = control_collections(rows)
-        name = MCHOSE_MOUSE_1018_NAMES.get(product_name(controls[0])) if len(controls) == 1 else None
+        name = self.product_names.get(product_name(controls[0])) if len(controls) == 1 else None
         if name is None or controls[0].get("mc_report_verified") is not True:
             self._bind(frozenset())
             self._sample = None
@@ -119,7 +121,7 @@ class MchoseA7Provider(Provider):
                 reply = device.read(mchose.MC_LEN, remaining)
                 if not reply:
                     return
-                if (reading := mchose.parse_mc_info(reply)) is not None:
+                if (reading := self.parse_info(reply)) is not None:
                     self._sample = (*reading, time.monotonic())
                     return
         except (OSError, ValueError):
@@ -131,3 +133,21 @@ class MchoseA7Provider(Provider):
 class MchoseA7AlternateProvider(MchoseA7Provider):
     name = "mchose_a7_v3_ultra_plus_1014"
     receiver_pid = 0x1014
+
+
+class MchoseV7Provider(MchoseA7Provider):
+    # 与 1018 共用 M HUB 的 0900 查询；仅在对应鼠标活动后读取，不打断休眠。
+    name = "mchose_v7_pro"
+    receiver_pid = 0x101D
+    product_names = {"mchose v7 pro": "迈从 V7 Pro"}
+
+    @staticmethod
+    def parse_info(reply):
+        payload = mchose.mc_payload(reply)
+        if not payload or len(payload) < 13 or payload[10] != 1:
+            return
+        # 403E 的 02 仅表示无线已充满，不能泛化到同编号的其他固件。
+        if (len(payload) == 16 and payload[:4] == b"\x37\x38\x3e\x40"
+                and reply[6:8] == b"\0\0" and payload[11:13] == b"\x02\x64"):
+            return 100, False
+        return mchose.parse_mc_info(reply)

@@ -94,6 +94,14 @@ impl NowPlaying {
     }
 
     pub fn is_music(&self)->bool {self.kind()==MediaKind::Music}
+
+    /// 浏览器只提供标题时可单独显示播放控件，不把标题当成歌曲搜索。
+    pub(crate) fn browser_audio(&self)->bool {
+        if self.playback_type!=MediaKind::Music || self.title.trim().is_empty() {return false;}
+        let source=self.source.to_ascii_lowercase();
+        matches!(source.strip_suffix(".exe").unwrap_or(&source),
+            "msedge"|"chrome"|"firefox"|"mozilla.firefox"|"brave"|"opera"|"operastable"|"vivaldi")
+    }
 }
 
 type ArtworkRequest=(String,Box<dyn FnOnce()->Option<Vec<u8>>+Send>);
@@ -115,6 +123,7 @@ impl ArtworkWorker {
 
 #[derive(Default)]
 struct ArtworkCache {
+    browser_audio: bool,
     #[cfg(windows)]
     kugou:kugou_metadata::Cache,
     #[cfg(windows)]
@@ -339,6 +348,10 @@ fn media_rank(media:&NowPlaying)->u8{
     match (media.is_music(),media.playing){(true,true)=>0,(true,false)=>1,(false,true)=>2,_=>3}
 }
 
+fn session_rank(media:&NowPlaying, browser_audio:bool)->u8 {
+    if browser_audio && media.browser_audio() { u8::from(!media.playing) } else { media_rank(media) }
+}
+
 fn choose_media_for_source(system:Option<NowPlaying>,native:Option<NowPlaying>,previous:&str,native_pending:bool)->Option<NowPlaying>{
     // 暂停或载入下一首时保留控制对象，其他客户端开始播放则照常切换。
     if previous.eq_ignore_ascii_case("cloudmusic.exe") && !system.as_ref().is_some_and(|m|m.playing && m.is_music())
@@ -459,15 +472,16 @@ fn query_system(artwork:&mut ArtworkCache) -> Result<Option<NowPlaying>,()> {
     // 先比较全部会话；视频不能遮挡音乐，封面只为最终选中的会话读取。
     let previous=artwork.system.as_ref().map(|(media,_)|media.source.clone());
     let mut unreadable_previous=false;
+    let browser_audio=artwork.browser_audio;
     let (session,mut media)=sessions.iter().filter_map(|session|{
         let media=read_session(session,artwork);
         if media.is_none() && session.SourceAppUserModelId().ok().is_some_and(|id|previous.as_deref()==Some(id.to_string().as_str())){unreadable_previous=true;}
         media.map(|media|(session,media))
     })
-        .min_by_key(|(_,media)|media_rank(media)).ok_or(())?;
+        .min_by_key(|(_,media)|session_rank(media,browser_audio)).ok_or(())?;
     music_log::player(&media.source);
     // 当前播放器正在重载时，不把暂停中的另一客户端当成用户切换了播放源。
-    if media_rank(&media)>0 && unreadable_previous{return Err(());}
+    if session_rank(&media,browser_audio)>0 && unreadable_previous{return Err(());}
     let key=format!("{}|{}|{}|{}",media.source,media.title,media.artist,media.album);
     let session=session.clone();
     let title=media.title.clone();
@@ -493,7 +507,6 @@ struct KugouTimeline {
     stale_system: Option<(Option<u64>, Option<f64>, f64)>,
     position: Option<f64>,
     previous_track: Option<(f64, std::time::Instant)>,
-    accessible: Option<(std::time::Instant, Option<(f64,f64)>)>,
 }
 
 #[cfg(windows)]
@@ -502,7 +515,6 @@ impl KugouTimeline {
         if !self.track.as_ref().is_some_and(|(t,a)|t==title && a==artist) {
             self.track=Some((title.to_owned(),artist.to_owned()));
             self.stale_system=self.system;
-            self.accessible=None;
             self.previous_track=self.position.take().map(|pos|(pos,now));
         }
         self.system=Some((stamp,raw,duration));
@@ -606,16 +618,7 @@ fn read_session(session:&windows::Media::Control::GlobalSystemMediaTransportCont
             clock.position=Some(position);
             clock.previous_track=None;
         } else {
-            let accessible=match clock.accessible {
-                Some((at,reading)) if now.saturating_duration_since(at)<Duration::from_secs(if reading.is_some(){1}else{5})=>reading,
-                _=>{
-                    let reading=player_seek::kugou_progress(duration,None);
-                    clock.accessible=Some((now,reading));
-                    reading
-                }
-            };
-            if let Some((_,total))=accessible {duration=total;}
-            let reading=accessible.map(|(pos,_)|pos).or_else(||netease_timeline::kugou_position(playing))
+            let reading=netease_timeline::kugou_position(playing)
                 .and_then(|pos|clock.fallback(pos,duration,now));
             position=reading.unwrap_or(0.0);
             has_position=reading.is_some();
@@ -755,19 +758,17 @@ pub fn seek(seconds:f64,source:&str)->bool {
         .and_then(|info|info.PlaybackStatus().ok()).is_some_and(|status|status!=windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
     let accepted=(!(native || kugou) || enabled) && session.as_ref().and_then(|s|media_result(||s.TryChangePlaybackPositionAsync((target*10_000_000.0)as i64)))==Some(true);
     if kugou {
-        let arrived=|include_ui:bool| {
+        let arrived=|| {
             let start=std::time::Instant::now();
             loop {
                 let reported=timeline().filter(|(_,total)|*total>0.0 && (duration<=0.0 || (*total-duration).abs()<1.5));
                 let elapsed=start.elapsed().as_secs_f64();
                 if reported.is_some_and(|(pos,_)|seek_arrived(pos,target,elapsed)) {return true;}
-                if include_ui && player_seek::kugou_progress(duration,None).is_some_and(|(pos,_)|seek_arrived(pos,target,elapsed)) {return true;}
                 if start.elapsed()>=Duration::from_millis(650) {return false;}
                 std::thread::sleep(Duration::from_millis(100));
             }
         };
-        let outcome=if accepted && arrived(false) {Some("系统进度已确认")}
-            else if player_seek::kugou_progress(duration,Some(target)).is_some() && arrived(true) {Some("播放器滑块已确认")}
+        let outcome=if accepted && arrived() {Some("系统进度已确认")}
             else if kugou_control::seek(target) {Some("播放器本机接口已受理")}
             else {None};
         music_log::state("酷狗跳转",outcome.unwrap_or("播放器未确认跳转"));
@@ -1052,6 +1053,7 @@ impl MediaMemory {
 }
 
 pub struct Poller {
+    browser_audio:Arc<std::sync::atomic::AtomicBool>,
     enabled:Arc<std::sync::atomic::AtomicBool>,stop:Arc<std::sync::atomic::AtomicBool>,worker:Option<std::thread::JoinHandle<()>>,
     interval_ms:Arc<std::sync::atomic::AtomicU32>,
 }
@@ -1064,6 +1066,11 @@ pub const POLL_BACKGROUND:Duration=Duration::from_millis(1000);
 /// 没有任何播放器在放时，按请求间隔的 4 倍再放慢，限制在 1～2 秒。
 fn idle_interval(requested:u32)->u32{requested.saturating_mul(4).clamp(1000,2000)}
 impl Poller {
+    pub fn set_browser_audio(&self,on:bool) {
+        if self.browser_audio.swap(on,std::sync::atomic::Ordering::Relaxed)!=on {
+            if let Some(worker)=&self.worker {worker.thread().unpark();}
+        }
+    }
     pub fn store(&self,enabled:bool,order:std::sync::atomic::Ordering){self.enabled.store(enabled,order);}
     /// 调整采样间隔；变快时立即唤醒采样线程补查一次，展开音乐页或点控制按钮后马上看到最新状态。
     pub fn set_interval(&self,interval:Duration){
@@ -1081,6 +1088,8 @@ impl Drop for Poller {
 
 /// 后台线程：刷新正在播放；持有者销毁后停止，不在界面线程等待 COM 返回。
 pub fn spawn_poller(state: Shared,ctx:eframe::egui::Context)->Poller {
+    let browser_audio=Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let browser_pref=browser_audio.clone();
     let enabled=Arc::new(std::sync::atomic::AtomicBool::new(true));
     let active=enabled.clone();
     let stop=Arc::new(std::sync::atomic::AtomicBool::new(false));let stopped=stop.clone();
@@ -1110,6 +1119,8 @@ pub fn spawn_poller(state: Shared,ctx:eframe::egui::Context)->Poller {
                 if let Ok(mut current)=state.lock(){if !current.title.is_empty(){*current=NowPlaying::default();ctx.request_repaint();}}
                 std::thread::park_timeout(Duration::from_millis(250));continue;
             }
+            let include_web=browser_pref.load(std::sync::atomic::Ordering::Relaxed);
+            artwork.browser_audio=include_web;
             let system=query(&mut artwork);
             #[cfg(windows)]
             let native=netease.poll().into_iter().chain(bodian.poll()).chain(kuwo.poll()).min_by_key(media_rank);
@@ -1119,7 +1130,12 @@ pub fn spawn_poller(state: Shared,ctx:eframe::egui::Context)->Poller {
             let native=None;
             #[cfg(not(windows))]
             let native_pending=false;
-            let mut np=choose_media_for_source(system,native,&selected_source,native_pending).unwrap_or_default();
+            let prefer_web=include_web && system.as_ref().is_some_and(|m|
+                m.browser_audio() && (m.playing || m.source==selected_source))
+                && !native.as_ref().is_some_and(|m|m.playing);
+            let mut np=if prefer_web {system} else {
+                choose_media_for_source(system,native,&selected_source,native_pending)
+            }.unwrap_or_default();
             memory.update(&mut np,std::time::Instant::now());
             np.volume=volume.poll(&np.source);
             if !np.source.is_empty(){selected_source=np.source.clone();}
@@ -1152,7 +1168,7 @@ pub fn spawn_poller(state: Shared,ctx:eframe::egui::Context)->Poller {
             std::thread::park_timeout(Duration::from_millis(wait.into()));
         }
     });
-    Poller{enabled,stop,worker,interval_ms}
+    Poller{enabled,stop,worker,interval_ms,browser_audio}
 }
 
 #[cfg(test)]
@@ -1530,6 +1546,21 @@ mod tests {
         assert!(cache.system_result(Err(()),start+Duration::from_secs(4)).is_none());
     }
 
+    #[test]
+    fn browser_audio_can_outrank_a_paused_player_but_not_a_real_video_or_webview() {
+        let paused=NowPlaying{source:"Spotify.exe".into(),title:"旧歌".into(),
+            playback_type:MediaKind::Music,playing:false,..Default::default()};
+        let mut web=NowPlaying{source:"MSEdge".into(),title:"没有专辑信息的网页音乐".into(),
+            playback_type:MediaKind::Music,playing:true,..Default::default()};
+        assert!(session_rank(&web,false)>media_rank(&paused));
+        assert!(session_rank(&web,true)<media_rank(&paused));
+        assert!(!web.is_music(),"不能把缺少元数据的网页标题当作歌词查询条件");
+        web.playback_type=MediaKind::Video;
+        assert!(session_rank(&web,true)>media_rank(&paused));
+        web.playback_type=MediaKind::Music;
+        web.source="msedgewebview2.exe".into();
+        assert!(session_rank(&web,true)>media_rank(&paused));
+    }
     #[test]
     fn active_music_wins_over_video_and_stale_paused_sessions(){
         let music=NowPlaying{source:"QQMusic.exe".into(),title:"歌".into(),playback_type:MediaKind::Music,playing:true,..Default::default()};

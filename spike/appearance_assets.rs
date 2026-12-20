@@ -53,9 +53,9 @@ impl Kind {
         }
     }
 
-    pub(super) fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Skin => "皮肤",
+            Self::Skin => crate::tr!("皮肤", "Skin"),
             Self::Icon => "功能图标",
             Self::Pet => "吉祥物表情",
             Self::PetBody => crate::tr!("吉祥物角色", "Mascot Character"),

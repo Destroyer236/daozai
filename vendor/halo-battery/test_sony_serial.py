@@ -73,7 +73,8 @@ class FakeWindows(_WindowsSerial):
         return self.endpoints[path][1]
 
     @contextmanager
-    def open(self, path):
+    def open(self, path, baud=115200):
+        self.baud = baud
         self.opened.append(path)
         port = self.ports[path]
         if port is None:

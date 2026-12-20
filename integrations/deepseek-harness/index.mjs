@@ -14,7 +14,15 @@ export function apply(ctx) {
 }
 
 const rootSession = session => !!session?.id && session.header?.origin !== 'subagent';
-const truncate = (text, limit) => Buffer.from(typeof text === 'string' ? text : '').subarray(0, limit).toString('utf8');
+const truncate = (text, limit) => {
+  const value = typeof text === 'string' ? text : '';
+  if (!value || limit <= 0) return '';
+  const bytes = Buffer.from(value);
+  if (bytes.length <= limit) return value;
+  let end = limit;
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString('utf8');
+};
 
 const questionOffer = questions => {
   if (!Array.isArray(questions) || !questions.length || questions.some(q => q?.intent)) return null;

@@ -97,7 +97,12 @@ impl App {
         if minimal { (BAR_H_MIN, BAR_W_MIN) } else { (SIDE_BAR_W, self.side_bar_len().min(self.resident_limit())) }
     }
 
-    fn side_gap(&self) -> f32 {
+    /// 岛体离停靠边的空隙。任务栏模式下画布底边是任务栏底边。
+    pub(crate) fn side_gap(&self) -> f32 {
+        if let Some(lane) = self.taskbar_lane {
+            let resting = (lane.height - self.h.pos.min(lane.height)) / 2.0;
+            return crate::anim::lerp(resting, lane.height + PILL_GAP, self.taskbar_lift.pos);
+        }
         if self.settings.island_shape == IslandShape::Pill { PILL_GAP } else { 0.0 }
     }
 
@@ -140,8 +145,8 @@ impl App {
         match self.dock() {
             Dock::Top | Dock::Bottom => {
                 let cx = horizontal_width / 2.0;
-                let bottom = crate::app::WIN_H - 6.0;
-                let y=|v| if self.dock()==Dock::Bottom {crate::app::WIN_H-v} else {v};
+                let bottom = self.canvas_height() - 6.0;
+                let y=|v| if self.dock()==Dock::Bottom {self.canvas_height()-v} else {v};
                 vec![(cx - 270.0, y(6.0)), (cx - 270.0, y(26.0)), (cx + 270.0, y(6.0)), (cx + 270.0, y(26.0)), (cx - 130.0, y(bottom)), (cx, y(bottom)), (cx + 130.0, y(bottom))]
             }
             dock => {
@@ -166,7 +171,7 @@ impl App {
             let mid = y + h / 2.0;
             match item {
                 SideItem::Clock => {
-                    let text=self.settings.clock_text(&env.clock);
+                    let text=self.settings.clock_text(crate::app::shown_time(env).0);
                     let (hour, minute) = side_clock(&text);
                     let top=mid-if self.settings.clock_seconds {8.0}else{1.0};
                     c.text(cx, top, &hour, 13.5, W::Bold, theme::WHITE, H::Center);

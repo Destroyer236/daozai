@@ -546,14 +546,20 @@ class VgnFalcon3Provider(_VerifiedReceiverProvider):
     kind = "mouse"
     receiver = 0x391D, 0x1A2A
     usage = 0xFFA0, 2
-    report_lengths = 33, 33, None
+    report_lengths = None, None, None
     report_proof = "vgn_falcon3_verified"
 
     def read_battery(self, device):
-        request = b"\xa0\x02\x25".ljust(33, b"\0")
+        caps = device.get_report_lengths()
+        size = caps["input"]
+        if size not in (33, 64) or caps["output"] != size:
+            return None
+        # 探索版的 64 字节报告用 A0 查询、A1 回应，旧版的收发均为 A0。
+        request = b"\xa0\x02\x25".ljust(size, b"\0")
+        header = b"\xa1\x02\x25" if size == 64 else request[:3]
 
         def decode(reply):
-            if len(reply) == 33 and reply[:3] == request[:3] and 1 <= reply[3] <= 100:
+            if len(reply) == size and reply[:3] == header and 1 <= reply[3] <= 100:
                 return reply[3], None
             return None
 
@@ -945,6 +951,36 @@ class EweadnX23Provider(_PassiveBatteryProvider):
         return None
 
 
+class AjazzAj159NlProvider(_VerifiedReceiverProvider):
+    # 接收器的状态查询和异步电量上报，未确认的有线接口不参与。
+    # https://github.com/Renly1994/xiaotang-daozai/issues/267#issuecomment-7872997196
+    name = "ajazz_aj159_nl"
+    device_name = "黑爵 AJ159 NL 星闪版"
+    kind = "mouse"
+    receiver = 0x7768, 0x6426
+    usage = 0xFFB2, 1
+    interfaces = (1,)
+    report_lengths = 64, 64, 0
+    report_proof = "aj159_nl_report_verified"
+
+    def read_battery(self, device):
+        return _read_interrupt_battery(device, b"\x06\x05".ljust(64, b"\0"), self.decode)
+
+    @staticmethod
+    def decode(reply):
+        if len(reply) != 64:
+            return None
+        if reply.startswith(b"\x06\x05\x24\x00\x00\x01\x00\x26\x6D\x0F\x10") and reply[12] == 1:
+            level, charging = reply[13:15]
+        elif reply.startswith(b"\x06\xFA\x03\x00\x00\x03"):
+            level, charging = reply[6:8]
+        else:
+            return None
+        if level <= 100 and charging in (0, 1):
+            return level, charging == 1
+        return None
+
+
 class InphicIn9NearlinkProvider(_PassiveBatteryProvider):
     # 642C 实机每约 30 秒推送一次，保持只读句柄以便 Windows 缓存报告。
     # https://github.com/wushuai0802/myfinder-device-battery/issues/959
@@ -1065,10 +1101,17 @@ class MchoseK7V2UltraPlusProvider(_VerifiedReceiverProvider):
         return _read_interrupt_battery(device, mchose.make_mc_request(), mchose.parse_mc_info)
 
 
-def _decode_mchose_1015_keyboard(reply):
+def _decode_mchose_1015_keyboard(reply, is_g87):
+    identity = reply[mchose.MC_HEADER:mchose.MC_HEADER + 4]
+    if identity == b"\x37\x38\x29\x20":
+        if not is_g87 or len(reply) != 64 or reply[3] != 20:
+            return None
+        # G87 V3 的 0x2029 状态页在校验字节之后可能留有上一帧的数据。
+        reply = reply[:mchose.MC_HEADER + reply[3] + 1]
+    elif identity != b"\x37\x38\x23\x20":
+        return None
     payload = mchose.mc_payload(reply)
-    if (payload is None or len(payload) < 20 or payload[:4] != b"\x37\x38\x23\x20"
-            or payload[10] == 0):
+    if payload is None or len(payload) < 20 or payload[10] == 0:
         return None
     return mchose.parse_mc_info(reply)
 
@@ -1094,8 +1137,10 @@ class Mchose1015KeyboardProvider(_VerifiedReceiverProvider):
         return product in self.models and super().matches(row)
 
     def read_selected_collection(self, device, row):
-        self.device_name = self.models[row["product_string"].strip().casefold()]
-        return _read_interrupt_battery(device, mchose.make_mc_request(), _decode_mchose_1015_keyboard)
+        product = row["product_string"].strip().casefold()
+        self.device_name = self.models[product]
+        return _read_interrupt_battery(device, mchose.make_mc_request(),
+                                       lambda reply: _decode_mchose_1015_keyboard(reply, product == "mchose g87 v3 2.4g"))
 
 
 class _SonixKeyboardStatusProvider(_VerifiedReceiverProvider):

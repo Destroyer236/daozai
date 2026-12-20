@@ -1,0 +1,75 @@
+{
+  "id": "example.music-bar",
+  "name": "律动频谱与快捷切歌",
+  "author": "岛仔社区",
+  "version": "1.0.0",
+  "api": 1,
+  "runtime": "assets",
+  "entry": "music-bar.json",
+  "cover": "cover.png",
+  "owner": "music",
+  "capabilities": [
+    "music.bar",
+    "settings"
+  ],
+  "dataVersion": 1,
+  "permissions": {},
+  "settings": [
+    {
+      "key": "spectrum_style",
+      "label": "频谱样式",
+      "type": "choice",
+      "default": "wave",
+      "choices": [
+        {"value": "bars", "label": "经典竖条"},
+        {"value": "wave", "label": "声波曲线"},
+        {"value": "mirror", "label": "对称频谱"},
+        {"value": "dots", "label": "律动圆点"}
+      ]
+    },
+    {
+      "key": "spectrum_color",
+      "label": "频谱颜色",
+      "type": "choice",
+      "default": "accent",
+      "choices": [
+        {"value": "theme", "label": "跟随皮肤"},
+        {"value": "accent", "label": "主题强调色"},
+        {"value": "artwork", "label": "专辑封面色"},
+        {"value": "custom", "label": "自定义主题蓝"}
+      ]
+    },
+    {
+      "key": "bar_count",
+      "label": "频谱密度",
+      "type": "number",
+      "default": "7",
+      "min": 5,
+      "max": 9,
+      "step": 1,
+      "precision": 0,
+      "unit": "根"
+    },
+    {
+      "key": "quick_controls",
+      "label": "快捷控制",
+      "type": "choice",
+      "default": "prev_play_next",
+      "choices": [
+        {"value": "prev_play_next", "label": "上一首 / 播停 / 下一首"},
+        {"value": "prev_next", "label": "仅上下曲（点频谱播停）"},
+        {"value": "off", "label": "仅显示频谱"}
+      ]
+    },
+    {
+      "key": "controls_visibility",
+      "label": "控制栏显示",
+      "type": "choice",
+      "default": "always",
+      "choices": [
+        {"value": "always", "label": "常驻歌词条"},
+        {"value": "hover", "label": "悬停频谱区显现"}
+      ]
+    }
+  ]
+}

@@ -9,6 +9,166 @@ use egui::ViewportId;
 #[cfg(feature = "accesskit")]
 use egui_winit::accesskit_winit;
 
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod win11_dpi_workaround {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+
+    use raw_window_handle::HasWindowHandle as _;
+    use winapi::um::winuser::{
+        SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS, WM_DPICHANGED, WM_NCDESTROY, WM_WINDOWPOSCHANGING,
+    };
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{
+        DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass,
+    };
+    use winit::window::Window;
+
+    const SUBCLASS_ID: usize = 0x4441_4F5A_0495;
+
+    #[repr(C)]
+    struct OsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(version: *mut OsVersionInfoW) -> i32;
+    }
+
+    thread_local! {
+        static PENDING_DPI_RECT: Cell<Option<(isize, RECT)>> = const { Cell::new(None) };
+    }
+
+    struct PendingDpiGuard(Option<(isize, RECT)>);
+
+    impl Drop for PendingDpiGuard {
+        fn drop(&mut self) {
+            PENDING_DPI_RECT.set(self.0);
+        }
+    }
+
+    pub(crate) fn is_windows_11_build(major: u32, build: u32) -> bool {
+        major > 10 || (major == 10 && build >= 22000)
+    }
+
+    fn is_windows_11_or_later() -> bool {
+        static IS_WIN11: OnceLock<bool> = OnceLock::new();
+        *IS_WIN11.get_or_init(|| {
+            let mut info = OsVersionInfoW {
+                dw_os_version_info_size: std::mem::size_of::<OsVersionInfoW>() as u32,
+                dw_major_version: 0,
+                dw_minor_version: 0,
+                dw_build_number: 0,
+                dw_platform_id: 0,
+                sz_csd_version: [0; 128],
+            };
+            // SAFETY: `info` is a valid zero-initialized `OSVERSIONINFOW` with its size set.
+            let status = unsafe { RtlGetVersion(&mut info) };
+            status >= 0 && is_windows_11_build(info.dw_major_version, info.dw_build_number)
+        })
+    }
+
+    /// Work around winit 0.30.x `WM_DPICHANGED` monitor-nudging feedback loop on Windows 11
+    /// (`rust-windowing/winit#4041`, fixed upstream in winit PR #4341 for 0.31+).
+    ///
+    /// On Windows 11, winit 0.30's Windows 10 conservative-rect + `MonitorFromWindow` nudge loop
+    /// can push a window back onto the old monitor during `WM_DPICHANGED`, causing repeated DPI
+    /// transitions that shrink or exponentially grow the window while dragging across mixed-DPI
+    /// screens. Allowing winit's `WM_DPICHANGED` handler to update its internal scale factor while
+    /// rewriting its `SetWindowPos` call in `WM_WINDOWPOSCHANGING` to use the OS-provided
+    /// `suggested_rect` preserves winit's DPI state without the feedback loop.
+    pub(crate) fn install(window: &Window) {
+        if !is_windows_11_or_later() {
+            return;
+        }
+        if let Ok(handle) = window.window_handle() {
+            if let raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw() {
+                let hwnd = handle.hwnd.get() as HWND;
+                install_hwnd(hwnd);
+            }
+        }
+    }
+
+    pub(crate) fn install_hwnd(hwnd: HWND) {
+        // SAFETY: `hwnd` is a valid window owned by this thread; `dpi_change_subclass` removes
+        // itself on `WM_NCDESTROY`.
+        unsafe {
+            SetWindowSubclass(hwnd, Some(dpi_change_subclass), SUBCLASS_ID, 0);
+        }
+    }
+
+    unsafe extern "system" fn dpi_change_subclass(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _subclass_id: usize,
+        _ref_data: usize,
+    ) -> LRESULT {
+        if msg == WM_NCDESTROY {
+            // SAFETY: Removing our own subclass on window destruction before forwarding.
+            unsafe {
+                RemoveWindowSubclass(hwnd, Some(dpi_change_subclass), SUBCLASS_ID);
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+        }
+
+        if msg == WM_DPICHANGED && lparam != 0 {
+            // SAFETY: Windows guarantees `lparam` points to the suggested `RECT` for `WM_DPICHANGED`.
+            let suggested = unsafe { *(lparam as *const RECT) };
+            let prev = PENDING_DPI_RECT.replace(Some((hwnd as isize, suggested)));
+            let _guard = PendingDpiGuard(prev);
+            // SAFETY: Forwarding message unchanged to winit's window proc so `scale_factor` and
+            // `WindowEvent::ScaleFactorChanged` are updated normally.
+            return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        }
+
+        if msg == WM_WINDOWPOSCHANGING && lparam != 0 {
+            if let Some((target, suggested)) = PENDING_DPI_RECT.get() {
+                if target == hwnd as isize {
+                    // SAFETY: Windows guarantees `lparam` points to `WINDOWPOS` for
+                    // `WM_WINDOWPOSCHANGING`.
+                    let wp = unsafe { &mut *(lparam as *mut WINDOWPOS) };
+                    if (wp.flags & (SWP_NOMOVE | SWP_NOSIZE)) == 0 {
+                        PENDING_DPI_RECT.set(None);
+                        wp.x = suggested.left;
+                        wp.y = suggested.top;
+                        wp.cx = suggested.right - suggested.left;
+                        wp.cy = suggested.bottom - suggested.top;
+                    }
+                }
+            }
+        }
+
+        // SAFETY: Forwarding unhandled messages to the next proc in the subclass chain.
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+}
+
+pub(crate) fn install_windows_dpi_change_workaround(window: &Window) {
+    #[cfg(target_os = "windows")]
+    win11_dpi_workaround::install(window);
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn install_windows_dpi_change_subclass_raw(hwnd: *mut std::ffi::c_void) {
+    win11_dpi_workaround::install_hwnd(hwnd);
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn is_windows_11_dpi_workaround_build(major: u32, build: u32) -> bool {
+    win11_dpi_workaround::is_windows_11_build(major, build)
+}
+
 #[allow(unsafe_code)]
 pub fn process_viewport_commands(
     egui_ctx: &egui::Context,

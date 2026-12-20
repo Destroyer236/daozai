@@ -234,7 +234,8 @@ fn reading(c:&Card,x:f32,cy:f32,size:f32,device:&Device,fx:Option<&WirelessFx>,t
                 let k=anim::clamp01(((t-at)/0.8) as f32);shown=from as f32+(level as f32-from as f32)*anim::ease_out_cubic(k);
             }
             let progress=if device.kind==DeviceKind::Receiver24G {1.0} else {anim::ease_out_cubic(enter)};
-            battery_percent((shown*progress).round() as u8,device.reading.as_ref())
+            let label=battery_percent((shown*progress).round() as u8,device.reading.as_ref());
+            if device.reading.as_ref().is_some_and(|r|r.source==BatterySource::Plugin)&&stale(device){format!("{} {label}",crate::tr!("旧","Old"))}else{label}
         }
     };
     let weight=if device.battery.is_some()&&!stale(device) {W::Bold} else {W::Semibold};
@@ -303,7 +304,8 @@ impl App {
         for device in next.iter().filter(|d|d.connected) {self.wireless_seen_at.entry(device.id.clone()).or_insert(now);}
         self.wireless_fx.retain(|id,_|next.iter().any(|d|d.connected&&d.id==*id));
         self.wireless_alerted.retain(|_,at|now-*at<600.0);
-        for device in next.iter().filter(|d|d.connected&&!stale(d)) {
+        // USB 接收器沿用原来的提示路径，避免启用桥接后重复提醒。
+        for device in next.iter().filter(|d|d.connected&&!d.id.starts_with("usb:")&&!stale(d)) {
             let Some(r)=device.reading.as_ref() else {continue};
             let fx=self.wireless_fx.entry(device.id.clone()).or_default();
             let was=fx.last_charge;
@@ -364,7 +366,7 @@ impl App {
         if !self.settings.show_bluetooth||!self.module_on(BLUETOOTH_PAGE){return vec![];}
         let custom=self.settings.bluetooth_resident_custom;
         let mut devices:Vec<_>=self.wireless_devices.iter().filter(|d|d.connected&&wireless_resident_eligible(d))
-            .filter(|d|if custom {self.settings.bluetooth_pinned.contains(&d.id)} else {d.battery.is_some()||d.xbox_battery.is_some()}).cloned().collect();
+            .filter(|d|if custom {self.settings.bluetooth_pinned.contains(&d.id)} else {d.xbox_battery.is_some()||d.battery.is_some()&&d.reading.as_ref().is_none_or(|r|r.source!=BatterySource::Plugin||!stale(d))}).cloned().collect();
         devices.sort_by_key(|d|(stale(d),d.xbox_battery.map_or(d.battery.unwrap_or(101),|level|level.segments()*20)));
         devices.truncate(2);devices
     }
@@ -379,8 +381,9 @@ impl App {
         if !self.resident_value(device) {return 18.0;}
         if device.xbox_battery.is_some() {return 21.0+xbox_bars_width(9.5);}
         let digits=device.battery.map_or(1,|b|b.to_string().len()) as f32;
-        let marker=if device.reading.as_ref().is_some_and(|reading|reading.approximate){8.0}else{0.0};
-        18.0+3.0+if charging(device,self.wireless_fx.get(&device.id)){8.0}else{0.0}+digits*5.8+8.0+marker
+        let prefix=if device.reading.as_ref().is_some_and(|r|r.source==BatterySource::Plugin)&&stale(device){14.0}else{0.0}
+            +if device.reading.as_ref().is_some_and(|r|r.approximate){8.0}else{0.0};
+        18.0+3.0+if charging(device,self.wireless_fx.get(&device.id)){8.0}else{0.0}+digits*5.8+8.0+prefix
     }
     /// 常驻条上无线设备一组的宽度（含设备之间 8 的间距）。
     pub(crate) fn wireless_bar_width(&self)->f32 {
@@ -455,7 +458,7 @@ impl App {
             let details=if let Some(level)=device.xbox_battery {format!("{}\n{} · {}",device.name,xbox_adapter_label(),level.label())}
                 else if device.kind==DeviceKind::Receiver24G&&device.reading.is_none() {format!("{}\n{}",device.name,receiver_note())}
                 else if linked {format!("{}\n{} · {}",device.name,linked_label(),unavailable_note(device))} else {
-                device.reading.as_ref().map(|r|format!("{}\n{} · {}",device.name,r.source.label(),reading_age(r))).unwrap_or_else(||crate::tr!("{}\n正在读取电量", "{}\nReading battery level";device.name))
+                device.reading.as_ref().map(|r|format!("{}\n{} · {}",device.name,r.label(),reading_age(r))).unwrap_or_else(||crate::tr!("{}\n正在读取电量", "{}\nReading battery level";device.name))
             };
             let tile_top=ring_y-r-6.0;
             let tile_bottom=name_y+8.0;
@@ -533,10 +536,16 @@ impl App {
             }
             device.reading.as_ref()
         };
-        let source=detail_reading.map_or(if linked {unavailable_note(device)} else {crate::tr!("正在读取电量", "Reading battery level")},|r|r.source.label());
+        let source=detail_reading.map_or(if linked {unavailable_note(device)} else {crate::tr!("正在读取电量", "Reading battery level")},|r|r.label());
         let source=if device.xbox_battery.is_some() {xbox_adapter_label()} else {source};
         mx+=c.text(mx,140.0,source,10.5,W::Regular,theme::DIM,H::Left)+10.0;
-        if let Some(reading)=detail_reading {c.text(mx,140.0,&reading_age(reading),10.5,W::Regular,theme::DIM,H::Left);}
+        if let Some(reading)=detail_reading {
+            let mut age=reading_age(reading);
+            if reading.source==BatterySource::Plugin&&stale(device) {
+                age=format!("{} · {age}",crate::tr!("缓存","Cached"));
+            }
+            c.text(mx,140.0,&age,10.5,W::Regular,theme::DIM,H::Left);
+        }
         if !wireless_resident_eligible(device) {return;}
         let automatic=(!self.settings.bluetooth_resident_custom).then(||self.wireless_resident());
         let selected=automatic.as_ref().map_or_else(

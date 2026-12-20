@@ -79,6 +79,7 @@ KIND_REPLY = 0x01
 KIND_PUSH = 0x02
 NOT_READY = 0xFF
 
+FIRST_RETRY_S = 55.0    # 首次无应答，下一轮宿主轮询补试一次
 REFRESH_S = 300.0       # the longest silence before asking again
 ATTEMPTS = 3            # queries per ask, like the few Synapse sends after a connect
 RETRY_S = 0.7           # between them; OpenRazer's re-query waits the same
@@ -130,6 +131,8 @@ class Session:
         self.dev = hid.device()
         self.dev.open_path(path)
         self.level: Optional[int] = None
+        self.observed = None
+        self._retried = False
         self.charging = False
         self._woken = False         # the wake frames went out on this link
         self._link_up = False       # a link-up push was seen and not acted on yet
@@ -149,7 +152,9 @@ class Session:
         cmd_class, value = parsed
         if cmd_class == CLASS_BATTERY and value <= 100:
             self.level = value
-            self._next_query = time.monotonic() + REFRESH_S
+            self.observed = time.monotonic()
+            self._retried = False
+            self._next_query = self.observed + REFRESH_S
         elif cmd_class == CLASS_CHARGING and value <= 1:
             self.charging = bool(value)
         elif cmd_class == CLASS_LINK and value == 1:
@@ -157,6 +162,7 @@ class Session:
             self.level = None
             self.charging = False
             self._woken = False
+            self._retried = False
             self._link_up = True
             self._next_query = 0.0
 
@@ -198,7 +204,8 @@ class Session:
                 return
         diag.append("    no battery reply (headset off, or the link is not up yet)")
         self._woken = False
-        self._next_query = time.monotonic() + REFRESH_S
+        self._next_query = time.monotonic() + (REFRESH_S if self._retried else FIRST_RETRY_S)
+        self._retried = True
 
     def poll(self, diag: List[str]) -> Tuple[Optional[int], bool]:
         """-> (level, charging); the level is None while the headset gives none.

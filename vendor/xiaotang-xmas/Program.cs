@@ -104,7 +104,7 @@ internal sealed partial class SnowApplication : ApplicationContext
     private readonly ToolStripMenuItem checkUpdate = new ToolStripMenuItem("检查更新…");
     private AppUpdate pendingUpdate;
     private bool closing, installing;
-    private double lastTick, nextScreenCheck;
+    private double lastTick, nextScreenCheck, averageFrameWork;
 
     internal SnowApplication(uint hostProcess = 0, string initial = null)
     {
@@ -218,7 +218,7 @@ internal sealed partial class SnowApplication : ApplicationContext
         preferences.DropDownItems.Add(Check("铲雪车可撞散雪人", () => settings.PlowBreaksSnowmen, v => settings.PlowBreaksSnowmen = v));
         preferences.DropDownItems.Add(Check("全屏时自动隐藏", () => settings.HideFullscreen, v => settings.HideFullscreen = v));
         var highFps = Check("高帧率", () => settings.HighFps, v => settings.HighFps = v);
-        highFps.ToolTipText = "分别匹配各屏幕的刷新率。关闭后降低日常飘雪的刷新频率。";
+        highFps.ToolTipText = "开启时按屏幕刷新率和实际绘制负载调节。关闭时动画最高 30 帧/秒。";
         preferences.DropDownItems.Add(highFps);
         if (!hosted)
         {
@@ -529,6 +529,7 @@ internal sealed partial class SnowApplication : ApplicationContext
         else
         {
             lastTick = Elapsed(Stopwatch.GetTimestamp());
+            averageFrameWork = 0;
             timer.Start();
         }
         if (pause != null)
@@ -541,6 +542,7 @@ internal sealed partial class SnowApplication : ApplicationContext
     private void UpdateDisplays()
     {
         Screen[] screens = Screen.AllScreens;
+        List<float> removedScales = null;
         for (int i = layers.Count - 1; i >= 0; --i)
         {
             ScreenLayer layer = layers[i];
@@ -553,6 +555,8 @@ internal sealed partial class SnowApplication : ApplicationContext
             }
             if (layer == playLayer) play.Cancel();
             if (layer == snow.Plow.Layer) StopSnowplow();
+            if (removedScales == null) removedScales = new List<float>();
+            removedScales.Add(layer.Scale);
             layer.Dispose();
             layers.RemoveAt(i);
         }
@@ -563,6 +567,8 @@ internal sealed partial class SnowApplication : ApplicationContext
             layers.Add(layer);
             snow.Seed(layer);
         }
+        if (removedScales != null)
+            foreach (float scale in removedScales) snow.ReleaseUnusedScale(scale, layers);
     }
 
     private double Elapsed(long timestamp)
@@ -580,7 +586,8 @@ internal sealed partial class SnowApplication : ApplicationContext
 
     private void Tick(object sender, EventArgs args)
     {
-        double now = Elapsed(Stopwatch.GetTimestamp());
+        long tickStart = Stopwatch.GetTimestamp();
+        double now = Elapsed(tickStart);
         float dt = (float)Math.Min(.07, now - lastTick);
         lastTick = now;
         if (nextScreenCheck == 0) RefreshDisplays(now);
@@ -599,26 +606,32 @@ internal sealed partial class SnowApplication : ApplicationContext
         snow.Update(dt, layers, windows.Roofs);
         bool fastWindowLayer = windows.Moving || windows.Switching
             || windows.CollapsingRoofs.Count > 0 || snow.HasWindowParticles();
-        bool nativeRate = settings.HighFps || fastWindowLayer || snow.HasFallingSnow();
+        bool rendered = false;
         long nextFrame = long.MaxValue;
         foreach (var layer in layers)
         {
             bool hidden = layer == primary ? primaryHidden :
                 settings.HideFullscreen && layer.HideForFullscreen(windows.IsFullscreen(layer), windows.Switching, now);
             long clock = Stopwatch.GetTimestamp();
-            bool fast = !hidden && (nativeRate || layer == playLayer || layer == snow.Plow.Layer);
+            bool highRate = !hidden && settings.HighFps;
             if (hidden)
             {
                 if (layer == playLayer) play.Cancel();
                 layer.Hide();
             }
-            if (layer.FrameDeadline(clock, fast) <= clock)
+            if (layer.FrameDeadline(clock, highRate, averageFrameWork) <= clock)
             {
-                if (!hidden) layer.Draw(snow, windows, fastWindowLayer, now, layer == playLayer);
+                if (!hidden)
+                {
+                    layer.Draw(snow, windows, fastWindowLayer, now, layer == playLayer);
+                    rendered = true;
+                }
                 layer.CompleteFrame(Stopwatch.GetTimestamp());
             }
-            nextFrame = Math.Min(nextFrame, layer.FrameDeadline(clock, fast));
+            nextFrame = Math.Min(nextFrame, layer.FrameDeadline(clock, highRate, averageFrameWork));
         }
+        if (!settings.HighFps) averageFrameWork = 0;
+        else if (rendered) averageFrameWork += .1 * (Stopwatch.GetTimestamp() - tickStart - averageFrameWork);
         if (now >= nextScreenCheck) RefreshDisplays(now);
         if (hosted) ReportHostedState();
         if (nextFrame == long.MaxValue) nextFrame = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 30;

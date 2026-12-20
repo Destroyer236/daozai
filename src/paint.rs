@@ -597,12 +597,13 @@ pub fn battery(c: &Card, cx: f32, cy: f32, pct: Option<u8>, charging: bool, k: f
     } else {
         c.arc(cx, cy, r, a0, a0 + TAU * level.max(0.02), w, col);
     }
-    if charging || pct.is_none() {
+    if let Some(value) = pct {
+        let size = if value >= 100 { 5.8 } else { 6.6 };
+        c.text(cx, cy + size * 0.36 * k, &value.to_string(), size * k, W::Bold, col, H::Center);
+    } else {
         let s = k;
         c.poly(&[(cx + 1.6 * s, cy - 5.0 * s), (cx - 3.2 * s, cy + 0.9 * s), (cx + 0.3 * s, cy + 0.9 * s)], col);
         c.poly(&[(cx - 0.3 * s, cy - 0.9 * s), (cx + 3.2 * s, cy - 0.9 * s), (cx - 1.6 * s, cy + 5.0 * s)], col);
-    } else {
-        c.text(cx, cy + 2.4 * k, &format!("{}", pct.unwrap_or(0)), 6.6 * k, W::Bold, col, H::Center);
     }
 }
 
@@ -672,7 +673,7 @@ pub fn note(c: &Card, cx: f32, cy: f32, size: f32, color: Color32) {
 
 /// 底部快捷切换使用适合小尺寸的单色图标。
 pub(crate) fn page_shortcut_icon(c: &Card, page: usize, x: f32, y: f32, color: Color32) {
-    use crate::app::{BLUETOOTH_PAGE, CALENDAR_PAGE, FOCUS_PAGE, MAIL_PAGE, MUSIC_PAGE, PERFORMANCE_PAGE, QUOTA_PAGE, SHELF_PAGE, TODO_PAGE, WATER_PAGE, WEATHER_PAGE};
+    use crate::app::{BLUETOOTH_PAGE, CALENDAR_PAGE, FOCUS_PAGE, MAIL_PAGE, MUSIC_PAGE, PERFORMANCE_PAGE, QUOTA_PAGE, SHELF_PAGE, TIME_ISLAND_PAGE, TODO_PAGE, WATER_PAGE, WEATHER_PAGE};
 
     let c = c.shifted(x, y);
     let stroke = 1.15;
@@ -730,6 +731,15 @@ pub(crate) fn page_shortcut_icon(c: &Card, page: usize, x: f32, y: f32, color: C
         BLUETOOTH_PAGE => {
             path(&[(0.0, -6.0), (4.0, -2.9), (-3.8, 3.2)]);
             path(&[(0.0, -6.0), (0.0, 6.0), (4.0, 2.9), (-3.8, -3.2)]);
+        }
+        TIME_ISLAND_PAGE => {
+            // 夕阳形的表盘与水面倒影。
+            path(&[(-4.6, 1.0), (-4.6, -0.6), (-4.1, -2.6), (-2.8, -4.1), (-1.4, -4.8),
+                   (0.0, -5.0), (1.4, -4.8), (2.8, -4.1), (4.1, -2.6), (4.6, -0.6), (4.6, 1.0)]);
+            path(&[(0.0, -3.0), (0.0, -0.3), (1.9, -1.6)]);
+            line((-6.0, 1.2), (6.0, 1.2));
+            line((-3.5, 3.4), (3.5, 3.4));
+            line((-1.4, 5.5), (1.4, 5.5));
         }
         _ => outline(-5.5, -4.5, 11.0, 9.0),
     }

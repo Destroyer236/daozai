@@ -2573,11 +2573,16 @@ impl Context {
                 )
                 .tessellate_shapes(shapes)
             };
-            for primitive in &mut clipped_primitives {
+            clipped_primitives.retain_mut(|primitive| {
                 if let epaint::Primitive::Mesh(mesh) = &mut primitive.primitive {
+                    // epaint 会保留只有顶点的网格，wgpu 不接受长度为零的缓冲区切片。
+                    if mesh.indices.is_empty() || mesh.vertices.is_empty() {
+                        return false;
+                    }
                     if mesh.texture_id == TextureId::default() { mesh.texture_id = font_texture; }
                 }
-            }
+                true
+            });
             ctx.paint_stats = paint_stats.with_clipped_primitives(&clipped_primitives);
             clipped_primitives
         })

@@ -129,6 +129,7 @@ fragile-send-sync-non-atomic-wasm = ["wgpu/fragile-send-sync-non-atomic-wasm"]
 wayland = ["winit?/wayland"]
 winit = [
     "dep:winit",
+    "dep:pollster",
     "winit/rwh_06",
 ]
 x11 = ["winit?/x11"]

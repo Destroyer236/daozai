@@ -60,6 +60,66 @@ class MchoseKeyboardTests(unittest.TestCase):
             self.assertEqual(cached.level, 57)
             read.assert_called_once()
 
+    def test_k99_activity_survives_unavailable_key_metadata_and_preserves_sample_time(self):
+        receiver = Receiver(0x3837, 0x3033, r"USB\VID_3837&PID_3033\RADIO")
+        windows = Mock()
+        windows.paths_by_receiver.return_value = {receiver.identity: ("control", "keys")}
+        windows.metadata.side_effect = lambda path, _: None if path == "keys" else dict(
+            path=b"control", product_id=receiver.pid, product_string="MCHOSE K99 V3", usage_page=1, usage=0)
+        gate = Gateway(FakeTransport(), windows)
+        gate.update([receiver])
+        scoped = ScopedProvider(mchose_k99.MchoseK99Provider, gate)
+        scoped.wake = Mock()
+        with patch.object(mchose_k99.hidlist, "enumerate", gate.enumerate), \
+                patch.object(mchose_k99.KeyboardActivity, "start", return_value=True), \
+                patch.object(mchose_k99.MchoseK99Provider, "_read", side_effect=[None, (83, False, 83)]) as read, \
+                patch("time.monotonic", return_value=1000) as clock:
+            scoped.poll()
+            activity = scoped.instances[receiver.identity][1].activity
+            activity.observe(1, "unrelated")
+            scoped.wake.assert_not_called()
+            activity.observe(1, "keys")
+            scoped.wake.assert_called_once()
+            self.assertIsNone(scoped.poll()[0].level)
+            clock.return_value = 1001
+            activity.observe(1, "keys")
+            scoped.poll()
+            read.assert_called_once()
+            clock.return_value = 1006
+            activity.observe(1, "keys")
+            self.assertEqual(scoped.wake.call_count, 2)
+            self.assertEqual(scoped.poll()[0].level, 83)
+            clock.return_value = 1246
+            idle, = scoped.poll()
+            self.assertEqual((idle.level, idle.ui_params["daozai_observed"]), (83, 1006))
+            clock.return_value = 1907
+            self.assertIsNone(scoped.poll()[0].level)
+            self.assertEqual(read.call_count, 2)
+
+    def test_k99_uses_ff31_when_generic_collection_rejects_write(self):
+        row = dict(product_id=0x3033, product_string="MCHOSE K99 V3 2.4G")
+        rows = [dict(row, usage_page=1, usage=0, path=b"generic"),
+                dict(row, usage_page=0xFF31, usage=0x74, path=b"mi02"),
+                dict(row, usage_page=0xFF70, usage=0x71, path=b"mi03")]
+        reply = bytearray(64)
+        reply[:5] = bytes.fromhex("aa 05 00 8b 38")
+        reply[40] = 83
+        generic, alt = Mock(), Mock()
+        generic.write.return_value = -1
+        alt.write.return_value = 65
+        alt.read.side_effect = [bytes(64), bytes(reply)]
+        provider = mchose_k99.MchoseK99Provider(Mock())
+        with patch.object(mchose_k99.hidlist, "enumerate", return_value=rows), \
+                patch.object(mchose_k99, "hid", Mock()) as hid:
+            hid.device.side_effect = [generic, alt]
+            result, = provider.poll()
+            self.assertEqual((result.level, result.charging), (83, False))
+            generic.open_path.assert_called_once_with(b"generic")
+            alt.open_path.assert_called_once_with(b"mi02")
+            alt.write.assert_called_once_with(bytes.fromhex("00 55 05 00 38 38") + bytes(59))
+            reply[3] ^= 1
+            self.assertIsNone(mchose_k99.parse_reply(reply))
+
     def test_shared_glw_receiver_names_an_idle_keyboard_from_its_own_descriptor(self):
         for product, expected in (("MCHOSE G75 V2 2.4G", "迈从 G75 V2"), ("MCHOSE K99 V3 2.4G", "MCHOSE K99 V3"),
                                   ("2.4G Receiver", "迈从 2.4G 键盘")):

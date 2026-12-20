@@ -206,6 +206,7 @@ pub struct Painter {
     dithering: bool,
     depth_format: Option<wgpu::TextureFormat>,
     screen_capture_state: Option<CaptureState>,
+    capture_retry_at: Option<web_time::Instant>,
 
     instance: wgpu::Instance,
     render_state: Option<RenderState>,
@@ -254,6 +255,7 @@ impl Painter {
             dithering,
             depth_format,
             screen_capture_state: None,
+            capture_retry_at: None,
 
             instance,
             render_state: None,
@@ -631,6 +633,24 @@ impl Painter {
         }
     }
 
+    /// 只应用纹理增量，不绘制。用于最小化的窗口：纹理由所有窗口共用，不能跳过。
+    pub fn update_textures(&mut self, textures_delta: &epaint::textures::TexturesDelta) {
+        let Some(render_state) = self.render_state.as_mut() else {
+            return;
+        };
+        let mut renderer = render_state.renderer.write();
+        for (id, image_delta) in &textures_delta.set {
+            renderer.update_texture(&render_state.device, &render_state.queue, *id, image_delta);
+        }
+        if !textures_delta.set.is_empty() {
+            // 提交已排队的上传，避免缓冲积压。
+            render_state.queue.submit([]);
+        }
+        for id in &textures_delta.free {
+            renderer.free_texture(id);
+        }
+    }
+
     /// Returns two things:
     ///
     /// The approximate number of seconds spent on vsync-waiting (if any),
@@ -674,6 +694,7 @@ impl Painter {
 
         // 在途读回已达上限时本帧不截图，丢弃这次请求，由调用方下一帧重新请求。
         let capture = !capture_data.is_empty()
+            && self.capture_retry_at.is_none_or(|at| web_time::Instant::now() >= at)
             && self.screen_capture_state.as_ref().is_none_or(CaptureState::can_capture);
         let mut vsync_sec = 0.0;
 
@@ -858,12 +879,21 @@ impl Painter {
 
             if capture {
                 if let Some(capture_state) = &mut self.screen_capture_state {
-                    capture_buffer = Some(capture_state.copy_textures_with_region(
+                    capture_buffer = capture_state.copy_textures_with_region(
                         &render_state.device,
                         &output_frame,
                         &mut encoder,
                         readback_region,
-                    ));
+                    );
+                    // 避免按刷新率重复申请。补回 egui 预扣的一帧，防止空闲重绘早于重试时间。
+                    self.capture_retry_at = capture_buffer.is_none().then(|| {
+                        use std::time::Duration;
+                        let delay = Duration::from_millis(250);
+                        let retry_at = web_time::Instant::now() + delay;
+                        let predicted = self.context.input_for(viewport_id, |i| Duration::from_secs_f32(i.predicted_dt));
+                        self.context.request_repaint_after_for(delay + predicted, viewport_id);
+                        retry_at
+                    });
                 }
             }
         }

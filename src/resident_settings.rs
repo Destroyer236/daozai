@@ -55,10 +55,10 @@ impl crate::app::App {
         }).collect();
         layout.reorder(&entries.iter().map(|&(_,slot)| slot).collect::<Vec<_>>());
         for (position,extra) in self.quota_balance_layout(ui.ctx()){layout.balance_tail(position,extra);}
-        let now=chrono::Local::now();
+        let now=self.settings.clock_zone().map_or_else(||chrono::Local::now().naive_local(),crate::clock_zone::now_in);
         let clock_text=self.settings.clock_text(&now.format("%H:%M:%S").to_string());
         let clock=self.settings.show_clock.then_some(clock_text.as_str());
-        let day=ResidentDay::new(self.settings.resident_date,now.date_naive());
+        let day=ResidentDay::new(self.settings.resident_date,now.date());
         if let Some(day)=&day {
             layout.set_clock_width(day.group_width(ui.ctx(),clock));
         }else{

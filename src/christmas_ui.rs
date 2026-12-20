@@ -50,7 +50,7 @@ const WEATHER: &[(Switch, &str, &str)] = &[
         "全屏时自动隐藏",
         "在对应屏幕进入全屏时隐藏桌面特效",
     ),
-    (Switch::HighFps, "高帧率", "按显示器刷新节奏绘制桌面落雪"),
+    (Switch::HighFps, "高帧率", "随屏幕刷新率和绘制负载调节，关闭后最高 30 帧/秒"),
 ];
 
 const DECORATIONS: &[(Switch, &str, &str)] = &[

@@ -116,6 +116,8 @@ fn font_dirs() -> Vec<PathBuf> {
 
 /// 装载三档字重。每档 = 拉丁字体 + 中文回退 + 韩文回退；缺哪个就跳过，最后兜底 egui 内置字体。
 pub fn load_fonts(ctx: &egui::Context) {
+    // 放大时按需生成字形，避免每次切换倍率都预先栅格化整套常用字符。
+    ctx.options_mut(|options| options.preload_font_glyphs = false);
     ctx.set_fonts(shared_fonts().clone());
 }
 

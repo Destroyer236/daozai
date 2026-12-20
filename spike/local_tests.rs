@@ -125,6 +125,126 @@ fn selection_event_requires_grant_and_only_reaches_the_active_plugin() -> Result
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn launch_app_drop_requires_an_active_plugin_and_saves_at_most_twenty_four_apps() -> Result<()> {
+    use plugin_apps::MAX_LAUNCH_APPS;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::{Interface, PCWSTR},
+        Win32::{
+            Foundation::TRUE,
+            System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
+            UI::Shell::{IShellLinkW, ShellLink},
+        },
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "daozai-launch-app-drop-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
+    ));
+    let installed = root.join("installed");
+    let id = "example.launcher";
+    let dir = root.join(id);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join(COVER_FILE), include_bytes!("examples/payday/cover.png"))?;
+    fs::write(dir.join("main.js"), r#"
+        function refresh(input) {
+            return {status:{state:"idle",label:"Launcher",actions:[{id:"delete",label:"Delete"}]},storage:{
+                count:input.localApps.length,limit:input.localAppsLimit,drops:input.supportsAppDrop
+            }};
+        }
+        function action(input) {
+            const output = refresh(input);
+            const app = input.localApps.find(app => app.name === "First app");
+            return {...output, removeLocalApps: [app.id], storage: {...output.storage, count: input.localApps.length - 1}};
+        }
+    "#)?;
+    let manifest = dir.join("plugin.json");
+    fs::write(&manifest, json!({
+        "id": id, "name": "Launcher", "author": "Example", "version": "1.0.0",
+        "api": 1, "runtime": "js", "entry": "main.js", "cover": COVER_FILE,
+        "owner": "status", "capabilities": ["status.page", "action", "apps.launch", "storage"],
+        "dataVersion": 1, "permissions": {}, "settings": [],
+    }).to_string())?;
+    let paths = (0..=MAX_LAUNCH_APPS).map(|n| dir.join(format!("app-{n}.exe"))).collect::<Vec<_>>();
+    // 拖入只登记本地目标，测试占位文件不能执行。
+    for path in &paths {
+        fs::write(path, b"app-drop fixture")?;
+    }
+    let mut host = LocalPlugins::open(installed.clone());
+    host.install(&manifest)?;
+    assert!(host.try_drop_launch_apps(id, &paths[..1]).is_none());
+    host.enable(id, true)?;
+    assert!(host.accepts_launch_app_drop(id));
+    settle(&mut host, "2026-12-08");
+    let previous_revision = host.status[id].as_ref().unwrap().0;
+    let unsupported = dir.join("text.txt");
+    fs::write(&unsupported, "ordinary file")?;
+    assert!(host.try_drop_launch_apps(id, &[unsupported]).unwrap().is_err());
+    assert!(host.try_drop_launch_apps(id, &[paths[0].clone(), paths[0].clone()]).unwrap().is_err());
+    assert!(host.records[id].launch_apps.is_empty());
+
+    let shortcut = dir.join("First app.lnk");
+    let with_args = dir.join("App with arguments.lnk");
+    let shortcut_path: Vec<_> = shortcut.as_os_str().encode_wide().chain([0]).collect();
+    let with_args_path: Vec<_> = with_args.as_os_str().encode_wide().chain([0]).collect();
+    let target: Vec<_> = paths[0].as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let result = (|| -> Result<()> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(PCWSTR(target.as_ptr()))?;
+            let persist = link.cast::<IPersistFile>()?;
+            persist.Save(PCWSTR(shortcut_path.as_ptr()), TRUE)?;
+            link.SetArguments(windows::core::w!("--some-option"))?;
+            persist.Save(PCWSTR(with_args_path.as_ptr()), TRUE)?;
+            Ok(())
+        })();
+        if result.is_ok() {
+            let invalid = host.try_drop_launch_apps(id, &[with_args]);
+            let added = host.try_drop_launch_apps(id, &[shortcut]);
+            CoUninitialize();
+            assert!(invalid.unwrap().is_err());
+            added.unwrap()?;
+        } else {
+            CoUninitialize();
+            result?;
+        }
+    }
+    assert!(host.records[id].launch_apps.values().any(|grant| grant.name == "First app"));
+    host.try_drop_launch_apps(id, &paths[1..MAX_LAUNCH_APPS]).unwrap()?;
+    assert_eq!(host.status[id].as_ref().unwrap().0, previous_revision);
+    assert!(host.try_drop_launch_apps(id, &paths[MAX_LAUNCH_APPS..]).unwrap().is_err());
+    assert_eq!(host.records[id].launch_apps.len(), MAX_LAUNCH_APPS);
+    settle(&mut host, "2026-12-08");
+    assert_eq!(host.records[id].storage, json!({"count":MAX_LAUNCH_APPS,"limit":MAX_LAUNCH_APPS,"drops":true}));
+    assert_eq!(LocalPlugins::open(installed.clone()).records[id].launch_apps.len(), MAX_LAUNCH_APPS);
+    let removed = host.records[id].launch_apps.iter().find(|(_, grant)| grant.name == "First app").unwrap().0.clone();
+    let revision = host.status[id].as_ref().unwrap().0;
+    let ctx = eframe::egui::Context::default();
+    assert!(host.submit_action(&ctx, id, revision, crate::plugin_status_ui::ClickTarget::Button(0)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.records[id].launch_apps.contains_key(&removed) {
+        assert!(Instant::now() < deadline, "delete action should release the grant");
+        host.tick_features_with_visible_status(true, true, false, "2026-12-08", |page| page == id);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let persisted = LocalPlugins::open(installed.clone());
+    assert_eq!(persisted.records[id].launch_apps.len(), MAX_LAUNCH_APPS - 1);
+    assert_eq!(persisted.records[id].storage["count"], MAX_LAUNCH_APPS - 1);
+    assert!(!persisted.records[id].launch_apps.contains_key(&removed));
+    assert!(paths[0].exists(), "only the shortcut grant should be removed");
+    drop(persisted);
+    host.try_drop_launch_apps(id, &paths[..1]).unwrap()?;
+    assert_eq!(LocalPlugins::open(installed).records[id].launch_apps.len(), MAX_LAUNCH_APPS);
+    host.set_status_page_enabled(id, false)?;
+    assert!(!host.accepts_launch_app_drop(id));
+    assert!(host.try_drop_launch_apps(id, &paths[..1]).is_none());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 fn settle(host: &mut LocalPlugins, today: &str) {
     let end = Instant::now() + Duration::from_secs(5);
     loop {
@@ -653,6 +773,159 @@ mod test_market {
         settle_market(&mut host);
         assert!(host.notice.contains("更新失败"));
         assert_eq!(fs::read(host.path(ID))?, disabled);
+        Ok(())
+    }
+
+    #[test]
+    fn market_file_permission_update_waits_for_consent_and_preserves_data() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let mut host = LocalPlugins::open(fixture.root.join("installed"));
+        fixture.install(&mut host)?;
+        let mut old = host.installed(ID)?;
+        old.enabled = true;
+        let setting = old.package.as_ref().unwrap().manifest.settings[0].key.clone();
+        old.values.insert(setting.clone(), "保留的课程".to_owned());
+        old.storage = json!({"saved": ["existing data"]});
+        host.put(ID, old)?;
+        let previous = fs::read(host.path(ID))?;
+
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&fixture.manifest_path)?)?;
+        manifest["permissions"] = json!({"source.read": "file"});
+        fs::write(&fixture.manifest_path, serde_json::to_vec(&manifest)?)?;
+        fixture.publish("1.2.0", false)?;
+        host.refresh_market_catalog()?;
+
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        assert_eq!(host.market_file_update().map(|(_, v)| v), Some("1.2.0"));
+        assert!(host.market_busy());
+        assert_eq!(fs::read(host.path(ID))?, previous);
+        host.resolve_market_file_update(false);
+        assert_eq!(fs::read(host.path(ID))?, previous);
+        assert_eq!(status(&host), MarketStatus::Update);
+
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        host.enable(ID, false)?;
+        assert!(host.market_file_update().is_none());
+        host.resolve_market_file_update(true);
+        assert!(!host.records[ID].enabled);
+        assert_eq!(status(&host), MarketStatus::Update);
+        host.enable(ID, true)?;
+
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        let catalog = host.market_catalog(false).unwrap();
+        let mut changed = (*catalog).clone();
+        changed.entries[0].sha256 = "0".repeat(64);
+        host.market_catalog = Some(std::sync::Arc::new(changed));
+        host.resolve_market_file_update(true);
+        assert_eq!(status(&host), MarketStatus::Update);
+        assert_eq!(host.records[ID].package.as_ref().unwrap().manifest.version, "1.0.0");
+        host.market_catalog = Some(catalog);
+
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        host.resolve_market_file_update(true);
+        assert_eq!(status(&host), MarketStatus::Installed);
+        let restored = LocalPlugins::open(fixture.root.join("installed"));
+        let record = restored.installed(ID)?;
+        assert!(record.enabled);
+        assert_eq!(record.values[&setting], "保留的课程");
+        assert_eq!(record.storage, json!({"saved": ["existing data"]}));
+        assert_eq!(record.source_kind(), Some(SourceKind::File));
+        assert!(record.source_grant().is_none());
+
+        // A new version with unchanged permissions does not ask again.
+        fixture.publish("1.2.1", false)?;
+        host.refresh_market_catalog()?;
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        assert!(host.market_file_update().is_none());
+        assert_eq!(status(&host), MarketStatus::Installed);
+
+        // Changing the existing permission to another source kind stays blocked.
+        manifest["permissions"] = json!({"source.read": "loopback"});
+        fs::write(&fixture.manifest_path, serde_json::to_vec(&manifest)?)?;
+        fixture.publish("1.3.0", false)?;
+        host.refresh_market_catalog()?;
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        assert!(host.market_file_update().is_none());
+        assert!(host.notice.contains("更新失败"));
+        assert_eq!(host.records[ID].package.as_ref().unwrap().manifest.version, "1.2.1");
+        Ok(())
+    }
+
+    #[test]
+    fn file_source_fallback_renders_without_grant_and_on_read_failure() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&fixture.manifest_path)?)?;
+        manifest["owner"] = json!("status");
+        manifest["capabilities"] = json!(["status.page", "settings"]);
+        manifest["permissions"] = json!({"source.read": "file"});
+        fs::write(fixture.manifest_path.with_file_name("main.js"), r#"
+            function refresh(input) {
+                return {status:{state:"idle",label:"Manual course",summary:input.source.status}};
+            }
+        "#)?;
+        let render = |manifest: &Value, source: SourceInput| -> Result<Output> {
+            fs::write(&fixture.manifest_path, manifest.to_string())?;
+            Package::read(&fixture.manifest_path)?.render_input(
+                &Values::default(), &Value::Null, "2026-12-14", source, Call::Refresh,
+            )
+        };
+        assert!(render(&manifest, SourceInput::Unconfigured)?.status.is_none());
+        assert!(render(&manifest, SourceInput::Offline)?.status.is_none());
+
+        manifest["sourceFileOptional"] = json!(true);
+        for (source, expected) in [
+            (SourceInput::Unconfigured, "unconfigured"),
+            (SourceInput::Offline, "offline"),
+            (SourceInput::Ready { text: String::new() }, "ready"),
+        ] {
+            let output = render(&manifest, source)?;
+            assert_eq!(output.status.and_then(|s| s.summary).as_deref(), Some(expected));
+        }
+        let mut host = LocalPlugins::open(fixture.root.join("installed"));
+        host.install(&fixture.manifest_path)?;
+        host.enable(ID, true)?;
+        settle(&mut host, "2026-12-14");
+        assert!(host.installed(ID)?.source_grant().is_none());
+        assert_eq!(
+            host.status_page(ID).and_then(|(_, page, _)| page?.summary.as_deref()),
+            Some("unconfigured"),
+        );
+
+        let selected = fixture.root.join("courses.ics");
+        fs::write(&selected, "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")?;
+        host.set_source_grant(ID, Some(source_read::grant_file(&selected)?))?;
+        settle(&mut host, "2026-12-14");
+        assert_eq!(
+            host.status_page(ID).and_then(|(_, page, _)| page?.summary.as_deref()),
+            Some("ready"),
+        );
+
+        fs::remove_file(&selected)?;
+        host.next.remove(ID);
+        settle(&mut host, "2026-12-14");
+        assert_eq!(
+            host.status_page(ID).and_then(|(_, page, _)| page?.summary.as_deref()),
+            Some("offline"),
+        );
+
+        host.set_source_grant(ID, None)?;
+        settle(&mut host, "2026-12-14");
+        assert!(host.installed(ID)?.source_grant().is_none());
+        assert_eq!(
+            host.status_page(ID).and_then(|(_, page, _)| page?.summary.as_deref()),
+            Some("unconfigured"),
+        );
+
+        manifest["permissions"] = json!({"source.read": "loopback"});
+        assert!(Manifest::decode(&manifest.to_string()).is_err());
+        manifest["permissions"] = json!({});
+        assert!(Manifest::decode(&manifest.to_string()).is_err());
         Ok(())
     }
 
@@ -1478,6 +1751,122 @@ fn mail_view_is_code_free_scoped_and_follows_activation() -> Result<()> {
     assert_eq!(host.active_mail_view().unwrap().0, "example.mail-second");
     host.uninstall("example.mail-second", false)?;
     assert!(host.active_mail_view().is_none());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn music_bar_is_code_free_scoped_and_follows_activation() -> Result<()> {
+    use crate::music_bar::{ControlsVisibility, QuickControls, SpectrumColor, SpectrumStyle};
+    let root = std::env::temp_dir().join(format!(
+        "daozai-music-bar-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+    ));
+    fs::create_dir_all(&root)?;
+    let mut host = LocalPlugins::open(root.join("host"));
+    let write_pack = |dir: &str, id: &str| -> Result<PathBuf> {
+        let dir = root.join(dir);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(COVER_FILE), include_bytes!("examples/music-bar/cover.png"))?;
+        fs::write(
+            dir.join("music-bar.json"),
+            r##"{"version":1,"spectrum":{"style":"wave","color":"accent","bars":7,"customColor":"#3EACFA"},"controls":{"mode":"prev_play_next","visibility":"always"},"spectrumStyleSetting":"style","spectrumColorSetting":"color","barCountSetting":"bars","quickControlsSetting":"mode","controlsVisibilitySetting":"vis"}"##,
+        )?;
+        let manifest = dir.join("plugin.json");
+        fs::write(
+            &manifest,
+            serde_json::to_string(&json!({
+                "id": id, "name": "音乐歌词条", "author": "测试", "version": "1.0.0", "api": 1,
+                "runtime": "assets", "entry": "music-bar.json", "cover": "cover.png",
+                "owner": "music", "capabilities": ["music.bar", "settings"], "dataVersion": 1,
+                "permissions": {},
+                "settings": [
+                    {"key": "style", "label": "样式", "type": "choice", "default": "wave", "choices": [
+                        {"value": "bars", "label": "竖条"}, {"value": "wave", "label": "波形"},
+                        {"value": "mirror", "label": "对称"}, {"value": "dots", "label": "圆点"}
+                    ]},
+                    {"key": "color", "label": "颜色", "type": "choice", "default": "accent", "choices": [
+                        {"value": "theme", "label": "皮肤"}, {"value": "accent", "label": "强调色"},
+                        {"value": "artwork", "label": "封面"}, {"value": "custom", "label": "自定义"}
+                    ]},
+                    {"key": "bars", "label": "密度", "type": "number", "default": "7", "min": 5, "max": 9, "step": 1},
+                    {"key": "mode", "label": "切歌", "type": "choice", "default": "prev_play_next", "choices": [
+                        {"value": "prev_play_next", "label": "三键"}, {"value": "prev_next", "label": "双键"}, {"value": "off", "label": "关"}
+                    ]},
+                    {"key": "vis", "label": "显示", "type": "choice", "default": "always", "choices": [
+                        {"value": "always", "label": "常驻"}, {"value": "hover", "label": "悬停"}
+                    ]}
+                ]
+            }))?,
+        )?;
+        Ok(manifest)
+    };
+    let first = write_pack("first", "example.music-bar-first")?;
+    let second = write_pack("second", "example.music-bar-second")?;
+    let mut base: Value = serde_json::from_str(&fs::read_to_string(&first)?)?;
+    for (field, bad) in [
+        ("entry", json!("other.json")),
+        ("permissions", json!({"source.read": "file"})),
+        ("owner", json!("status")),
+        ("capabilities", json!(["music.bar", "action"])),
+    ] {
+        let mut wrong = base.clone();
+        wrong[field] = bad;
+        assert!(Manifest::decode(&wrong.to_string()).is_err(), "{field} 应被拒绝");
+    }
+    base["refreshSeconds"] = json!(60);
+    let pkg = Package::read(&first)?;
+    let def = pkg.music_bar(&Values::new())?;
+    assert_eq!(def.style, SpectrumStyle::Wave);
+    assert_eq!(def.color, SpectrumColor::Accent);
+    assert_eq!(def.bars, 7);
+    assert_eq!(def.controls, QuickControls::PrevPlayNext);
+    assert_eq!(def.visibility, ControlsVisibility::Always);
+
+    let custom = pkg.music_bar(&Values::from([
+        ("style".into(), "mirror".into()),
+        ("color".into(), "custom".into()),
+        ("bars".into(), "9".into()),
+        ("mode".into(), "prev_next".into()),
+        ("vis".into(), "hover".into()),
+    ]))?;
+    assert_eq!(custom.style, SpectrumStyle::Mirror);
+    assert_eq!(custom.color, SpectrumColor::Custom([0x3E, 0xAC, 0xFA]));
+    assert_eq!(custom.bars, 9);
+    assert_eq!(custom.controls, QuickControls::PrevNext);
+    assert_eq!(custom.visibility, ControlsVisibility::Hover);
+
+    let entry = first.parent().unwrap().join("music-bar.json");
+    let original = fs::read_to_string(&entry)?;
+    for raw in [
+        r#"{"version":2}"#,
+        r#"{"version":1,"spectrum":{"bars":3}}"#,
+        r#"{"version":1,"spectrum":{"color":"custom"}}"#,
+        r#"{"version":1,"spectrumStyleSetting":"style","spectrumColorSetting":"style"}"#,
+        r#"{"version":1,"spectrumStyleSetting":"missing"}"#,
+    ] {
+        fs::write(&entry, raw)?;
+        assert!(Package::read(&first).is_err(), "无效入口应被拒绝: {raw}");
+    }
+    fs::write(&entry, original)?;
+
+    // 校验仓内示例包本身可直接解析通过
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples/music-bar/plugin.json");
+    let sample_pkg = Package::read(&sample)?;
+    assert_eq!(sample_pkg.manifest.id, "example.music-bar");
+
+    host.install(&first)?;
+    host.install(&second)?;
+    host.enable("example.music-bar-first", true)?;
+    assert_eq!(host.active_music_bar().unwrap().0, "example.music-bar-first");
+    assert!(host.enable("example.music-bar-second", true).is_err());
+    host.enable("example.music-bar-first", false)?;
+    assert!(host.active_music_bar().is_none());
+    host.enable("example.music-bar-second", true)?;
+    assert_eq!(host.active_music_bar().unwrap().0, "example.music-bar-second");
+    host.uninstall("example.music-bar-second", false)?;
+    assert!(host.active_music_bar().is_none());
     fs::remove_dir_all(root)?;
     Ok(())
 }

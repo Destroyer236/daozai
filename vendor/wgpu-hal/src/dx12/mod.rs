@@ -476,6 +476,7 @@ struct SwapChain {
     /// Handle is freed in [`Self::release_resources()`]
     waitable: Foundation::HANDLE,
     acquired_count: usize,
+    present_outdated: bool,
     present_mode: wgt::PresentMode,
     format: wgt::TextureFormat,
     size: wgt::Extent3d,
@@ -1062,6 +1063,43 @@ pub struct AccelerationStructure {
 
 impl crate::DynAccelerationStructure for AccelerationStructure {}
 
+fn present_outdated(status: windows::core::HRESULT) -> bool {
+    matches!(
+        status,
+        Dxgi::DXGI_ERROR_ACCESS_LOST
+            | Dxgi::DXGI_ERROR_SESSION_DISCONNECTED
+            | Dxgi::DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
+            | Dxgi::DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+            | Dxgi::DXGI_ERROR_RESTRICT_TO_OUTPUT_STALE
+            | Foundation::DXGI_STATUS_MODE_CHANGED
+    )
+}
+
+#[test]
+fn only_display_transitions_invalidate_the_present_surface() {
+    for status in [
+        Dxgi::DXGI_ERROR_ACCESS_LOST,
+        Dxgi::DXGI_ERROR_SESSION_DISCONNECTED,
+        Dxgi::DXGI_ERROR_MODE_CHANGE_IN_PROGRESS,
+        Dxgi::DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+        Dxgi::DXGI_ERROR_RESTRICT_TO_OUTPUT_STALE,
+        Foundation::DXGI_STATUS_MODE_CHANGED,
+    ] {
+        assert!(present_outdated(status), "{status:?}");
+    }
+    for status in [
+        Foundation::S_OK,
+        Foundation::DXGI_STATUS_OCCLUDED,
+        Foundation::E_OUTOFMEMORY,
+        Dxgi::DXGI_ERROR_DEVICE_REMOVED,
+        Dxgi::DXGI_ERROR_DEVICE_RESET,
+        Dxgi::DXGI_ERROR_DEVICE_HUNG,
+        Dxgi::DXGI_ERROR_INVALID_CALL,
+    ] {
+        assert!(!present_outdated(status), "{status:?}");
+    }
+}
+
 impl SwapChain {
     unsafe fn release_resources(mut self) -> Dxgi::IDXGISwapChain3 {
         unsafe { Foundation::HANDLE::free(&mut self.waitable) };
@@ -1271,6 +1309,7 @@ impl crate::Surface for Surface {
             resources,
             waitable,
             acquired_count: 0,
+            present_outdated: false,
             present_mode: config.present_mode,
             format: config.format,
             size: config.extent,
@@ -1303,7 +1342,13 @@ impl crate::Surface for Surface {
         let mut swapchain = self.swap_chain.write();
         let sc = swapchain.as_mut().unwrap();
 
-        unsafe { sc.wait(timeout) }?;
+        // present 的状态不会直接传给应用，在获取下一帧时通知宿主重配交换链。
+        if sc.present_outdated {
+            return Err(crate::SurfaceError::Outdated);
+        }
+        if !unsafe { sc.wait(timeout) }? {
+            return Ok(None);
+        }
 
         let base_index = unsafe { sc.raw.GetCurrentBackBufferIndex() } as usize;
         let index = (base_index + sc.acquired_count) % sc.resources.len();
@@ -1379,9 +1424,13 @@ impl crate::Queue for Queue {
         };
 
         profiling::scope!("IDXGISwapchain3::Present");
-        unsafe { sc.raw.Present(interval, flags) }
-            .ok()
-            .into_device_result("Present")?;
+        let status = unsafe { sc.raw.Present(interval, flags) };
+        if present_outdated(status) {
+            log::warn!("DXGI Present: {status:?}");
+            sc.present_outdated = true;
+            return Err(crate::SurfaceError::Outdated);
+        }
+        status.ok().into_device_result("Present")?;
 
         Ok(())
     }

@@ -379,3 +379,60 @@ fn plugin_canvas_host_pet_uses_installed_sheet_and_sleep_stays_idle() {
         }
     }
 }
+
+
+#[test]
+fn launcher_canvas_clicks_delete_and_reorders_with_a_single_release() {
+    use eframe::egui::PointerButton;
+    let canvas = Arc::new(Canvas::parse(json!({
+        "height": 101,
+        "nodes": [
+            {"id": "tile-a", "translate": [0, 20], "clip": [0, 0, 64, 60],
+                "hit": {"reorder": {"click": "launch-a"}}, "group": [
+                    {"rect": [12, 12, 30, 30], "fill": "$accent"},
+                    {"translate": [44, 10], "clip": [-10, -10, 20, 20],
+                        "group": [{"rect": [-10, -10, 20, 20]}, {"circle": [0, 0, 7], "fill": "#FF4444"}],
+                        "hit": {"action": "delete-a"}}
+                ]},
+            {"id": "tile-b", "translate": [70, 20], "clip": [0, 0, 64, 60],
+                "hit": {"reorder": {"click": "launch-b"}}, "group": [
+                    {"rect": [12, 12, 30, 30], "fill": "$accent"}
+                ]}
+        ]
+    })).unwrap());
+    let ctx = egui::Context::default();
+    theme::load_fonts(&ctx);
+    let at = |x: f32, y: f32| Pos2::new(16.0 + x, 42.0 + y);
+    let press = |pos, pressed| Event::PointerButton {
+        pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+
+    let badge = at(44.0, 30.0);
+    frame(&ctx, &canvas, 0.0, 1, vec![Event::PointerMoved(badge)], true);
+    frame(&ctx, &canvas, 0.03, 1, vec![press(badge, true)], true);
+    let (_, delete) = frame(&ctx, &canvas, 0.06, 1, vec![press(badge, false)], true);
+    assert_eq!(delete.hit, Some(Hit::Action("delete-a".into())));
+    assert!(delete.reorder.is_none());
+
+    let first = at(28.0, 50.0);
+    let second = at(98.0, 50.0);
+    frame(&ctx, &canvas, 0.09, 1, vec![Event::PointerMoved(second)], true);
+    frame(&ctx, &canvas, 0.10, 1, vec![press(second, true)], true);
+    let (_, tap) = frame(&ctx, &canvas, 0.13, 1, vec![press(second, false)], true);
+    assert_eq!(tap.hit, Some(Hit::Action("launch-b".into())));
+
+    frame(&ctx, &canvas, 0.16, 1, vec![Event::PointerMoved(first)], true);
+    let (_, waiting) = frame(&ctx, &canvas, 0.18, 1, vec![press(first, true)], true);
+    assert!(!waiting.dragging);
+    assert!(waiting.repaint_after.is_some());
+    let (_, held) = frame(&ctx, &canvas, 0.44, 1, vec![], true);
+    assert!(held.dragging);
+    let (_, moved) = frame(&ctx, &canvas, 0.50, 1, vec![Event::PointerMoved(second)], true);
+    assert!(moved.dragging && moved.reorder.is_none());
+    let (_, dropped) = frame(&ctx, &canvas, 0.54, 1, vec![press(second, false)], true);
+    let order = dropped.reorder.expect("reorder should be committed on release");
+    assert_eq!((order.from.as_str(), order.to.as_str()), ("tile-a", "tile-b"));
+    assert!(dropped.hit.is_none());
+    let (_, end) = frame(&ctx, &canvas, 0.60, 2, vec![], true);
+    assert!(end.hit.is_none() && end.reorder.is_none() && !end.dragging);
+}

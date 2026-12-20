@@ -263,6 +263,28 @@ impl IslandShape {
     }
 }
 
+/// 任务栏里的位置：最宽的空位，或固定在左侧、托盘旁。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskbarSpot {
+    #[default]
+    Auto,
+    Left,
+    Tray,
+}
+
+impl TaskbarSpot {
+    pub const ALL: [TaskbarSpot; 3] = [TaskbarSpot::Auto, TaskbarSpot::Left, TaskbarSpot::Tray];
+    pub fn key(self) -> &'static str {
+        match self { Self::Auto => "auto", Self::Left => "left", Self::Tray => "tray" }
+    }
+    pub fn parse(value: &str) -> Self {
+        match value { "left" => Self::Left, "tray" => Self::Tray, _ => Self::Auto }
+    }
+    pub fn label(self) -> &'static str {
+        match self { Self::Auto => crate::tr!("自动", "Auto"), Self::Left => crate::tr!("左侧", "Left"), Self::Tray => crate::tr!("托盘旁", "Near Tray") }
+    }
+}
+
 /// 岛体停靠的屏幕边缘：上下为横向刘海 / 胶囊，左右两侧为竖向排列。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Dock {
@@ -289,7 +311,7 @@ impl Dock {
 
 /// 岛体大小（百分比）的范围与步进。
 pub const ISLAND_SIZE_MIN: u32 = 80;
-pub const ISLAND_SIZE_MAX: u32 = 140;
+pub const ISLAND_SIZE_MAX: u32 = 300;
 pub const ISLAND_SIZE_STEP: u32 = 5;
 /// 水平位置：-100 = 最左，0 = 居中，100 = 最右（按可移动范围的百分比）。
 pub const ISLAND_OFFSET_MAX: i32 = 100;
@@ -378,25 +400,36 @@ pub struct Settings {
     pub oled_shift: bool,
     /// 停靠边缘；左右停靠时 `island_offset` 表示上下位置。
     pub dock: Dock,
+    /// 放进任务栏的空位，只在底部停靠时生效；找不到空位时按底部停靠显示。
+    pub taskbar: bool,
+    /// 任务栏停靠时保留胶囊底色；默认不画底色，内容直接落在任务栏上。
+    pub taskbar_pill: bool,
+    /// 任务栏停靠时放在哪一处空位。
+    pub taskbar_spot: TaskbarSpot,
     pub settings_theme: crate::settings_theme::SettingsTheme,
     pub pet: bool,
     pub minimal: bool,
+    pub mouse_passthrough_enabled: bool,
     pub mouse_passthrough_key: MousePassthroughKey,
     pub island_hotkey_enabled: bool,
     pub island_hotkey: String,
+    pub island_hotkey_minimal: bool,
+    pub expand_on_click: bool,
+    pub wide_minimal_hover: bool,
     pub browser_minimal: bool,
     pub expand_speed: ExpandSpeed,
     #[cfg(windows)]
     pub mcp: crate::mcp::Permissions,
     pub avoid_browsers: bool,
     pub avoid_apps: Vec<(String,String)>,
-    /// 本分支在末尾追加了验证器页（TWOFA_PAGE = 11），上游的 9、10 两页保持不变。
-    pub visible_pages: [bool; 12],
-    pub hidden_settings_pages: [bool; 12],
-    pub page_order: [usize; 12],
+pub music_apps: Vec<(String,String)>,
+    pub visible_pages: [bool; 13],
+    pub hidden_settings_pages: [bool; 13],
+    pub page_order: [usize; 13],
     // 以插件 ID 保存位置。数字表示该插件前面的内置页面数量。
     pub(crate) plugin_page_order: Vec<(String, usize)>,
     pub show_page_shortcuts: bool,
+    pub time_island_shortcut: Option<usize>,
     pub hide_page_arrows: bool,
     pub show_clock: bool,
     pub resident_date: ResidentDate,
@@ -405,12 +438,15 @@ pub struct Settings {
     pub show_performance: bool,
     pub performance_bar: crate::performance::BarStyle,
     pub performance_metrics: u16,
+    pub performance_rings: u16,
     pub performance_temperature: bool,
     pub(crate) performance_metric_order: Vec<crate::performance::Metric>,
     pub performance_view: crate::performance::View,
     pub clock_12h: bool,
     pub clock_period: u8,
     pub clock_seconds: bool,
+    /// 时钟显示用的 IANA 时区，空字符串表示跟随系统。
+    pub clock_timezone: String,
     pub(crate) resident_order: Vec<crate::bar_layout::ResidentItem>,
     pub system_hud: bool,
     pub input_language_hud: bool,
@@ -435,12 +471,17 @@ pub struct Settings {
     pub wechat_wake_shortcut: String,
     pub qq_only:bool,
     pub notification_preview:bool,
+    /// 外部通知显示时长，单位为十分之一秒。
+    pub notification_duration_ds:u8,
+    /// 来消息时沿岛体轮廓亮一次光。
+    pub message_light:bool,
     pub notifications: bool,
     /// 岛上提醒的同时发一条 Windows 系统通知（默认开启）；关闭后只在岛上提醒。
     pub system_notify: bool,
-    /// 系统通知的提示音；岛上提醒本身不发声。
+    /// 开启时，随系统通知播放声音，或在仅岛上提醒时播放内置提示音。
     pub sound: bool,
     pub lyrics_enabled:bool,
+    pub browser_audio:bool,
     pub island_lyrics:bool,
     pub island_lyric_style:bool,
     pub expanded_lyric_style:bool,
@@ -482,6 +523,7 @@ pub struct Settings {
     pub calendar_prompt: bool,
     pub calendar_auto_sync: bool,
     pub calendar_read_tasks: bool,
+    pub todo_sort_by_due: bool,
     pub calendar_tasks_auto_sync: bool,
     /// 记录最近复制的文字（最近记录与固定条目均在本机保存）。
     pub clipboard_history: bool,
@@ -499,7 +541,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { display_id: String::new(), language: Language::default(), auto_update: false, skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, settings_theme: Default::default(), pet: true, minimal: false, mouse_passthrough_key: Default::default(), island_hotkey_enabled: false, island_hotkey: DEFAULT_ISLAND_HOTKEY.into(), browser_minimal: false, expand_speed: ExpandSpeed::Standard, #[cfg(windows)] mcp: Default::default(), avoid_browsers: true, avoid_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true,true], hidden_settings_pages: [false; 12], page_order: [0,1,2,3,4,5,6,7,8,9,10,11], plugin_page_order: Vec::new(), show_page_shortcuts: true, hide_page_arrows: false, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_temperature: false, performance_metric_order: Vec::new(), performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, resident_order: Vec::new(), system_hud: true, input_language_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, wechat_wake_method:Default::default(), wechat_wake_shortcut:String::new(), qq_only:false, notification_preview:false, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, island_lyrics:false, island_lyric_style:true, expanded_lyric_style:true, lyric_delay_ms:-350, hide_fullscreen: true, fullscreen_game_guard: true, show_tray_shortcut: false, exclude_from_capture: false, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_auto_open:true, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, calendar_read_tasks: false, calendar_tasks_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
+Self { display_id: String::new(), language: Language::default(), auto_update: false, skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, taskbar_spot: TaskbarSpot::default(), taskbar: false, taskbar_pill: false, settings_theme: Default::default(), pet: true, minimal: false, mouse_passthrough_enabled: false, mouse_passthrough_key: Default::default(), island_hotkey_enabled: false, island_hotkey_minimal: false, expand_on_click: false, wide_minimal_hover: false, island_hotkey: DEFAULT_ISLAND_HOTKEY.into(), browser_minimal: false, expand_speed: ExpandSpeed::Standard, #[cfg(windows)] mcp: Default::default(), avoid_browsers: true, avoid_apps: Vec::new(), music_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true,true,true], hidden_settings_pages: [false; 13], page_order: [0,1,2,3,4,5,6,7,8,11,9,10,12], plugin_page_order: Vec::new(), show_page_shortcuts: true, time_island_shortcut: Some(crate::app::FOCUS_PAGE), hide_page_arrows: false, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_rings: 0, performance_temperature: false, performance_metric_order: Vec::new(), performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, clock_timezone: String::new(), resident_order: Vec::new(), system_hud: true, input_language_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, wechat_wake_method:Default::default(), wechat_wake_shortcut:String::new(), qq_only:false, notification_preview:false, notification_duration_ds:45, message_light:true, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, browser_audio:false, island_lyrics:false, island_lyric_style:true, expanded_lyric_style:true, lyric_delay_ms:-350, hide_fullscreen: true, fullscreen_game_guard: true, show_tray_shortcut: false, exclude_from_capture: false, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_auto_open:true, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, calendar_read_tasks: false, todo_sort_by_due: false, calendar_tasks_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
     }
 }
 
@@ -515,6 +557,8 @@ impl Settings {
     }
 
     /// 主窗口（灵动岛）的界面缩放倍率。
+    pub fn in_taskbar(&self) -> bool { self.taskbar && self.dock == Dock::Bottom }
+
     pub fn island_scale(&self) -> f32 {
         island_size_value(self.island_size) as f32 / 100.0
     }
@@ -523,6 +567,9 @@ impl Settings {
     pub fn island_offset_ratio(&self) -> f32 {
         self.island_offset.clamp(-ISLAND_OFFSET_MAX, ISLAND_OFFSET_MAX) as f32 / ISLAND_OFFSET_MAX as f32
     }
+
+    /// 自定义的时钟时区，跟随系统时为 None。
+    pub fn clock_zone(&self) -> Option<chrono_tz::Tz> { self.clock_timezone.parse().ok() }
 
     pub fn clock_text(&self, clock: &str) -> String {
         use chrono::Timelike;
@@ -552,7 +599,9 @@ impl Settings {
 
     /// 由 `settings.txt` 的键值对还原设置：未知键忽略，非法值回落到默认。
     fn from_pairs(pairs: Vec<(String, String)>) -> Self {
+        use crate::app::{TIME_ISLAND_PAGE, TWOFA_PAGE, WEATHER_PAGE};
         let mut s = Self::default();
+        let mut legacy_page_order = true;
         let mut resident_custom_seen=false;
         let mut performance_temperature = None;
         let mut tasks_auto_sync = None;
@@ -569,15 +618,22 @@ impl Settings {
                 }
                 "island_shape" => s.island_shape = IslandShape::parse(&v),
                 "dock" => s.dock = Dock::parse(&v),
+                "taskbar" => s.taskbar = v == "1",
+                "taskbar_pill" => s.taskbar_pill = v == "1",
+                "taskbar_spot" => s.taskbar_spot = TaskbarSpot::parse(&v),
                 "glass_blur" => s.glass_blur = v != "0",
                 "island_size" => s.island_size = island_size_value(v.parse::<u32>().unwrap_or(100)),
                 "island_offset" => s.island_offset = v.parse::<i32>().unwrap_or(0).clamp(-ISLAND_OFFSET_MAX, ISLAND_OFFSET_MAX),
                 "oled_shift" => s.oled_shift = v != "0",
                 "pet" => s.pet = v == "1" || v.eq_ignore_ascii_case("true"),
                 "minimal" => s.minimal = v == "1" || v.eq_ignore_ascii_case("true"),
+                "mouse_passthrough_enabled" => s.mouse_passthrough_enabled = v == "1",
                 "mouse_passthrough_key" => s.mouse_passthrough_key = MousePassthroughKey::parse(&v),
                 "island_hotkey_enabled" => s.island_hotkey_enabled = v == "1",
                 "island_hotkey" => s.island_hotkey = v,
+                "island_hotkey_minimal" => s.island_hotkey_minimal = v == "1",
+                "expand_on_click" => s.expand_on_click = v == "1",
+                "wide_minimal_hover" => s.wide_minimal_hover = v == "1",
                 "browser_minimal" => s.browser_minimal = v == "1",
                 "expand_speed" => s.expand_speed = ExpandSpeed::from_key(&v),
                 #[cfg(windows)]
@@ -587,20 +643,43 @@ impl Settings {
                 #[cfg(windows)]
                 "mcp_focus_control" => s.mcp.focus_control = v == "1",
                 "avoid_browsers" => s.avoid_browsers = v != "0",
-                "avoid_apps" => s.avoid_apps = serde_json::from_str(&v).unwrap_or_default(),
+                "music_apps" => s.music_apps = crate::music_launcher::saved_apps(&v),
+                "avoid_apps" => s.avoid_apps = crate::avoidance::merge_saved_apps(serde_json::from_str(&v).unwrap_or_default()),
                 "resident_order" => s.resident_order = crate::bar_layout::ResidentItem::parse_order(&v),
                 "show_page_shortcuts" => s.show_page_shortcuts = v == "1",
+                "time_island_shortcut" if v == "none" => s.time_island_shortcut = None,
+                "time_island_shortcut" => {
+                    if let Some(page) = crate::app::PAGE_SHORTCUT_KEYS.iter().position(|&key| key == v).filter(|&p| p != TIME_ISLAND_PAGE) {
+                        s.time_island_shortcut = Some(page);
+                    }
+                }
                 "hide_page_arrows" => s.hide_page_arrows = v == "1",
                 "page_order" => {
                     if let Ok(order)=v.split(',').map(str::parse::<usize>).collect::<Result<Vec<_>,_>>() {
-                        // 旧配置比现在少页（8 / 9 / 10 / 11 页）：先按原名次落位，缺的页补在末尾。
-                        // 本分支的验证器页是 11，旧 10 页配置里它的 9 号位现在变成系统性能页，
-                        // 验证器顺势落到末尾，视觉上仍是一条连续的页面条。
                         if (8..=s.page_order.len()).contains(&order.len()) && (0..order.len()).all(|page|order.contains(&page)) {
-                            s.page_order[..order.len()].copy_from_slice(&order);
-                            let mut next=order.len();
-                            for page in 0..s.page_order.len() {
-                                if !order.contains(&page) { s.page_order[next]=page; next+=1; }
+                            if order.len() == s.page_order.len() {
+                                s.page_order.copy_from_slice(&order);
+                                legacy_page_order = false;
+                            } else {
+                                legacy_page_order = true;
+                                // 旧配置比现在少页（8 / 9 / 10 / 11 / 12 页）：
+                                // 12 页是合并前的本分支格式，11 号原本是验证器页，先把它还原成 12 号。
+                                // 缺的页按编号补齐，再把新加入的时光岛插在天气之后，和上游默认顺序一致。
+                                let mut pages = order;
+                                if pages.len() == TIME_ISLAND_PAGE + 1 {
+                                    for page in &mut pages {
+                                        if *page == TIME_ISLAND_PAGE { *page = TWOFA_PAGE; }
+                                    }
+                                }
+                                for page in 0..s.page_order.len() {
+                                    if !pages.contains(&page) { pages.push(page); }
+                                }
+                                if let Some(island) = pages.iter().position(|&page| page == TIME_ISLAND_PAGE) {
+                                    pages.remove(island);
+                                    let weather = pages.iter().position(|&page| page == WEATHER_PAGE).unwrap_or(pages.len().saturating_sub(1));
+                                    pages.insert((weather + 1).min(pages.len()), TIME_ISLAND_PAGE);
+                                }
+                                s.page_order.copy_from_slice(&pages);
                             }
                         }
                     }
@@ -614,6 +693,7 @@ impl Settings {
                 "clock_period" => s.clock_period = v.parse::<u8>().ok().filter(|v|*v<=2).unwrap_or(0),
                 "clock_12h" => s.clock_12h = v == "1",
                 "clock_seconds" => s.clock_seconds = v == "1",
+                "clock_timezone" => s.clock_timezone = if v.parse::<chrono_tz::Tz>().is_ok() { v.to_owned() } else { String::new() },
                 "show_battery" => s.show_battery = v != "0",
                 "show_clock" => s.show_clock = v != "0",
                 "resident_date" => s.resident_date = ResidentDate::parse(&v),
@@ -621,6 +701,7 @@ impl Settings {
                 "show_performance" => s.show_performance = v != "0",
                 "performance_bar" => s.performance_bar = crate::performance::BarStyle::parse(&v),
                 "performance_metrics" => s.performance_metrics = v.parse::<u16>().unwrap_or(s.performance_metrics) & 0x0fff,
+                "performance_rings" => s.performance_rings = v.parse::<u16>().unwrap_or_default() & 7,
                 "performance_temperature" => performance_temperature = Some(v == "1"),
                 "performance_metric_order" => {
                     use crate::performance::Metric;
@@ -636,14 +717,28 @@ impl Settings {
                         .collect();
                 }
                 "performance_view" => s.performance_view = crate::performance::View::parse(&v),
-                "visible_pages" if (6..=12).contains(&v.len()) && v.bytes().all(|b| b==b'0' || b==b'1') => {
-                    for (enabled,value) in s.visible_pages.iter_mut().zip(v.bytes()) { *enabled=value==b'1'; }
-                    // 旧配置更短：缺的页沿用默认（性能页默认隐藏、验证器页默认显示）。
-                    let default_visible=Self::default().visible_pages;
-                    for index in v.len()..s.visible_pages.len(){ s.visible_pages[index]=default_visible[index]; }
+"visible_pages" if (6..=s.visible_pages.len()).contains(&v.len()) && v.bytes().all(|b| b==b'0' || b==b'1') => {
+                    let bits: Vec<bool> = v.bytes().map(|b| b == b'1').collect();
+                    for (enabled, value) in s.visible_pages.iter_mut().zip(&bits) { *enabled=*value; }
+                    for enabled in s.visible_pages[..9].iter_mut().skip(bits.len()){*enabled=bits.iter().any(|&on|on);}
+                    if bits.len() == TIME_ISLAND_PAGE + 1 {
+                        // 合并前的本分支 12 页配置：第 12 位是验证器页，搬到 12 号位。
+                        s.visible_pages[TWOFA_PAGE] = bits[TIME_ISLAND_PAGE];
+                    }
+                    if bits.len() <= TWOFA_PAGE {
+                        // 保留只用一页的配置，其余旧用户可直接使用时光岛，天气开关独立。
+                        s.visible_pages[TIME_ISLAND_PAGE] = s.visible_pages[..TIME_ISLAND_PAGE].iter().filter(|&&on|on).count() > 1;
+                    }
                 }
                 "hidden_settings_pages" if v.len()<=s.hidden_settings_pages.len() && v.bytes().all(|b| b==b'0' || b==b'1') => {
-                    for (hidden,value) in s.hidden_settings_pages.iter_mut().zip(v.bytes()) { *hidden=value==b'1'; }
+                    let bits: Vec<bool> = v.bytes().map(|b| b == b'1').collect();
+                    if bits.len() == TIME_ISLAND_PAGE + 1 {
+                        s.hidden_settings_pages = [false; 13];
+                        for (hidden, value) in s.hidden_settings_pages.iter_mut().zip(&bits[..TIME_ISLAND_PAGE]) { *hidden=*value; }
+                        s.hidden_settings_pages[TWOFA_PAGE] = bits[TIME_ISLAND_PAGE];
+                    } else {
+                        for (hidden,value) in s.hidden_settings_pages.iter_mut().zip(&bits) { *hidden=*value; }
+                    }
                 }
                 "read_notifications" => s.read_notifications=v=="1",
                 "wechat_notifications" => s.wechat_notifications=v=="1",
@@ -655,6 +750,8 @@ impl Settings {
                 "wechat_wake_shortcut" => s.wechat_wake_shortcut = v,
                 "qq_only" => s.qq_only=v=="1",
                 "notification_preview" => s.notification_preview=v=="1",
+                "notification_duration_ds" => s.notification_duration_ds=match v.as_str() { "80"=>80,"120"=>120,_=>45 },
+                "message_light" => s.message_light=v!="0",
                 "system_hud" => s.system_hud = v != "0",
                 "input_language_hud" => s.input_language_hud = v != "0",
                 "bluetooth_notifications" => s.bluetooth_notifications = v != "0",
@@ -671,6 +768,7 @@ impl Settings {
                 "system_notify" => s.system_notify = v != "0",
                 "sound" => s.sound = v == "1",
                 "lyrics_enabled" => s.lyrics_enabled=v!="0",
+                "browser_audio" => s.browser_audio=v=="1",
                 "island_lyrics" => s.island_lyrics=v=="1",
                 "island_lyric_style" => s.island_lyric_style=v=="1",
                 "expanded_lyric_style" => s.expanded_lyric_style=v=="1",
@@ -706,6 +804,7 @@ impl Settings {
                 "calendar_prompt" => s.calendar_prompt = v != "0",
                 "calendar_auto_sync" => s.calendar_auto_sync = v != "0",
                 "calendar_read_tasks" => s.calendar_read_tasks = v == "1",
+                "todo_sort_by_due" => s.todo_sort_by_due = v == "1",
                 "calendar_tasks_auto_sync" => tasks_auto_sync = Some(v != "0"),
                 "clipboard_history" => s.clipboard_history = v != "0",
                 "weather_city" => s.weather_city = v.trim().to_string(),
@@ -714,6 +813,13 @@ impl Settings {
                 "render_compat" => s.render_compat = v == "1",
                 "render_compat_reason" => s.render_compat_reason = v.chars().filter(|c| !c.is_control()).take(200).collect(),
                 _ => {}
+            }
+        }
+        if legacy_page_order {
+            // 插件位置按前面的内置页面数保存，天气后多一页时一并顺移。
+            let inserted = s.page_order.iter().position(|&page|page==TIME_ISLAND_PAGE).unwrap();
+            for (_,slot) in &mut s.plugin_page_order {
+                if (inserted..s.page_order.len()).contains(slot) { *slot += 1; }
             }
         }
         // 早期测试版的待办跟随日程刷新，升级后保留原有选择。
@@ -742,6 +848,9 @@ impl Settings {
                 ("skin".into(),self.skin.key().into()),
                 ("island_shape".into(),self.island_shape.key().into()),
                 ("dock".into(),self.dock.key().into()),
+                ("taskbar".into(),(self.taskbar as u8).to_string()),
+                ("taskbar_pill".into(),(self.taskbar_pill as u8).to_string()),
+                ("taskbar_spot".into(),self.taskbar_spot.key().into()),
                 ("glass_blur".into(),(self.glass_blur as u8).to_string()),
                 ("island_size".into(),island_size_value(self.island_size).to_string()),
                 ("island_offset".into(),self.island_offset.clamp(-ISLAND_OFFSET_MAX,ISLAND_OFFSET_MAX).to_string()),
@@ -749,6 +858,7 @@ impl Settings {
                 ("settings_theme".into(),self.settings_theme.key().into()),
                 ("pet".into(), if self.pet { "1".to_string() } else { "0".to_string() }),
                 ("minimal".into(), if self.minimal { "1".to_string() } else { "0".to_string() }),
+                ("mouse_passthrough_enabled".into(), u8::from(self.mouse_passthrough_enabled).to_string()),
                 ("mouse_passthrough_key".into(), self.mouse_passthrough_key.name().into()),
                 ("browser_minimal".into(), (self.browser_minimal as u8).to_string()),
                 ("expand_speed".into(), self.expand_speed.key().into()),
@@ -759,18 +869,27 @@ impl Settings {
                 #[cfg(windows)]
                 ("mcp_focus_control".into(), (self.mcp.focus_control as u8).to_string()),
                 ("avoid_browsers".into(), (self.avoid_browsers as u8).to_string()),
+                ("music_apps".into(), serde_json::to_string(&self.music_apps).unwrap_or_default()),
                 ("avoid_apps".into(), serde_json::to_string(&self.avoid_apps).unwrap_or_default()),
                 ("visible_pages".into(), self.visible_pages.iter().map(|enabled|if *enabled {'1'}else{'0'}).collect()),
                 ("hidden_settings_pages".into(), self.hidden_settings_pages.iter().map(|hidden|if *hidden {'1'}else{'0'}).collect()),
                 ("page_order".into(),self.page_order.iter().map(usize::to_string).collect::<Vec<_>>().join(",")),
                 ("plugin_page_order".into(),serde_json::to_string(&self.plugin_page_order).unwrap_or_default()),
                 ("island_hotkey_enabled".into(), u8::from(self.island_hotkey_enabled).to_string()),
+                ("island_hotkey_minimal".into(), u8::from(self.island_hotkey_minimal).to_string()),
+                ("expand_on_click".into(), u8::from(self.expand_on_click).to_string()),
+                ("wide_minimal_hover".into(), u8::from(self.wide_minimal_hover).to_string()),
                 ("island_hotkey".into(), self.island_hotkey.chars().filter(|c| !c.is_control()).collect()),
                 ("show_page_shortcuts".into(), (self.show_page_shortcuts as u8).to_string()),
+                ("time_island_shortcut".into(), self.time_island_shortcut
+                    .filter(|&page| page != crate::app::TIME_ISLAND_PAGE)
+                    .and_then(|page| crate::app::PAGE_SHORTCUT_KEYS.get(page).copied())
+                    .unwrap_or("none").into()),
                 ("hide_page_arrows".into(), (self.hide_page_arrows as u8).to_string()),
                 ("show_performance".into(),u8::from(self.show_performance).to_string()),
                 ("performance_bar".into(),self.performance_bar.key().into()),
                 ("performance_metrics".into(),self.performance_metrics.to_string()),
+            ("performance_rings".into(),self.performance_rings.to_string()),
                 ("performance_temperature".into(),u8::from(self.performance_temperature).to_string()),
                 ("performance_metric_order".into(),self.performance_metric_order.iter().map(|m| m.bit().to_string()).collect::<Vec<_>>().join(",")),
                 ("performance_view".into(),self.performance_view.key().into()),
@@ -778,6 +897,7 @@ impl Settings {
                 ("clock_period".into(), self.clock_period.to_string()),
                 ("clock_12h".into(), (self.clock_12h as u8).to_string()),
                 ("clock_seconds".into(), (self.clock_seconds as u8).to_string()),
+                ("clock_timezone".into(), self.clock_timezone.clone()),
                 ("show_battery".into(), (self.show_battery as u8).to_string()),
                 ("show_clock".into(), (self.show_clock as u8).to_string()),
                 ("resident_date".into(), self.resident_date.key().into()),
@@ -792,6 +912,8 @@ impl Settings {
                 ("wechat_wake_shortcut".into(),self.wechat_wake_shortcut.chars().filter(|c| !c.is_control()).collect()),
                 ("qq_only".into(),(self.qq_only as u8).to_string()),
                 ("notification_preview".into(),(self.notification_preview as u8).to_string()),
+                ("notification_duration_ds".into(),self.notification_duration_ds.to_string()),
+                ("message_light".into(),(self.message_light as u8).to_string()),
                 ("system_hud".into(), (self.system_hud as u8).to_string()),
                 ("input_language_hud".into(), (self.input_language_hud as u8).to_string()),
                 ("bluetooth_notifications".into(), (self.bluetooth_notifications as u8).to_string()),
@@ -804,6 +926,7 @@ impl Settings {
                 ("system_notify".into(), (self.system_notify as u8).to_string()),
                 ("sound".into(), (self.sound as u8).to_string()),
                 ("lyrics_enabled".into(),(self.lyrics_enabled as u8).to_string()),
+                ("browser_audio".into(),(self.browser_audio as u8).to_string()),
                 ("island_lyrics".into(),(self.island_lyrics as u8).to_string()),
                 ("island_lyric_style".into(),(self.island_lyric_style as u8).to_string()),
                 ("expanded_lyric_style".into(),(self.expanded_lyric_style as u8).to_string()),
@@ -838,6 +961,7 @@ impl Settings {
                 ("calendar_prompt".into(), (self.calendar_prompt as u8).to_string()),
                 ("calendar_auto_sync".into(), (self.calendar_auto_sync as u8).to_string()),
                 ("calendar_read_tasks".into(), (self.calendar_read_tasks as u8).to_string()),
+                ("todo_sort_by_due".into(), (self.todo_sort_by_due as u8).to_string()),
                 ("calendar_tasks_auto_sync".into(), (self.calendar_tasks_auto_sync as u8).to_string()),
                 ("clipboard_history".into(), (self.clipboard_history as u8).to_string()),
                 ("weather_city".into(), self.weather_city.clone()),
@@ -907,6 +1031,8 @@ pub struct TodoItem {
     /// 每周重复：当天已提醒的日期，第二天自动重新提醒。
     pub reminded_on: Option<String>,
     pub request_id: Option<String>,
+    /// 从截图确认的待办保留原图位置，不复制图像。
+    pub source_image: Option<PathBuf>,
 }
 
 pub const WEEKDAY_NAMES: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
@@ -1022,6 +1148,13 @@ impl TodoList {
                 // 每周重复的标记写成 `r<星期位>`（旧版本读到会当作未完成的普通待办）。
                 let mut parts = line.splitn(3, '|');
                 let flag = parts.next().unwrap_or("o");
+                let (source_image, flag) = flag.strip_prefix("@image:").and_then(|s| s.split_once(':'))
+                    .map_or((None, flag), |(data, flag)| {
+                        use base64::Engine;
+                        let path = base64::engine::general_purpose::STANDARD.decode(data).ok()
+                            .and_then(|b| String::from_utf8(b).ok()).map(PathBuf::from);
+                        (path, flag)
+                    });
                 let (request_id, flag) = flag.strip_prefix("@mcp:").and_then(|rest| rest.split_once(':'))
                     .map_or((None, flag), |(id, flag)| (Some(id.to_owned()), flag));
                 let plain_flag = flag.strip_prefix("@plain:");
@@ -1049,6 +1182,7 @@ impl TodoList {
                     reminded_on: (repeat != 0 && reminded_field.len() == 10).then_some(reminded_field),
                     done_on: done.then(|| when.to_string()),
                     request_id,
+                    source_image,
                 });
             }
         }
@@ -1082,8 +1216,16 @@ impl TodoList {
                     None if text.trim_start().starts_with("@due:") => format!("@plain:{state}|{text}\n"),
                     None => format!("{state}|{text}\n"),
                 };
-                match &i.request_id {
+                let line = match &i.request_id {
                     Some(id) => format!("@mcp:{id}:{line}"),
+                    None => line,
+                };
+                match &i.source_image {
+                    Some(path) => {
+                        use base64::Engine;
+                        let data = base64::engine::general_purpose::STANDARD.encode(path.to_string_lossy().as_bytes());
+                        format!("@image:{data}:{line}")
+                    }
                     None => line,
                 }
             })
@@ -1327,6 +1469,53 @@ mod tests {
     }
 
     #[test]
+    fn jianying_avoidance_merges_old_entries_on_settings_load() {
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = std::env::temp_dir().join(format!("daozai-jianying-settings-{}", std::process::id()));
+        let install = dir.join("JianyingPro");
+        let old = install.join("11.7.0.14652").join("JianyingPro.exe");
+        let current_dir = install.join("11.9.3.14945");
+        let current = current_dir.join("JianyingPro.exe");
+        let launcher = install.join("JianyingPro.exe");
+        let editor = (r"D:\Apps\Editor.exe".to_owned(), "编辑器".to_owned());
+        let separate = (r"D:\Other\11.9.3.14945\JianyingPro.exe".to_owned(), "另一套剪映".to_owned());
+        let settings_file = dir.join("settings.txt");
+        fs::create_dir_all(&current_dir).unwrap();
+        fs::write(&current, []).unwrap();
+        let rules = vec![
+            (old.to_string_lossy().into_owned(), "剪映".to_owned()),
+            editor.clone(),
+            (current.to_string_lossy().into_owned(), "剪映".to_owned()),
+            separate.clone(),
+        ];
+        fs::write(&settings_file, format!("avoid_apps={}\n", serde_json::to_string(&rules).unwrap())).unwrap();
+        let previous = std::env::var_os("DAOZAI_DATA_DIR");
+        std::env::set_var("DAOZAI_DATA_DIR", &dir);
+
+        let without_launcher = Settings::load();
+        fs::write(&launcher, []).unwrap();
+        let with_launcher = Settings::load();
+        with_launcher.save();
+        let written: Vec<(String, String)> = read_kv(&settings_file).into_iter()
+            .find(|(key, _)| key == "avoid_apps")
+            .map(|(_, value)| serde_json::from_str(&value).unwrap()).unwrap();
+
+        match previous {
+            Some(path) => std::env::set_var("DAOZAI_DATA_DIR", path),
+            None => std::env::remove_var("DAOZAI_DATA_DIR"),
+        }
+        fs::remove_file(settings_file).unwrap();
+        fs::remove_file(&current).unwrap();
+        fs::remove_file(&launcher).unwrap();
+        fs::remove_dir(current_dir).unwrap();
+        fs::remove_dir(install).unwrap();
+        fs::remove_dir(dir).unwrap();
+
+        assert_eq!(without_launcher.avoid_apps, [(current.to_string_lossy().into_owned(), "剪映".into()), editor.clone(), separate.clone()]);
+        assert_eq!(written, [(launcher.to_string_lossy().into_owned(), "剪映".into()), editor, separate]);
+    }
+
+    #[test]
     fn performance_temperature_preserves_legacy_selection_and_saves_disabled_state() {
         use crate::performance::Metric;
         let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
@@ -1360,6 +1549,96 @@ mod tests {
         assert!(!disabled.performance_temperature);
         assert_eq!(disabled.performance_metrics, selected);
         assert_eq!(disabled.performance_visible_metrics(), Metric::Cpu.bit());
+    }
+
+    #[test]
+    fn time_island_shortcut_preserves_legacy_focus_and_saves_builtin_or_hidden() {
+        use crate::app::{FOCUS_PAGE, PAGE_SHORTCUT_KEYS, SHELF_PAGE, TIME_ISLAND_PAGE};
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let dir = std::env::temp_dir().join(format!("daozai-time-shortcut-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.txt");
+        let previous = std::env::var_os("DAOZAI_DATA_DIR");
+        std::env::set_var("DAOZAI_DATA_DIR", &dir);
+
+        fs::write(&path,"page_order=2,8,0,1,3,4,5,6,7,9,10\n").unwrap();
+        let mut settings = Settings::load();
+        let legacy = settings.time_island_shortcut;
+        settings.time_island_shortcut = Some(SHELF_PAGE);
+        settings.page_order.rotate_left(3);
+        settings.save();
+        let builtin = Settings::load().time_island_shortcut;
+        let saved = fs::read_to_string(&path).unwrap();
+        settings.time_island_shortcut = None;
+        settings.save();
+        let hidden = Settings::load().time_island_shortcut;
+        let invalid = [TIME_ISLAND_PAGE, PAGE_SHORTCUT_KEYS.len()].map(|page| {
+            settings.time_island_shortcut = Some(page);
+            settings.save();
+            Settings::load().time_island_shortcut
+        });
+        fs::write(&path, "time_island_shortcut=plugin:example\n").unwrap();
+        let unknown = Settings::load().time_island_shortcut;
+
+        match previous {
+            Some(path) => std::env::set_var("DAOZAI_DATA_DIR", path),
+            None => std::env::remove_var("DAOZAI_DATA_DIR"),
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(legacy, Some(FOCUS_PAGE));
+        assert_eq!(builtin, Some(SHELF_PAGE));
+        assert!(saved.lines().any(|line| line=="time_island_shortcut=shelf"));
+        assert_eq!(hidden, None);
+        assert_eq!(invalid, [None, None]);
+        assert_eq!(unknown, Some(FOCUS_PAGE));
+    }
+
+    #[test]
+    fn time_island_migrates_legacy_page_order_and_keeps_plugin_slots() {
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let dir = std::env::temp_dir().join(format!("daozai-time-island-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.txt");
+        let previous = std::env::var_os("DAOZAI_DATA_DIR");
+        std::env::set_var("DAOZAI_DATA_DIR", &dir);
+
+        fs::write(&path,concat!(
+            "plugin_page_order=[[\"a\",0],[\"b\",1],[\"c\",2],[\"d\",2],[\"e\",11]]\n",
+            "page_order=2,8,0,1,3,4,5,6,7,9,10\n",
+            "visible_pages=11111111001\nhidden_settings_pages=00000000100\n",
+        )).unwrap();
+        let migrated = Settings::load();
+        migrated.save();
+        let mut restored = Settings::load();
+        restored.page_order.rotate_left(2);
+        restored.visible_pages[11] = false;
+        restored.hidden_settings_pages[11] = true;
+        restored.save();
+        let customized = Settings::load();
+
+        fs::write(&path,"page_order=5,2,0,1,3,4,6,7\nvisible_pages=10111111\n").unwrap();
+        let early = Settings::load();
+        fs::write(&path,"visible_pages=10000000000\n").unwrap();
+        let single = Settings::load();
+        match previous {
+            Some(path) => std::env::set_var("DAOZAI_DATA_DIR", path),
+            None => std::env::remove_var("DAOZAI_DATA_DIR"),
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+
+        assert_eq!(Settings::default().page_order,[0,1,2,3,4,5,6,7,8,11,9,10,12]);
+        assert!(Settings::default().visible_pages[11]);
+        assert_eq!(migrated.page_order,[2,8,11,0,1,3,4,5,6,7,9,10,12]);
+        assert_eq!(migrated.plugin_page_order,[("a".into(),0),("b".into(),1),("c".into(),3),("d".into(),3),("e".into(),12)]);
+        assert!(migrated.visible_pages[11] && !migrated.visible_pages[8] && migrated.hidden_settings_pages[8]);
+        assert_eq!(customized.plugin_page_order,migrated.plugin_page_order);
+        assert_eq!(customized.page_order,restored.page_order);
+        assert!(!customized.visible_pages[11] && customized.hidden_settings_pages[11]);
+        assert_eq!(early.page_order,[5,2,0,1,3,4,6,7,8,11,9,10,12]);
+        assert!(early.visible_pages[11] && early.visible_pages[8]);
+        assert_eq!(single.visible_pages,[true,false,false,false,false,false,false,false,false,false,false,false,true]);
     }
 
     #[test]
@@ -1448,7 +1727,10 @@ mod tests {
     fn island_appearance_values_are_normalized() {
         assert_eq!(island_size_value(100), 100);
         assert_eq!(island_size_value(10), ISLAND_SIZE_MIN);
-        assert_eq!(island_size_value(999), ISLAND_SIZE_MAX);
+        assert_eq!(island_size_value(999), 300);
+        assert_eq!(island_size_value(140), 140);
+        assert_eq!(island_size_value(297), 295);
+        assert_eq!(island_size_value(298), 300);
         assert_eq!(island_size_value(113), 115);
         assert_eq!(island_size_value(112), 110);
         for skin in Skin::ALL { assert_eq!(Skin::parse(skin.key()), skin); }
@@ -1510,6 +1792,19 @@ mod tests {
         for worker in workers{worker.join().unwrap().unwrap();}
         let content=fs::read(&path).unwrap();assert_eq!(content.len(),128*1024);assert!(content.iter().all(|b|*b==content[0]));
         assert_eq!(fs::read_dir(&dir).unwrap().count(),1);fs::remove_file(path).unwrap();fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn smart_shelf_receipt_round_trips_without_changing_plain_tasks() {
+        let mut item = TodoItem::new("@due:abc|门票");
+        item.source_image = Some(PathBuf::from(r"C:\票据\周五 (1).png"));
+        let list = TodoList { items: vec![item.clone(), TodoItem::new("交稿")] };
+        let data = list.serialize();
+        assert!(data.ends_with("o|-|交稿\n"));
+        let saved = TodoList::parse(&data);
+        assert_eq!(saved.items[0].source_image, item.source_image);
+        assert_eq!(saved.items[0].text, item.text);
+        assert!(saved.items[1].source_image.is_none());
     }
 
     #[test]

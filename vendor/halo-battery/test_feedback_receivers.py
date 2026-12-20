@@ -200,11 +200,23 @@ class FeedbackReceiversTests(unittest.TestCase):
                 opened.assert_called_once_with(b"receiver", read_only=True)
                 self.assertEqual(device.writes, [])
 
+    def test_falcon3_rejects_wrong_report_id_length_or_command(self):
+        provider = readers.VgnFalcon3Provider
+        for prefix, size in (("A0 02 25 63", 64), ("A1 02 25 63", 33),
+                             ("A1 02 B4 63", 64), ("A1 02 25 65", 64)):
+            dev = FakeDevice((64, 64, 0), [report(prefix, size)])
+            self.assertEqual(self.poll(provider, dev, row(provider)), [])
+        for caps in ((33, 64, 0), (64, 33, 0), (65, 65, 0)):
+            dev = FakeDevice(caps)
+            self.assertEqual(self.poll(provider, dev, row(provider)), [])
+            self.assertEqual(dev.writes, [])
+
     def test_new_receiver_protocols_require_matching_collection_and_reply(self):
         cases = [
             (readers.EweadnS9Pro103dProvider, (0, 0, 64), "feature", "03 22 50 00 02 4F 81",
              "03 50 00 0B 02 01 49", 64, 73, False),
             (readers.VgnFalcon3Provider, (33, 33, 0), "output", "A0 02 25", "A0 02 25 3D", 33, 61, None),
+            (readers.VgnFalcon3Provider, (64, 64, 0), "output", "A0 02 25", "A1 02 25 63", 64, 99, None),
             (readers.HecateG5MaxProvider, (16, 8, 0), "output", "D0 35 BB 01 00",
              "D0 35 BB 04 00 01 46 01", 16, 70, True),
             (readers.DarkrimShadowProvider, (65, 65, 0), "output", "00 FE 00 10 00 02 00 00 03 00 09 01 00 E2 3C",
@@ -476,6 +488,30 @@ class FeedbackReceiversTests(unittest.TestCase):
         wrong = FakeDevice((64, 64, 0), [reply])
         self.assertEqual(self.poll(provider, wrong, row(provider, product_string="MCHOSE G87 V2 2.4G")), [])
         self.assertEqual(wrong.writes, [])
+
+    def test_g87_v3_accepts_both_captured_reports_with_firmware_padding(self):
+        provider = readers.Mchose1015KeyboardProvider
+        selected = row(provider, product_string="MCHOSE G87 V3 2.4G")
+        frame = "4D 01 01 14 00 09 00 00 37 38 29 20 03 02 00 00 00 10 02 00 3B 00 0E C9 00 FF D6 FF 23"
+        for tail in ("00 00 23 00 00", "00 00 23 DA 00"):
+            with self.subTest(tail=tail):
+                sample = report(frame + " " + tail, 64)
+                device = FakeDevice((64, 64, 0), [sample])
+                self.assertEqual([(s.name, s.level, s.charging) for s in self.poll(provider, device, selected)],
+                                 [("迈从 G87 V3", 59, False)])
+                self.assertEqual(device.writes, [("output", readers.mchose.make_mc_request())])
+
+        for index, value in ((10, 0x2A), (18, 0), (19, 2), (20, 101), (28, 0)):
+            with self.subTest(index=index):
+                invalid = bytearray(sample)
+                invalid[index] = value
+                if index != 28:
+                    invalid[28] = readers.mchose._mc_xor(invalid[2:28])
+                self.assertEqual(self.poll(provider, FakeDevice((64, 64, 0), [invalid]), selected), [])
+        self.assertIsNone(readers.mchose.parse_mc_info(sample))
+        for model in ("K87 V3", "G98 V3"):
+            other = row(provider, product_string=f"MCHOSE {model} 2.4G")
+            self.assertEqual(self.poll(provider, FakeDevice((64, 64, 0), [sample]), other), [])
 
     def test_g87_v3_runs_through_the_scoped_worker(self):
         provider = readers.Mchose1015KeyboardProvider
@@ -856,6 +892,34 @@ class FeedbackReceiversTests(unittest.TestCase):
         self.assertEqual(device.writes, [])
         self.assertEqual(device.closed, 1)
 
+    def test_aj159_nl_checks_receiver_interface_and_both_battery_frames(self):
+        provider = readers.AjazzAj159NlProvider
+        self.assertEqual(provider.receiver, (0x7768, 0x6426))
+        immediate = "06 05 24 00 00 01 00 26 6D 0F 10 01 "
+        pushed = "06 FA 03 00 00 03 "
+        for frame, level, charging in ((immediate + "01 4B 00", 75, False),
+                                       (immediate + "01 00 01", 0, True),
+                                       (pushed + "64 01", 100, True),
+                                       (pushed + "31 00", 49, False)):
+            device = FakeDevice((64, 64, 0), [report(frame, 64)])
+            status, = self.poll(provider, device, row(provider))
+            self.assertEqual((status.level, status.charging, status.charging_known, status.kind),
+                             (level, charging, True, "mouse"))
+            self.assertEqual(device.writes, [("output", report("06 05", 64))])
+        for frame in (immediate + "00 23 00", immediate + "01 FF 01", immediate + "01 65 00",
+                      immediate + "01 05 02", pushed + "FF 00", pushed + "20 03", "06 FA 04 00 00 03 3A 00"):
+            self.assertIsNone(provider.decode(report(frame, 64)))
+        self.assertIsNone(provider.decode(bytes.fromhex(pushed + "31 00")))
+        for mismatch in ({"product_id": 0x6D26}, {"product_id": 0x642C}, {"interface_number": 2},
+                         {"usage_page": 0xFF00}, {"usage": 2}, {provider.report_proof: False}):
+            device = FakeDevice((64, 64, 0))
+            self.assertEqual(self.poll(provider, device, row(provider, **mismatch)), [])
+            self.assertEqual((device.opened, device.writes), ([], []))
+        for caps in ((63, 64, 0), (64, 63, 0), (64, 64, 1)):
+            device = FakeDevice(caps)
+            self.assertEqual(self.poll(provider, device, row(provider)), [])
+            self.assertEqual(device.writes, [])
+
     def test_aula_f87_pro_v2d_checks_exact_sonix_identity_and_status_page(self):
         provider = readers.AulaF87ProV2DProvider
         status_page = bytearray(report("55 10 18 00", 32))
@@ -909,7 +973,7 @@ class FeedbackReceiversTests(unittest.TestCase):
                          readers.XiaomiMouse4ProProvider, readers.AtkN9V2UltraProvider,
                          readers.EweadnS9ProProvider, readers.HyperXStingerCoreProvider,
                          readers.AtkNanoMProvider, readers.MchoseK7UltraProvider,
-                         readers.AulaF87ProV2DProvider, readers.HecateG4mProProvider):
+                         readers.AulaF87ProV2DProvider, readers.HecateG4mProProvider, readers.AjazzAj159NlProvider):
             with self.subTest(provider=provider.name):
                 device = FakeDevice((0, 0, 0))
                 self.assertEqual(self.poll(provider, device,

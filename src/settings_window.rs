@@ -248,4 +248,78 @@ mod tests {
         }
         std::fs::remove_file(path).unwrap();
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn win11_dpi_workaround_applies_os_suggested_rect_without_hijacking_later_moves(){
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, RegisterClassW,
+                SendMessageW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, WINDOW_EX_STYLE,
+                WM_DPICHANGED, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+            },
+        };
+        use windows::core::w;
+
+        assert!(!eframe::is_win11_dpi_workaround_build(10, 19045));
+        assert!(!eframe::is_win11_dpi_workaround_build(10, 21999));
+        assert!(eframe::is_win11_dpi_workaround_build(10, 22000));
+        assert!(eframe::is_win11_dpi_workaround_build(10, 26300));
+        assert!(eframe::is_win11_dpi_workaround_build(11, 0));
+
+        // wParam == 0 模拟 winit 在 scale_factor 未变化时直接返回；非零时模拟 winit 把窗口错误回推并放大。
+        unsafe extern "system" fn mock_winit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_DPICHANGED {
+                if wp.0 != 0 {
+                    let _ = SetWindowPos(hwnd, None, 10, 20, 1400, 1100, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+
+        let class = w!("DaozaiWin11DpiWorkaroundTest");
+        unsafe {
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(mock_winit_proc),
+                lpszClassName: class,
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class,
+                class,
+                WS_OVERLAPPEDWINDOW,
+                100, 100, 700, 560,
+                None, None, None, None,
+            ).unwrap();
+
+            eframe::install_win11_dpi_change_subclass(hwnd.0);
+
+            let suggested = RECT { left: 320, top: 180, right: 320 + 860, bottom: 180 + 700 };
+            SendMessageW(hwnd, WM_DPICHANGED, WPARAM((120 << 16) | 120), LPARAM(&suggested as *const RECT as isize));
+
+            let mut actual = RECT::default();
+            GetWindowRect(hwnd, &mut actual).unwrap();
+            assert_eq!(
+                (actual.left, actual.top, actual.right, actual.bottom),
+                (suggested.left, suggested.top, suggested.right, suggested.bottom),
+                "WM_DPICHANGED 应直接采用系统建议矩形，避免 winit 回推旧屏"
+            );
+
+            // 若 winit 提前返回未调用 SetWindowPos，挂起矩形必须在返回后清除，不能影响后续移动。
+            let stale = RECT { left: 999, top: 999, right: 1400, bottom: 1400 };
+            SendMessageW(hwnd, WM_DPICHANGED, WPARAM(0), LPARAM(&stale as *const RECT as isize));
+
+            SetWindowPos(hwnd, None, 200, 220, 640, 480, SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+            GetWindowRect(hwnd, &mut actual).unwrap();
+            assert_eq!(
+                (actual.left, actual.top, actual.right - actual.left, actual.bottom - actual.top),
+                (200, 220, 640, 480)
+            );
+
+            let _ = DestroyWindow(hwnd);
+        }
+    }
 }

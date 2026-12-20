@@ -39,6 +39,8 @@ pub const CREAM: Palette = Palette { paper: [255, 243, 228], ink: [46, 32, 22], 
 pub const GLASS_LIGHT: Palette = Palette { paper: [255, 255, 255], ink: [22, 22, 26], accent: Some([10, 112, 230]), dark_alpha: 0.8, lift: 1.0, darken: 0.78, chip: 0.6, glass_chrome: false };
 /// 玻璃前景浅色调色板：保留白色轮廓，提高灰字与背景的对比度。
 pub const GLASS_LIGHT_READABLE: Palette = Palette { paper: [255, 255, 255], ink: [22, 22, 26], accent: Some([10, 112, 230]), dark_alpha: 0.8, lift: 0.45, darken: 0.78, chip: 0.6, glass_chrome: true };
+/// 嵌在浅色任务栏里：没有自己的底色，灰字压深以保证可读。
+pub const TASKBAR_LIGHT: Palette = Palette { glass_chrome: false, ..GLASS_LIGHT_READABLE };
 /// 毛玻璃·深：保持黑底白字，只把灰色文字提亮、卡片底调透，适配更通透的深色玻璃。
 pub const GLASS_DARK: Palette = Palette { paper: [0, 0, 0], ink: [255, 255, 255], accent: None, dark_alpha: 0.5, lift: 0.6, darken: 1.0, chip: 1.0, glass_chrome: false };
 
@@ -83,7 +85,7 @@ fn theme_blue(c: [f32; 3]) -> Option<bool> {
     }
 }
 
-fn light_paper(p: &Palette) -> bool {
+pub(crate) fn light_paper(p: &Palette) -> bool {
     luma([p.paper[0] as f32 / 255.0, p.paper[1] as f32 / 255.0, p.paper[2] as f32 / 255.0]) > 0.5
 }
 

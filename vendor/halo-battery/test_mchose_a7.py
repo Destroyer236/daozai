@@ -44,6 +44,23 @@ class A7ActivityGateTests(unittest.TestCase):
         self.enterContext(patch.object(mchose_a7, "time", SimpleNamespace(monotonic=lambda: self.now)))
         self.enterContext(patch.object(mchose_a7.mchose, "hid", self.hid))
 
+    def test_v7_requires_own_input_and_online_status(self):
+        self.rows = [{**CONTROL, "product_string": "MCHOSE V7 Pro"}, MOUSE]
+        for link, charge, level, expected in ((1, 1, 65, [(65, True)]), (0, 0, 65, []),
+                                               (1, 2, 100, [(100, False)]), (1, 2, 80, [])):
+            frame = bytearray(response(level, charge))
+            frame[3] = 16
+            frame[10:12] = b"\x3e\x40"
+            frame[18] = link
+            frame[21] = 0
+            frame[24] = mchose_a7.mchose._mc_xor(frame[2:24])
+            self.device.read.side_effect = lambda _, timeout: frame if timeout else []
+            provider = mchose_a7.MchoseV7Provider()
+            self.input.latest.return_value = None
+            self.assertEqual(provider.poll(), [])
+            self.input.latest.return_value = self.now
+            self.assertEqual([(s.level, s.charging) for s in provider.poll()], expected)
+
     def test_heartbeat_does_not_query_until_mouse_activity_and_idle_stays_quiet(self):
         provider = mchose_a7.MchoseA7Provider()
         provider.wake = Mock()
@@ -87,6 +104,7 @@ class A7ActivityGateTests(unittest.TestCase):
     def test_k5_ultra_and_a7_v3_pro_read_only_after_their_own_mouse_input(self):
         for product, name in (
             ("MCHOSE K5 Ultra", "迈从 K5 Ultra"),
+            ("MCHOSE A7 V3", "迈从 A7 V3"),
             ("MCHOSE A7 V3 Pro", "迈从 A7 V3 Pro"),
         ):
             with self.subTest(product=product):

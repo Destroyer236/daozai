@@ -1,4 +1,4 @@
-"""验证同 ID 接收器的准入条件与三种型号的回包。"""
+"""验证同 ID 接收器的准入条件与各型号的回包。"""
 
 from collections import deque
 from types import SimpleNamespace
@@ -67,6 +67,23 @@ class RegionalReceiversTest(unittest.TestCase):
         hid = SimpleNamespace(enumerate=lambda *_: [row], device=lambda: device)
         with patch.object(regional_receivers, "hid", hid):
             return provider().poll()
+
+    def test_p75_requires_paired_usb_id_and_ends_session(self):
+        start = report(33, bytes.fromhex("aa 10 00 00 1a"), {7: b"\x55"})
+        info = bytes.fromhex("aa 12 00 00 1a 00 00 55 aa bb b0 36 2b 30 15 01 03 01 00 02 80 01 01 15 5a 09 01 01 04 21 6c 09")
+        battery = report(33, bytes.fromhex("aa 30 00 00 18"), {7: bytes((85, 100, 1))})
+        device = FakeDevice(33, [[start], [info], [battery], []])
+        p75 = regional_receivers.P75Provider
+        self.assertEqual(self.run_poll(p75, device), [])
+        self.assertEqual(self.run_poll(p75, device, p75_report_verified=True, product_string="URX Core75 Wireless"), [])
+        self.assertEqual(device.opened, [])
+        result, = self.run_poll(p75, device, product_string="Wireless 2.4G Dongle", p75_report_verified=True)
+        self.assertEqual((result.name, result.level, result.charging_known), ("PMO P75", 100, False))
+        self.assertEqual([frame[2] for frame in device.writes], [0x10, 0x12, 0x30, 0x11])
+        for reply in (b"", info[:12] + b"\x09" + info[13:]):
+            device = FakeDevice(33, [[start], [reply], []])
+            self.assertEqual(self.run_poll(p75, device, p75_report_verified=True), [])
+            self.assertEqual([frame[2] for frame in device.writes], [0x10, 0x12, 0x11])
 
     def test_wave75_checks_pair_and_closes_session(self):
         device = FakeDevice(33, [[WAVE_START], [WAVE_BATTERY], []])

@@ -1,5 +1,3 @@
-use std::sync::OnceLock;
-
 pub(crate) struct SettingIcon {
     pub name: &'static str,
     pub label: &'static str,
@@ -45,34 +43,4 @@ pub(crate) const COLORS: &[SettingColor] = &[
 
 pub(crate) fn setting_color(name: &str) -> Option<&'static SettingColor> {
     COLORS.iter().find(|color| color.name == name)
-}
-
-pub(crate) struct TimezoneCity {
-    pub city: &'static str,
-    pub region: &'static str,
-    pub zone: &'static str,
-}
-
-pub(crate) fn timezone_cities(query: &str) -> impl Iterator<Item = &'static TimezoneCity> {
-    static CITIES: OnceLock<Vec<TimezoneCity>> = OnceLock::new();
-    let entries = CITIES.get_or_init(|| {
-        include_str!("plugin_timezone_cities.tsv")
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| {
-                let mut columns = line.split('\t');
-                Some(TimezoneCity {
-                    city: columns.next()?,
-                    region: columns.next()?,
-                    zone: columns.next()?,
-                })
-            })
-            .collect()
-    });
-    let query = query.trim().to_ascii_lowercase();
-    entries.iter().filter(move |city| {
-        city.city.contains(&query)
-            || city.region.contains(&query)
-            || city.zone.to_ascii_lowercase().contains(&query)
-    })
 }

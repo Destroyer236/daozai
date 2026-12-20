@@ -755,13 +755,13 @@ impl State {
             None
         };
 
-        let logical_key = key_from_winit_key(logical_key);
+        let active_key = active_key(logical_key, physical_key, pressed);
 
         // Helpful logging to enable when adding new key support
         log::trace!(
-            "logical {:?} -> {:?},  physical {:?} -> {:?}",
+            "logical {:?} -> active {:?},  physical {:?} -> {:?}",
             event.logical_key,
-            logical_key,
+            active_key,
             event.physical_key,
             physical_key
         );
@@ -770,7 +770,7 @@ impl State {
         // emit events as if the corresponding keys from the Latin layout were pressed. In this case, clipboard shortcuts
         // are mapped to the physical keys that normally contain C, X, V, etc.
         // See also: https://github.com/emilk/egui/issues/3653
-        if let Some(active_key) = logical_key.or(physical_key) {
+        if let Some(active_key) = active_key {
             if pressed {
                 if is_cut_command(self.egui_input.modifiers, active_key) {
                     self.egui_input.events.push(egui::Event::Cut);
@@ -1077,6 +1077,28 @@ fn translate_mouse_button(button: winit::event::MouseButton) -> Option<egui::Poi
         winit::event::MouseButton::Forward => Some(egui::PointerButton::Extra2),
         winit::event::MouseButton::Other(_) => None,
     }
+}
+
+fn active_key(
+    key: &winit::keyboard::Key,
+    physical_key: Option<egui::Key>,
+    pressed: bool,
+) -> Option<egui::Key> {
+    // 输入法已处理这次按下，不能再按物理键位触发退格等操作。松开事件仍用于清理按键状态。
+    if pressed && matches!(key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Process)) {
+        return None;
+    }
+    key_from_winit_key(key).or(physical_key)
+}
+
+#[test]
+fn ime_process_key_does_not_replay_the_physical_backspace() {
+    use winit::keyboard::{Key, NamedKey};
+    let backspace = Some(egui::Key::Backspace);
+    assert_eq!(active_key(&Key::Named(NamedKey::Process), backspace, true), None);
+    assert_eq!(active_key(&Key::Named(NamedKey::Backspace), backspace, true), backspace);
+    assert_eq!(active_key(&Key::Named(NamedKey::Process), backspace, false), backspace);
+    assert_eq!(active_key(&Key::Character("ф".into()), Some(egui::Key::A), true), Some(egui::Key::A));
 }
 
 fn key_from_winit_key(key: &winit::keyboard::Key) -> Option<egui::Key> {

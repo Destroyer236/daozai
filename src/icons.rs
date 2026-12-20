@@ -83,6 +83,12 @@ fn file_icon(path: &Path, is_dir: bool) -> Option<ColorImage> {
 }
 
 #[cfg(windows)]
+pub(crate) fn app_icon(path: &Path) -> Option<ColorImage> {
+    let (w,h,px)=thumbnail(path,64,windows::Win32::UI::Shell::SIIGBF_ICONONLY)?;
+    Some(ColorImage::from_rgba_premultiplied([w,h],&px))
+}
+
+#[cfg(windows)]
 fn thumbnail(path: &Path, size: i32, flags: windows::Win32::UI::Shell::SIIGBF) -> Option<(usize, usize, Vec<u8>)> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -141,6 +147,15 @@ fn thumbnail(path: &Path, size: i32, flags: windows::Win32::UI::Shell::SIIGBF) -
         }
         Some((w as usize, h as usize, px))
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn launcher_icon(path: &Path) -> Option<ColorImage> {
+    use windows::Win32::UI::Shell::{SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT};
+    // 保留系统大图标的透明度，交给画布缩放。
+    thumbnail(path, 96, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT)
+        .and_then(|(w, h, pixels)| preview_image(w, h, pixels))
+        .or_else(|| shell_icon(path))
 }
 
 #[cfg(windows)]
@@ -248,6 +263,20 @@ mod tests {
             assert_eq!(actual.size,expected.size,"{kind}尺寸不符");
             assert!(actual.pixels==expected.pixels,"{kind}应使用对应的系统图像");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launcher_icon_uses_high_resolution_shell_art_when_available() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        let path = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("explorer.exe");
+        let result = launcher_icon(&path);
+        if initialized { unsafe { CoUninitialize(); } }
+        let icon = result.expect("Explorer should have an icon");
+        assert_eq!(icon.size, [96, 96]);
+        assert!(icon.pixels.iter().any(|pixel| pixel.a() > 0));
+        assert!(icon.pixels.iter().any(|pixel| pixel.a() == 0));
     }
 
     #[test]

@@ -36,6 +36,53 @@ fn health_reminders_wait_without_repeating_or_advancing_timers(){
 }
 
 #[test]
+fn feedback_expanded_health_reminder_is_visible_without_stalling_other_alerts() {
+    use crate::extras::HealthReminder;
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.frame(vec![]);
+    h.app.settings.system_notify=false;
+    h.app.show_page(crate::app::WATER_PAGE);
+    h.app.toast=None;
+    h.app.alert(HealthReminder::Water.title(),"喝水",2,true);
+    h.app.alert(HealthReminder::Sit.title(),"起来走走",2,true);
+    h.frame(vec![]);
+    assert!(h.app.open);
+    assert_eq!(h.app.toast.as_ref().map(|v|v.0.as_str()),Some(HealthReminder::Water.title()));
+    assert!(h.app.health_pending[0]);
+    h.t+=9.0;h.frame(vec![]);
+    assert_eq!(h.app.toast.as_ref().map(|v|v.0.as_str()),Some(HealthReminder::Sit.title()));
+    h.t+=9.0;h.frame(vec![]);
+    assert!(h.app.notice.is_none() && h.app.toast.is_none());
+    assert_eq!(h.app.health_pending,[true,true]);
+}
+
+#[test]
+fn feedback_sound_only_is_opt_in_and_does_not_send_system_notifications() {
+    use crate::app::Cmd;
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (enabled,locked,full,title,expected) in [
+        (true,false,false,"喝水时间到了",1),
+        (true,false,false,"待办到时间了",1),
+        (true,false,false,"系统音量",0),
+        (false,false,false,"待办到时间了",0),
+        (true,true,false,"待办到时间了",0),
+        (true,false,true,"待办到时间了",0),
+    ] {
+        let mut h=H::new();h.frame(vec![]);
+        h.app.settings.system_notify=false;
+        h.app.settings.sound=true;
+        h.app.settings.notifications=enabled;
+        h.screen_locked=locked;h.fullscreen=full;
+        h.app.settings.hide_fullscreen=true;
+        h.cmds.clear();
+        h.app.alert(title,"测试",2,true);
+        for _ in 0..5 {h.frame(vec![]);}
+        assert!(!h.cmds.iter().any(|cmd|matches!(cmd,Cmd::Notify(..))));
+        assert_eq!(h.cmds.iter().filter(|cmd|matches!(cmd,Cmd::PlayReminderSound)).count(),expected);
+    }
+}
+
+#[test]
 fn release_feedback_health_alerts_fire_after_global_mute_is_lifted() {
     use crate::app::Cmd;
 

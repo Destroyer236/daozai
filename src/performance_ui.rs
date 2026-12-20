@@ -4,6 +4,7 @@
 //! 底部程序区左右两栏并排「CPU 最高」和「内存最多」，只看不点。
 //! 详情页是五个孪生版式：顶部带迷你曲线的页签条，左侧大环与三行读数，右上主视图，右下三行列表。
 //! 质感取自玻璃格：染色的暗底、霓虹描边、底边发亮，格子里的细颗粒随负载闪烁。
+use crate::settings_search_focus::{self, Target};
 use crate::{
     app::{App, PERFORMANCE_PAGE},
     paint::{alpha, mix, Card, H},
@@ -32,6 +33,7 @@ const HOT: Color32 = Color32::from_rgb(255, 128, 102);
 const KERNEL: Color32 = Color32::from_rgb(246, 138, 108);
 const COLORS: [Color32; 3] = [CPU_COLOR, GPU, RAM];
 const LETTERS: [&str; 3] = ["C", "G", "M"];
+const RING_METRICS: [Metric; 3] = [Metric::Cpu, Metric::Gpu, Metric::Ram];
 
 /// 展开页高度：总览要像一块小屏，比其它页高。
 pub(crate) const PAGE_H: f32 = 360.0;
@@ -531,15 +533,33 @@ fn program_icon_texture(ctx: &egui::Context, name: &str, image: &egui::ColorImag
 
 /// 程序图标：有系统图标就画图标，没有就画一个带首字母的小方块。
 fn program_icon(c: &Card, x: f32, y: f32, size: f32, program: &Process, color: Color32) {
-    if let Some(image) = &program.icon {
-        let texture = program_icon_texture(c.ui.ctx(), &program.name, image);
+    if let Some(image) = &program.presentation.icon {
+        let key = program.presentation.path.as_deref().unwrap_or(&program.name);
+        let texture = program_icon_texture(c.ui.ctx(), key, image);
         let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.));
         c.painter.image(texture, c.rect(x, y, size, size), uv, Color32::WHITE);
         return;
     }
     c.fill(x, y, size, size, 3., alpha(color, 0.22));
-    let letter: String = program.name.chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_default();
+    let letter: String = program.display_name().chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_default();
     c.centered_text(x + size / 2., y + size / 2., &letter, size * 0.62, W::Bold, color, H::Center);
+}
+
+fn program_name(c: &Card, (x, base): (f32, f32), width: f32, size: f32, program: &Process, id: impl std::hash::Hash) {
+    let title = program.display_name();
+    let label = c.fit(title, size, W::Regular, width);
+    c.text(x, base, &label, size, W::Regular, INK, H::Left);
+    if c.live {
+        let rect = c.rect(x - 18., base - 13., width + 18., 17.).intersect(c.painter.clip_rect());
+        c.ui.interact(rect, c.ui.id().with(("performance-program-name", id)), egui::Sense::hover())
+            .on_hover_ui(|ui| {
+                ui.label(title);
+                let executable = program.executable_name();
+                if title != executable {
+                    ui.label(executable);
+                }
+            });
+    }
 }
 
 /// 霓虹折线：宽而淡的光、中等的光、亮芯三层叠出来。
@@ -736,6 +756,10 @@ impl App {
     pub(crate) fn paint_performance_bar(&self, c: &Card, x: f32) {
         self.paint_performance_style(c, x, self.settings.performance_bar, &self.settings.performance_metric_order);
     }
+    fn custom_ring(&self, m: Metric) -> Option<usize> {
+        if self.settings.performance_rings & m.bit() == 0 { return None; }
+        RING_METRICS.iter().position(|&metric| metric == m)
+    }
     fn paint_performance_style(&self, c: &Card, x: f32, style: BarStyle, order: &[Metric]) {
         let r = &self.performance.latest;
         match style {
@@ -747,6 +771,13 @@ impl App {
                     let CustomColumn(first, second) = column;
                     if let Some(second) = second {
                         for (m, y) in [(first, 9.5), (second, 21.)] {
+                            if let Some(i) = self.custom_ring(m) {
+                                let value = metric(r, i);
+                                gauge(c, left + 6., y, 4., 1.5, value, COLORS[i], false);
+                                c.centered_text(left + 13., y, LETTERS[i], 8., W::Bold, COLORS[i], H::Left);
+                                c.centered_text(left + width - 4., y, &percent(value), 9., W::Bold, INK, H::Right);
+                                continue;
+                            }
                             let label = m.rate_label().unwrap_or_else(|| resident_metric_label(m, r));
                             let value = resident_value(m, r);
                             let value_width = width - 9. - c.text_w(label, 8., W::Semibold);
@@ -754,6 +785,11 @@ impl App {
                             c.centered_text(left + 2., y, label, 8., W::Semibold, metric_color(m), H::Left);
                             c.centered_text(left + width - 4., y, &value, size, W::Bold, INK, H::Right);
                         }
+                    } else if let Some(i) = self.custom_ring(first) {
+                        let value = metric(r, i);
+                        gauge(c, left + 10., 15., 7., 2.2, value, COLORS[i], false);
+                        c.centered_text(left + 10., 15., LETTERS[i], 7.5, W::Bold, COLORS[i], H::Center);
+                        c.centered_text(left + 21., 15., &percent(value), 11., W::Bold, INK, H::Left);
                     } else {
                         let cx = left + width / 2.;
                         let value = resident_value(first, r);
@@ -851,6 +887,11 @@ impl App {
                 for CustomColumn(first, second) in BarStyle::custom_side_rows(mask, &self.settings.performance_metric_order) {
                     if let Some(second) = second {
                         pair(c, top + 6., [first, second]);
+                    } else if let Some(i) = self.custom_ring(first) {
+                        let value = metric(&r, i);
+                        gauge(c, x, top + 6.5, 5.5, 1.6, value, COLORS[i], false);
+                        c.centered_text(x, top + 6.5, LETTERS[i], 7., W::Bold, COLORS[i], H::Center);
+                        c.centered_text(x, top + 18., &percent(value), 9., W::Bold, INK, H::Center);
                     } else {
                         let value = resident_value(first, &r).replace(' ', "");
                         let size = 10. * (30. / c.text_w(&value, 10., W::Bold)).min(1.);
@@ -1046,9 +1087,9 @@ impl App {
             (crate::tr!("CPU 最高", "Top CPU"), View::Cpu, &r.by_cpu, Box::new(|p: &Process| (p.cpu, format!("{:.1}%", p.cpu)))),
             (crate::tr!("内存最多", "Top memory"), View::Memory, &r.by_memory, Box::new(|p: &Process| (p.memory as f32, bytes(p.memory)))),
         ];
-        for (k, (title, view, list, value)) in columns.into_iter().enumerate() {
+        for (column, (title, view, list, value)) in columns.into_iter().enumerate() {
             let color = view_color(view);
-            let left = x + k as f32 * (half + 1.) + 10.;
+            let left = x + column as f32 * (half + 1.) + 10.;
             let right = left + half - 20.;
             c.circle(left + 2.5, y + 13., 2.4, color);
             c.centered_text(left + 9., y + 13., title, 9., W::Regular, MUTED, H::Left);
@@ -1069,7 +1110,7 @@ impl App {
                 let base = row_y + 13.;
                 program_icon(c, left, base - 10.5, 13., program, color);
                 let tw = c.text_w(&text, 9.5, W::Bold);
-                c.text(left + 18., base, &c.fit(&program.name, 9.5, W::Regular, right - left - 24. - tw), 9.5, W::Regular, INK, H::Left);
+                program_name(c, (left + 18., base), right - left - 24. - tw, 9.5, program, (column, i));
                 c.text(right, base, &text, 9.5, W::Bold, INK, H::Right);
             }
         }
@@ -1222,7 +1263,7 @@ impl App {
             let (amount, text) = value(program);
             let tint = mix(color, SURFACE, (i as f32 * 0.14).min(0.56));
             program_icon(c, COL_X, base - 10.5, 13., program, color);
-            c.text(COL_X + 19., base, &c.fit(&program.name, 10., W::Regular, 94.), 10., W::Regular, INK, H::Left);
+            program_name(c, (COL_X + 19., base), 94., 10., program, ("detail", i));
             let bar_x = COL_X + 118.;
             let len = (50. * amount / top).clamp(2., 50.);
             c.fill(bar_x, base - 5., 50., 3., 1.5, alpha(color, 0.12));
@@ -1394,7 +1435,7 @@ impl App {
             (ease("from", from), ease("to", to))
         });
         let note = match (hovered, focus) {
-            (Some(i), _) => format!("{} {}", programs[i].name, bytes(programs[i].memory)),
+            (Some(i), _) => format!("{} {}", programs[i].display_name(), bytes(programs[i].memory)),
             (None, _) if available_hover => crate::tr!("可用 {}", "{} available"; bytes(available)),
             (None, Some(i)) => format!("{} {}", parts[i].0, bytes(parts[i].1)),
             (None, None) => crate::tr!("可用 {}", "{} available"; bytes(available)),
@@ -1594,6 +1635,17 @@ impl App {
                 paint_metric_chip(painter, ui.visuals().dark_mode, rect, metric, on, enabled && response.hovered());
             }
         }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::tr!("圆环显示", "Show rings"));
+            for m in RING_METRICS {
+                let mut on = self.settings.performance_rings & m.bit() != 0;
+                let label = crate::tr!("{} 占用", "{} usage"; m.label());
+                if ui.add_enabled(self.settings.performance_metrics & m.bit() != 0, egui::Checkbox::new(&mut on, label)).changed() {
+                    self.settings.performance_rings ^= m.bit();
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            }
+        });
         let hint = if self.settings.performance_visible_metrics() == 0 {
             crate::tr!("勾选指标后显示在岛上。", "Select the metrics to show on the island.")
         } else {
@@ -1622,17 +1674,23 @@ impl App {
         let ctx = ui.ctx().clone();
         settings_card(ui, |ui| {
             let before = self.settings.performance_temperature;
-            let native_preview = cfg!(windows) && option_env!("DAOZAI_TEST_BUILD").is_some();
-            let hint = if native_preview {
+            let native_available = crate::performance::NATIVE_CPU_AVAILABLE;
+            let hint = if native_available {
                 crate::tr!("CPU 封装温度可通过 PawnIO 采集，也可读取已运行的 Core Temp。显卡温度取决于驱动支持。", "CPU package temperature is available through PawnIO or a running Core Temp instance. GPU temperature depends on driver support.")
             } else {
                 crate::tr!("CPU 温度需要 Core Temp 在后台运行并能显示温度。若这里显示「—」，请先在 Core Temp 里确认能读到温度，单独以管理员身份运行岛仔不会提供读数。显卡温度取决于驱动支持。", "CPU temperature requires Core Temp to be running and showing a reading. If you see a dash, first check the reading in Core Temp. Running Daozai as administrator alone does not provide a reading. GPU temperature depends on driver support.")
             };
-            setting_row(ui, crate::tr!("温度监测", "Temperature monitoring"), hint, &mut self.settings.performance_temperature);
+            settings_search_focus::row(ui, Target::Temperature, |ui| setting_row(ui, crate::tr!("温度监测", "Temperature monitoring"), hint, &mut self.settings.performance_temperature));
             #[cfg(windows)]
-            if native_preview {
+            if native_available {
                 let sampling = self.performance.latest.native_sensor_active || self.performance.latest.cpu_package_temp;
-                let power_requested = self.settings.performance_metrics & Metric::POWER_MASK != 0;
+                // 正式版的显卡功耗不依赖需要管理员权限的 CPU 采集器。
+                let probe_power = if option_env!("DAOZAI_TEST_BUILD").is_some() {
+                    Metric::POWER_MASK
+                } else {
+                    Metric::CpuPower.bit()
+                };
+                let power_requested = self.settings.performance_metrics & probe_power != 0;
                 let label = if power_requested {
                     if sampling { crate::tr!("硬件采集已启动", "Hardware monitor running") }
                     else { crate::tr!("启动硬件采集", "Start hardware monitoring") }
@@ -1642,8 +1700,10 @@ impl App {
                     crate::tr!("启动 CPU 自采集", "Start native CPU monitoring")
                 };
                 let can_start = (self.settings.performance_temperature || power_requested) && !sampling;
-                if ui.add_enabled(can_start, egui::Button::new(label)).clicked() && !crate::performance::start_cpu_probe() {
-                    self.say(crate::tr!("无法启动 CPU 采集器", "Could not start the CPU sensor reader"));
+                if ui.add_enabled(can_start, egui::Button::new(label)).clicked() {
+                    if let Err(message) = crate::performance::start_cpu_probe() {
+                        self.say(message);
+                    }
                 }
             }
             if before != self.settings.performance_temperature {
@@ -1652,7 +1712,7 @@ impl App {
         });
         settings_label(ui, crate::tr!("常驻显示", "Persistent display"));
         settings_card(ui, |ui| {
-            setting_row(ui, crate::tr!("显示在岛上", "Show on the island"), crate::tr!("点击指标可展开系统性能", "Click a metric to open Performance"), &mut self.settings.show_performance);
+            settings_search_focus::row(ui, Target::PerformanceResident, |ui| setting_row(ui, crate::tr!("显示在岛上", "Show on the island"), crate::tr!("点击指标可展开系统性能", "Click a metric to open Performance"), &mut self.settings.show_performance));
             ui.separator();
             ui.add_enabled_ui(self.settings.show_performance, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.;
@@ -1706,9 +1766,11 @@ impl App {
         settings_label(ui, crate::tr!("展开页", "Expanded page"));
         settings_card(ui, |ui| {
             let item_width = if crate::locale::is_english() { 56. } else { 44. };
-            settings_segmented(ui, &mut self.settings.performance_view, &View::ALL.map(|v| (v, v.label())), item_width);
-            crate::extras::settings_hint(ui, crate::tr!("展开时先显示的页面。总览里点卡片进入详情，标题旁的返回键回到总览；移开鼠标收起后再展开，仍停在刚才的页面，点常驻指标或切到其它页面后从这里开始。硬件未提供的读数显示为 —。", "Choose the page to open first. Click a card for details and the back button to return to Overview. Reopening after moving the pointer away keeps the last view. Missing hardware readings appear as —."));
-            crate::extras::settings_hint(ui, crate::tr!("程序排行和分区容量只在展开页打开时统计，收起后停止。", "App rankings and volume capacities update while the expanded page is open."));
+            settings_search_focus::row(ui, Target::PerformanceView, |ui| {
+                settings_segmented(ui, &mut self.settings.performance_view, &View::ALL.map(|v| (v, v.label())), item_width);
+                crate::extras::settings_hint(ui, crate::tr!("展开时先显示的页面。总览里点卡片进入详情，标题旁的返回键回到总览；移开鼠标收起后再展开，仍停在刚才的页面，点常驻指标或切到其它页面后从这里开始。硬件未提供的读数显示为 —。", "Choose the page to open first. Click a card for details and the back button to return to Overview. Reopening after moving the pointer away keeps the last view. Missing hardware readings appear as —."));
+                crate::extras::settings_hint(ui, crate::tr!("程序排行和分区容量只在展开页打开时统计，收起后停止。", "App rankings and volume capacities update while the expanded page is open."));
+            });
         });
     }
 }
@@ -1756,6 +1818,32 @@ fn paint_metric_chip(painter: &egui::Painter, dark: bool, rect: egui::Rect, metr
 mod tests {
     use super::*;
 
+    #[test]
+    fn performance_hover_shows_original_filename_without_metadata() {
+        let ctx = egui::Context::default();
+        let program = Process { name: "Tiny.EXE".into(), ..Default::default() };
+        let mut texts = Vec::new();
+        for frame in 0..12 {
+            let input = egui::RawInput {
+                time: Some(frame as f64 * 0.2),
+                events: vec![egui::Event::PointerMoved(egui::pos2(50., 46.))],
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let card = Card::new(ui, Pos2::ZERO, ui.max_rect());
+                    program_name(&card, (40., 52.), 120., 10., &program, "sample");
+                });
+            });
+            texts = output.shapes.into_iter().filter_map(|item| match item.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect();
+        }
+        assert!(texts.iter().filter(|text| text.as_str() == "Tiny").count() >= 2, "榜单和悬停都应显示短名称：{texts:?}");
+        assert!(texts.iter().any(|text| text == "Tiny.EXE"), "悬停应保留采样的文件名及后缀大小写：{texts:?}");
+    }
+
     fn draw_program_icons(ctx: &egui::Context, names: &[usize]) -> egui::FullOutput {
         let image = std::sync::Arc::new(egui::ColorImage::new([1, 1], Color32::WHITE));
         ctx.run(egui::RawInput::default(), |ctx| {
@@ -1764,7 +1852,7 @@ mod tests {
                 for name in names {
                     let process = Process {
                         name: format!("App-{name}"),
-                        icon: Some(image.clone()),
+                        presentation: crate::performance::ProcessPresentation { icon: Some(image.clone()), ..Default::default() },
                         ..Default::default()
                     };
                     program_icon(&card, 0., 0., 13., &process, INK);

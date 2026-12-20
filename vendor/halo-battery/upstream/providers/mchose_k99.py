@@ -54,6 +54,8 @@ ATTEMPTS = 3
 READ_TIMEOUT_MS = 250
 ATTEMPT_GAP = 0.15
 REFRESH = 120.0
+IDLE_LIMIT = 900.0
+FIRST_RETRY = 5.0
 
 MODELS = {"mchose k99 v3": "MCHOSE K99 V3", "mchose g75 v2": "迈从 G75 V2", "mchose g87 v2": "迈从 G87 V2"}
 KEY = "mchose_k99:3033"
@@ -108,6 +110,8 @@ class MchoseK99Provider(Provider):
         self._last: Optional[Tuple[int, bool, float]] = None
         self.activity = activity if activity is not None else KeyboardActivity()
         self.wake = None
+        self.receiver_paths = ()
+        self._retry = RETRY
         self._fresh = None
         self._tried = None
         self._paused = None
@@ -136,7 +140,7 @@ class MchoseK99Provider(Provider):
         # The query itself can wake a sleeping keyboard (and its wake report
         # can reach the desktop as input). Only poll shortly after real
         # keyboard input, as the ATK keyboard provider does.
-        self.activity.configure([e["path"] for e in infos if e.get("product_id") == PID])
+        self.activity.configure(self.receiver_paths or [e["path"] for e in infos if e.get("product_id") == PID])
         if self.wake is not None:
             self.activity.wake = self.wake
         now = time.monotonic()
@@ -152,18 +156,29 @@ class MchoseK99Provider(Provider):
         if self._paused is not False:
             log.info("MCHOSE K99 battery polling resumed after keyboard activity")
         self._paused = False
-        if self._tried is not None and 0 <= now - self._tried < RETRY:
+        if self._tried is not None and 0 <= now - self._tried < self._retry:
             self._diag.append("  last query failed; retrying later")
             return [self._idle_status(paused=False)]
+        first_attempt = self._tried is None
         self._tried = now
         got = self._read(d["path"])
+        # K99 V3 的通用集合无有效回包时，尝试同一物理接收器的 FF31。
+        if got is None and model == MODELS["mchose k99 v3"] and d["usage_page"] == PAGE:
+            alternate = [row for row in infos if row.get("product_id") == PID
+                         and (row.get("usage_page"), row.get("usage")) == (ALT_PAGE, ALT_USAGE)]
+            if len(alternate) == 1:
+                got = self._read(alternate[0]["path"])
         if got is None:
+            # 首次唤醒时接收器可能尚未就绪。仍需本键盘活动，连续失败恢复正常间隔。
+            self._retry = FIRST_RETRY if first_attempt and model == "MCHOSE K99 V3" else RETRY
+            self.activity.hold(self._retry)
             self._diag.append("  no answer (keyboard asleep or off)")
             return [self._idle_status(paused=False)]
 
         level, charging, raw = got
         self._diag.append(f"  -> {level}% charging={charging} raw={raw:02x}")
         self._last = (level, charging, time.time())
+        self._tried = None
         self._fresh = time.monotonic()
         self.activity.hold(REFRESH)
         return [self._status()]
@@ -176,6 +191,9 @@ class MchoseK99Provider(Provider):
                             ui_params={"daozai_observed": self._fresh})
 
     def _idle_status(self, paused: bool):
+        if (self._device_name == "MCHOSE K99 V3" and self._fresh is not None
+                and 0 <= time.monotonic() - self._fresh <= IDLE_LIMIT):
+            return self._status()
         if self._identity_confirmed:
             return DeviceStatus(KEY, self._device_name, source=self.name, kind="keyboard",
                                 charging_known=False, ui_params={"daozai_identity_confirmed": True})
@@ -210,7 +228,8 @@ class MchoseK99Provider(Provider):
             for attempt in range(ATTEMPTS):
                 request = wire_request()
                 try:
-                    dev.write(request)
+                    if dev.write(request) != len(request):
+                        continue
                 except (OSError, ValueError) as e:
                     self._diag.append(f"  write ({len(request)}B): {e}")
                     continue

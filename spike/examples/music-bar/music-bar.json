@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "spectrum": {
+    "style": "wave",
+    "color": "accent",
+    "bars": 7,
+    "customColor": "#3EACFA"
+  },
+  "controls": {
+    "mode": "prev_play_next",
+    "visibility": "always"
+  },
+  "spectrumStyleSetting": "spectrum_style",
+  "spectrumColorSetting": "spectrum_color",
+  "barCountSetting": "bar_count",
+  "quickControlsSetting": "quick_controls",
+  "controlsVisibilitySetting": "controls_visibility"
+}

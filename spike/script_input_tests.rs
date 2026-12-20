@@ -54,7 +54,7 @@ fn settings_accept_declared_formats_and_reject_invalid_defaults() -> Result<()> 
 
 #[test]
 fn canvas_settings_search_chinese_timezones_and_validate_list_choices() -> Result<()> {
-    use crate::plugin_setting_catalog::timezone_cities;
+    use crate::timezones::timezone_cities;
 
     let cities: Vec<_> = timezone_cities("").collect();
     assert!(cities.len() >= 300);

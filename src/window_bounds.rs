@@ -22,12 +22,12 @@ impl WindowBounds {
             self.stable = None;
             return (full, None);
         }
-        let needs_space = !contains(current, tight);
+        // 悬停计时期间就完成扩容，避免在展开动画的第一帧改变画布原点。
         if transitioning {
             self.stable = None;
-            return (if needs_space { full } else { current }, None);
+            return (full, None);
         }
-        if needs_space {
+        if !contains(current, tight) {
             self.stable = Some((tight, now));
             return (full, Some(SETTLE));
         }
@@ -83,19 +83,18 @@ mod tests {
     fn opening_and_closing_keep_the_expanded_outer_frame_through_each_transition() {
         let start = Instant::now();
         let mut bounds = WindowBounds::default();
-        assert_eq!(bounds.target(COMPACT, COMPACT, FULL, true, start), (COMPACT, None));
+        assert_eq!(bounds.target(COMPACT, COMPACT, FULL, true, start), (FULL, None), "悬停计时期间应提前扩容");
         let early = rect(275, 0, 655, 67);
         assert_eq!(bounds.target(COMPACT, early, FULL, true, start), (FULL, None));
         let opened = start + Duration::from_millis(420);
         assert_eq!(bounds.target(FULL, EXPANDED, FULL, true, opened), (FULL, None));
-        assert_eq!(bounds.target(FULL, EXPANDED, FULL, false, opened), (FULL, Some(SETTLE)));
-        assert_eq!(bounds.target(FULL, EXPANDED, FULL, false, opened + SETTLE), (EXPANDED, None));
+        assert_eq!(bounds.target(FULL, EXPANDED, FULL, true, opened + SETTLE), (FULL, None), "连续翻页间隔内也保留完整画布");
 
         let closed = opened + Duration::from_millis(700);
-        assert_eq!(bounds.target(EXPANDED, early, FULL, true, closed), (EXPANDED, None));
-        assert_eq!(bounds.target(EXPANDED, COMPACT, FULL, true, closed), (EXPANDED, None));
-        assert_eq!(bounds.target(EXPANDED, COMPACT, FULL, false, closed), (EXPANDED, Some(SETTLE)));
-        assert_eq!(bounds.target(EXPANDED, COMPACT, FULL, false, closed + SETTLE), (COMPACT, None));
+        assert_eq!(bounds.target(FULL, early, FULL, true, closed), (FULL, None));
+        assert_eq!(bounds.target(FULL, COMPACT, FULL, true, closed), (FULL, None));
+        assert_eq!(bounds.target(FULL, COMPACT, FULL, false, closed), (FULL, Some(SETTLE)));
+        assert_eq!(bounds.target(FULL, COMPACT, FULL, false, closed + SETTLE), (COMPACT, None));
     }
 
     #[test]

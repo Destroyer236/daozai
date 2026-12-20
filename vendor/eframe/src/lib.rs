@@ -490,6 +490,18 @@ pub fn root_viewport_scale() -> f32 {
     f32::from_bits(ROOT_VIEWPORT_SCALE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+#[doc(hidden)]
+#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+pub fn install_win11_dpi_change_subclass(hwnd: *mut std::ffi::c_void) {
+    native::winit_integration::install_windows_dpi_change_subclass_raw(hwnd);
+}
+
+#[doc(hidden)]
+#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+pub fn is_win11_dpi_workaround_build(major: u32, build: u32) -> bool {
+    native::winit_integration::is_windows_11_dpi_workaround_build(major, build)
+}
+
 /// 把 egui-winit 产生的主窗口输入换算到放大后的逻辑点。
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn scale_root_input(raw: &mut egui::RawInput, scale: f32) {

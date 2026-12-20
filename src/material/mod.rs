@@ -325,6 +325,10 @@ impl Runtime {
         self.options = options;
     }
 
+    pub fn needs_backdrop(&self) -> bool {
+        self.pipeline.needs_backdrop
+    }
+
     pub fn capture_ready(&self) -> bool {
         self.capture_ready
     }
@@ -392,11 +396,12 @@ impl Runtime {
         }
         let started = Instant::now();
         let was_ready = self.ready;
-        if window.ensure_material_capture_exclusion()? {
+        let needs_backdrop = self.needs_backdrop();
+        if needs_backdrop && window.ensure_material_capture_exclusion()? {
             // 原生样式恢复后，旧的抓屏会话可能含有岛体画面。
             self.clear_backdrop();
         }
-        self.capture_ready = true;
+        self.capture_ready = needs_backdrop;
         let ppp = ctx.pixels_per_point();
         let Some((geometry, viewport)) =
             Geometry::for_window(hwnd, layer.body, layer.capture, ppp)?
@@ -449,7 +454,10 @@ impl Runtime {
             Some(at) => started >= at,
             None => self.screen != Some(geometry.screen) || self.cadence.remaining(started, interval).is_zero(),
         };
-        let plate = if sample_due {
+        let plate = if !needs_backdrop {
+            self.cadence.last_sample = Some(started);
+            None
+        } else if sample_due {
             self.cadence.last_sample = Some(started);
             self.screen = Some(geometry.screen);
             backdrop.capture(geometry).map_err(str::to_owned)?
@@ -459,7 +467,7 @@ impl Runtime {
 
         let mut light_changing = false;
         let has_plate = plate.is_some();
-        let shape = if has_plate || self.options.builtin_lens {
+        let shape = if !needs_backdrop || has_plate || self.options.builtin_lens {
             let mut frame = Frame::default();
             let [x, y, w, h] = [
                 geometry.screen.x,
@@ -500,7 +508,7 @@ impl Runtime {
             for (dest, source) in frame.params.iter_mut().flatten().zip(self.options.params) {
                 *dest = source;
             }
-            if !has_plate {
+            if self.options.builtin_lens && !has_plate {
                 frame.params[0][1] = 1.0;
             }
             Some(self.pipeline.callback(viewport, frame, plate, layer.dock)?)
@@ -509,7 +517,7 @@ impl Runtime {
             None
         };
 
-        self.ready = has_plate;
+        self.ready = !needs_backdrop || has_plate;
         if let Some(shape) = shape {
             if self.budget.exceeded(started.elapsed()) {
                 return Err("材质通道连续 120 帧超过 4 ms".into());

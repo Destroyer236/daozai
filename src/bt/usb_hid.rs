@@ -64,6 +64,17 @@ pub(super) fn collections(instance: &str) -> Vec<Collection> {
     collections
 }
 
+/// 仅从系统硬件属性读取接口号和用途，不打开设备或读取输入。
+pub(super) fn interface_usages(instance: &str) -> Vec<(Option<u8>, u16, u16)> {
+    let mut usages = Vec::new();
+    visit_hid_nodes(instance, |node, _, interface| {
+        usages.extend(hardware_usages(node).into_iter().map(|(page, usage)| (interface, page, usage)));
+    });
+    usages.sort_unstable();
+    usages.dedup();
+    usages
+}
+
 pub(super) fn receiver_kind(instance: &str) -> Option<DeviceKind> {
     let mut usages = Vec::new();
     visit_hid_nodes(instance, |node, _, _| usages.extend(hardware_usages(node)));

@@ -1,4 +1,4 @@
-"""仅从已匹配的 Sony INZONE H9 接收器读取电量。"""
+"""通过已匹配的 Sony INZONE 和 ATK 耳机串口读取电量。"""
 
 from __future__ import annotations
 
@@ -155,26 +155,28 @@ class _WindowsSerial:
         finally:
             winreg.CloseKey(key.value)
 
-    def port_for(self, instance):
+    def port_for(self, instance, interface=None):
         expected = instance.casefold()
         matching = {}
         for path in self._present_interfaces():
             node = self._node_for(path)
             if node is None or self._usb_instance(node) != expected:
                 continue
+            if interface is not None and not interface.fullmatch(self._device_id(node) or ""):
+                continue
             if _COM_NAME.fullmatch(self._port_name(path, node) or ""):
                 matching[path.casefold()] = path
         return next(iter(matching.values())) if len(matching) == 1 else None
 
     @contextmanager
-    def open(self, path):
+    def open(self, path, baud=115200):
         # 使用设备接口路径打开已验证的端点，避免 COM 名称碰撞或重用了同一序号。
         handle = self.file.CreateFileW(path, 0xC0000000, 0, None, 3, 0x80, None)
         if handle is None or handle == _INVALID_HANDLE:
             raise ctypes.WinError(ctypes.get_last_error())
         try:
             port = _SerialPort(self.file, handle)
-            port.configure()
+            port.configure(baud)
             yield port
         finally:
             self.file.CloseHandle(handle)
@@ -184,11 +186,11 @@ class _SerialPort:
     def __init__(self, file, handle):
         self.file, self.handle = file, handle
 
-    def configure(self):
+    def configure(self, baud):
         dcb = _Dcb(length=ctypes.sizeof(_Dcb))
         if not self.file.GetCommState(self.handle, ctypes.byref(dcb)):
             raise ctypes.WinError(ctypes.get_last_error())
-        dcb.baud, dcb.byte_size, dcb.parity, dcb.stop_bits = 115200, 8, 0, 0
+        dcb.baud, dcb.byte_size, dcb.parity, dcb.stop_bits = baud, 8, 0, 0
         dcb.xon, dcb.xoff = b"\x11", b"\x13"
         # 二进制模式，DTR 和 RTS 保持启用，不启用流控。
         dcb.flags = 1 | (1 << 4) | (1 << 12)
@@ -260,3 +262,50 @@ class SonySerialProvider:
             return []
         return [DeviceStatus(KEYS[self.receiver.pid], NAME, frame[12], frame[11] == 1, True,
                              self.name, kind="headset")]
+
+
+class AtkN9SerialProvider:
+    """N9 Ultra 的 MI_05 串口。协议依据 myfinder-device-battery 的 atk_n9_serial。"""
+
+    name = "atk_n9_serial"
+    target = (0x373B, 0x1204)
+    interface = re.compile(r"USB\\VID_373B&PID_1204(?:&REV_[0-9A-F]{4})?&MI_05\\[^\\\s]+", re.I)
+
+    def __init__(self, receiver, *, windows=None):
+        self.receiver, self.windows = receiver, windows
+
+    @staticmethod
+    def _query(port, command):
+        port.write(bytes((2, 0, command)).ljust(64, b"\0"))
+        deadline = time.monotonic() + 0.5
+        frame = bytearray()
+        while time.monotonic() < deadline:
+            frame.extend(port.read(64 - len(frame)))
+            if len(frame) == 64:
+                if frame[:4] == bytes((4, 0, command, 0)):
+                    return frame[4]
+                frame.clear()
+
+    def poll(self):
+        instance = self.receiver.instance
+        match = USB_INSTANCE.fullmatch(instance)
+        if ((self.receiver.vid, self.receiver.pid) != self.target or not match
+                or tuple(int(v, 16) for v in match.groups()) != self.target):
+            return []
+        try:
+            if self.windows is None:
+                self.windows = _WindowsSerial()
+            path = self.windows.port_for(instance, self.interface)
+            if not path:
+                return []
+            with self.windows.open(path, baud=9600) as port:
+                port.purge()
+                if self._query(port, 4) != 1:
+                    return []
+                value = self._query(port, 3)
+        except OSError:
+            return []
+        if value is None or not 1 <= (value & 127) <= 100:
+            return []
+        return [DeviceStatus("373b:1204", "ATK N9 Ultra", value & 127, False,
+                             source=self.name, kind="headset", charging_known=False)]

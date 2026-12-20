@@ -220,6 +220,8 @@ class ScopedProvider:
                 provider = self.factory(receiver) if self.target is not None else self.factory()
                 if self.wake is not None:
                     provider.wake = self.wake
+                    # 同一物理接收器的按键接口可能无法读取描述符，仍可核对输入来源。
+                    provider.receiver_paths = scope.paths
                 self.instances[root] = scope, provider
             _, provider = self.instances[root]
             with self.gate.scope(scope):
@@ -231,7 +233,7 @@ class ScopedProvider:
             for status in eligible[:limit]:
                 key = hashlib.sha256(f"{self.name}\0{root}\0{status.key}".encode("utf-8")).hexdigest()
                 # JBL 的 upstream online 状态只在本次消费到新电量报告时为真。
-                if self.wake is not None:
+                if self.wake is not None or AUXILIARY_FIELDS[2] in status.ui_params:
                     # 活动触发的结果可能到下一次宿主轮询才被消费，沿用实际收到时刻。
                     at = status.ui_params.get(AUXILIARY_FIELDS[2])
                 elif self.target is not None:
@@ -260,6 +262,8 @@ class ScopedProvider:
             if close is not None:
                 close()
             return
+        for session in getattr(provider, "_v3", {}).values():
+            session.close()
         for reader in getattr(provider, "_readers", {}).values():
             reader.stop()
         activity = getattr(provider, "activity", None)
@@ -392,11 +396,12 @@ def main():
         hid = sys.modules["hid"] = ModuleType("hid")
         from providers import hidlist
         from provider_registry import PROVIDERS
-        from sony_serial import SonySerialProvider
+        from sony_serial import AtkN9SerialProvider, SonySerialProvider
         from dji_winusb import DjiWinUsbProvider
+        from misiom import ScorpioProvider
 
         transport = TransportRuntime()
-        direct = (SonySerialProvider, DjiWinUsbProvider)
+        direct = (SonySerialProvider, DjiWinUsbProvider, AtkN9SerialProvider, ScorpioProvider)
         gate = Gateway(transport, WindowsHid(hidlist.interface_paths), (p.target for p in direct))
         gate.install(hid)
         hidlist.interface_paths = gate.paths

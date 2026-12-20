@@ -1,5 +1,7 @@
 //! 蓝牙设备连接与多来源电量监控。
 mod state;
+#[cfg(feature="sdk-js")]
+pub(crate) mod plugin;
 pub use state::{AirPodsBattery,Device,DeviceKind,BatterySource,BatteryReading,FRESH_FOR};
 
 mod bas;
@@ -10,6 +12,8 @@ pub mod compat;
 mod windows;
 #[cfg(windows)]
 mod receivers;
+#[cfg(windows)]
+pub(crate) use receivers::Candidate;
 #[cfg(windows)]
 pub(crate) mod halo_component;
 #[cfg(windows)]
@@ -95,11 +99,21 @@ fn device_kind(name: &str, classic: bool, class: Option<u32>) -> DeviceKind {
         }
     }
     if any(&["headphone", "headset", "耳机"]) { return Headphones; }
-    // 手机互联端点可能没有蓝牙类别，例如 Windows 只上报「Xiaomi 15」。
+    // 手机互联端点可能没有蓝牙类别，例如 Windows 只上报「Xiaomi 15」或「一加 Ace 6T」。
     let xiaomi_phone = matches!(words.as_slice(),
         ["xiaomi" | "小米", model] | ["xiaomi" | "小米", model, "pro" | "ultra" | "lite"]
             if model.len() == 2 && model.bytes().all(|byte| byte.is_ascii_digit()));
-    if xiaomi_phone || name.contains("iphone") || name.contains("手机") || word("smartphone") {
+    let oneplus_phone = name.strip_prefix("一加").or_else(|| name.strip_prefix("oneplus")).is_some_and(|tail| {
+        // 互联端点可能省略品牌、Ace 和型号之间的空格。只接受完整机型，避免吞掉同品牌配件。
+        let tail = tail.trim_start_matches([' ', '-', '_']);
+        let model = tail.strip_prefix("ace").unwrap_or(tail);
+        let mut parts = model.split([' ', '-', '_']).filter(|s| !s.is_empty());
+        let Some(number) = parts.next() else { return false };
+        let digits = number.strip_suffix(['t', 'r', 's', 'v']).unwrap_or(number);
+        matches!(digits.len(), 1..=2) && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && matches!(parts.next(), None | Some("pro" | "ultra" | "turbo")) && parts.next().is_none()
+    });
+    if xiaomi_phone || oneplus_phone || name.contains("iphone") || name.contains("手机") || word("smartphone") {
         Phone
     } else {
         Other
@@ -162,11 +176,23 @@ mod tests {
 
     #[test]
     fn identifies_phones_without_misclassifying_peripherals_from_the_same_brand() {
-        for name in ["Xiaomi 15", "Xiaomi 15 Ultra", "小米 15", "我的iPhone", "我的手机"] {
+        for name in [
+            "Xiaomi 15", "Xiaomi 15 Ultra", "小米 15",
+            "一加 Ace 6T", "一加Ace 6T", "一加 Ace6T", "一加Ace6T", "一加 Ace 5 Pro", "一加 13",
+            "OnePlus Ace 6T", "OnePlus Ace6T", "OnePlusAce6T", "OnePlus 13R",
+            "我的iPhone", "我的手机",
+        ] {
             assert_eq!(device_kind(name, false, None), DeviceKind::Phone, "{name}");
         }
         assert_eq!(device_kind("Xiaomi Buds 5", false, None), DeviceKind::Earbuds);
         assert_eq!(device_kind("Xiaomi Wireless Mouse", false, None), DeviceKind::Mouse);
+        assert_eq!(device_kind("OnePlus Buds Pro 3", false, None), DeviceKind::Earbuds);
+        assert_eq!(device_kind("OnePlus Watch 2", false, None), DeviceKind::Watch);
+        assert_eq!(device_kind("一加平板 Pro", false, None), DeviceKind::Tablet);
+        assert_eq!(device_kind("OnePlus Pad 2", false, None), DeviceKind::Other);
+        assert_eq!(device_kind("OnePlus Stylo 2", false, None), DeviceKind::Other);
+        assert_eq!(device_kind("一加13 Pad", false, None), DeviceKind::Other);
+        assert_eq!(device_kind("OnePlus Ace 6T Audio", false, None), DeviceKind::Other);
         assert_eq!(device_kind("已改名的鼠标", true, Some(2 << 8)), DeviceKind::Phone);
         assert_eq!(device_kind("已改名的键盘", false, Some(1 << 6)), DeviceKind::Phone);
     }

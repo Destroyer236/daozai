@@ -48,6 +48,7 @@ pub(super) struct Pipeline {
     layout: wgpu::BindGroupLayout,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    pub(super) needs_backdrop: bool,
     backdrop: Option<BackdropTexture>,
 }
 
@@ -60,7 +61,7 @@ struct BackdropTexture {
 impl Pipeline {
     pub(super) fn new(state: &egui_wgpu::RenderState, shader: &str) -> Result<Self, String> {
         let source = format!("{PRELUDE}\n{shader}");
-        validate_shader(&source)?;
+        let (_, needs_backdrop) = validate_shader(&source)?;
         let device = &state.device;
         with_error_scopes(device, || {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -156,6 +157,7 @@ impl Pipeline {
                 layout,
                 uniform,
                 sampler,
+                needs_backdrop,
                 backdrop: None,
             }
         })
@@ -289,7 +291,7 @@ pub(crate) fn validate_plugin_shader(shader: &str) -> Result<(), String> {
     validate_shader(&format!("{PRELUDE}\n{shader}")).map(|_| ())
 }
 
-fn validate_shader(source: &str) -> Result<wgpu::naga::Module, String> {
+fn validate_shader(source: &str) -> Result<(wgpu::naga::Module, bool), String> {
     use wgpu::naga::{front::wgsl, valid};
 
     let module = wgsl::parse_str(source).map_err(|error| error.emit_to_string(source))?;
@@ -308,10 +310,15 @@ fn validate_shader(source: &str) -> Result<wgpu::naga::Module, String> {
             }
         }
     }
-    valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+    let info = valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
         .validate(&module)
         .map_err(|error| error.emit_to_string(source))?;
-    Ok(module)
+    // 只考虑入口真正使用的桌面纹理，公共前导代码始终包含采样函数。
+    let needs_backdrop = module.global_variables.iter().any(|(handle, var)| {
+        var.binding.as_ref().is_some_and(|b| b.group == 0 && b.binding == 1)
+            && (0..module.entry_points.len()).any(|i| !info.get_entry_point(i)[handle].is_empty())
+    });
+    Ok((module, needs_backdrop))
 }
 
 fn with_error_scopes<T>(device: &wgpu::Device, op: impl FnOnce() -> T) -> Result<T, String> {
@@ -374,8 +381,18 @@ mod tests {
     }
 
     #[test]
+    fn backdrop_capture_follows_actual_shader_usage() {
+        let flat = "fn material(i: MaterialIn) -> vec4<f32> { return vec4<f32>(i.uv, 0.0, 1.0); }";
+        let unused = "fn unused() -> vec3<f32> { return sample_backdrop(vec2<f32>(0.0)); }";
+        assert!(!validate_shader(&format!("{PRELUDE}\n{flat}\n{unused}")).unwrap().1);
+        for shader in [DEBUG_SHADER, LIQUID_GLASS_SHADER, super::super::GLASS_LENS_SHADER] {
+            assert!(validate_shader(&format!("{PRELUDE}\n{shader}")).unwrap().1);
+        }
+    }
+
+    #[test]
     fn debug_shader_validates_and_matches_rust_frame_layout() {
-        let module = validate_shader(&format!("{PRELUDE}\n{DEBUG_SHADER}")).unwrap();
+        let (module, _) = validate_shader(&format!("{PRELUDE}\n{DEBUG_SHADER}")).unwrap();
         let frame_type = module
             .types
             .iter()

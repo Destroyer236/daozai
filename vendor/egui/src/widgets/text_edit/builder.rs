@@ -89,6 +89,7 @@ pub struct TextEdit<'t> {
     char_limit: usize,
     return_key: Option<KeyboardShortcut>,
     background_color: Option<Color32>,
+    cursor_height: Option<f32>,
 }
 
 impl WidgetWithState for TextEdit<'_> {
@@ -148,6 +149,7 @@ impl<'t> TextEdit<'t> {
             char_limit: usize::MAX,
             return_key: Some(KeyboardShortcut::new(Modifiers::NONE, Key::Enter)),
             background_color: None,
+            cursor_height: None,
         }
     }
 
@@ -239,6 +241,12 @@ impl<'t> TextEdit<'t> {
     #[inline]
     pub fn text_color(mut self, text_color: Color32) -> Self {
         self.text_color = Some(text_color);
+        self
+    }
+
+    /// 只调整光标绘制高度，保留文本布局和输入法定位。
+    pub fn cursor_height(mut self, height: f32) -> Self {
+        self.cursor_height = Some(height);
         self
     }
 
@@ -494,6 +502,7 @@ impl TextEdit<'_> {
             min_size,
             align,
             clip_text,
+            cursor_height,
             char_limit,
             return_key,
             background_color: _,
@@ -767,10 +776,13 @@ impl TextEdit<'_> {
                         // * Don't repaint the ui because of a blinking cursor in an app that is not in focus
                         let viewport_has_focus = ui.ctx().input(|i| i.focused);
                         if viewport_has_focus {
+                            let painted_cursor = cursor_height.map_or(primary_cursor_rect, |height| {
+                                Rect::from_center_size(primary_cursor_rect.center(), vec2(primary_cursor_rect.width(), height))
+                            });
                             text_selection::visuals::paint_text_cursor(
                                 ui,
                                 &painter,
-                                primary_cursor_rect,
+                                painted_cursor,
                                 now - state.last_interaction_time,
                             );
                         }

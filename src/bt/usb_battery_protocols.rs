@@ -29,13 +29,30 @@ const HIDPP_REQUEST_TIMEOUT: Duration = Duration::from_millis(140);
 // 0 保留给设备事件，3–6 避开 G HUB 和 HaloBattery 已知的软件 ID。
 static HIDPP_SOFTWARE_ID_SEQUENCE: AtomicU8 = AtomicU8::new(0);
 
-pub(super) fn read(instance: &str, protocol: BatteryProtocol) -> Option<(u8, Option<bool>)> {
+#[derive(Default)]
+pub(super) struct NativeRead {
+    pub(super) battery: Option<(u8, Option<bool>)>,
+    pub(super) device_name: Option<&'static str>,
+}
+
+pub(super) fn read(instance: &str, protocol: BatteryProtocol) -> NativeRead {
+    if protocol == BatteryProtocol::InphicOm6239 {
+        return inphic::read_om6239(instance);
+    }
+    NativeRead {
+        battery: read_battery(instance, protocol),
+        device_name: None,
+    }
+}
+
+fn read_battery(instance: &str, protocol: BatteryProtocol) -> Option<(u8, Option<bool>)> {
     match protocol {
         BatteryProtocol::CompX => {
             read_vendor_collection(instance, 0xff02, COMPX_REPORT_LEN, read_compx)
         }
         BatteryProtocol::CompXKeyboard => compx_keyboard::read(instance),
         BatteryProtocol::InphicIn10 => inphic::read_in10(instance),
+        BatteryProtocol::InphicOm6239 => None,
         BatteryProtocol::LogitechHidpp20 => {
             read_vendor_collection(instance, 0xff00, HIDPP_REPORT_LEN, read_hidpp)
         }

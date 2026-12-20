@@ -8,6 +8,7 @@ from ctypes import wintypes
 
 from halo.hid_transport import MetadataApi, _HIDP_CAPS
 from halo.native_io import WindowsApi
+from receiver_status import verified_channel
 from providers.rapoo_models import PASSIVE_VT, RAPOO_VID
 
 
@@ -17,6 +18,7 @@ INTERFACE = re.compile(r"&mi_([0-9a-f]{2})(?:&|#)", re.IGNORECASE)
 HIDP_STATUS_SUCCESS = 0x00110000
 V87_PRODUCTS = {"vxe v87", "vxe v87 rgb", "vxe v87 2.4g dongle", "vgn v87", "vgn v87 2.4g dongle"}
 MCHOSE_MOUSE_1018_NAMES = {
+    "mchose a7 v3": "迈从 A7 V3",
     "mchose a7 v3 ultra+": "迈从 A7 V3 Ultra+",
     "mchose a7 v3 pro": "迈从 A7 V3 Pro",
     "mchose k5 ultra": "迈从 K5 Ultra",
@@ -164,12 +166,13 @@ class WindowsHid:
                         strings[key] = None
                 match = INTERFACE.search(path)
                 interface = int(match[1], 16) if match else -1
-                # 两种接收器均由键鼠共用，核对鼠标产品串后才启用活动触发查询。
+                # 这些接收器编号可由键鼠共用，核对鼠标产品串后才启用活动触发查询。
                 product = (strings["product_string"] or "").strip().casefold()
                 mc_report_verified = (
                     attributes.vendor == 0x3837
                     and ((attributes.product == 0x1018 and product in MCHOSE_MOUSE_1018_NAMES)
-                         or (attributes.product == 0x1014 and product == "mchose a7 v3 ultra+"))
+                         or (attributes.product == 0x1014 and product == "mchose a7 v3 ultra+")
+                         or (attributes.product == 0x101D and product == "mchose v7 pro"))
                     and (interface, caps.UsagePage, caps.Usage) == (2, 0xFF01, 0x0001)
                     and (caps.InputReportByteLength, caps.OutputReportByteLength) == (64, 64)
                     and _report_pair_verified(dll, preparsed, 0x4D, 64)
@@ -195,6 +198,10 @@ class WindowsHid:
                 vid_pid = attributes.vendor, attributes.product
                 usage = caps.UsagePage, caps.Usage
                 io_lengths = caps.InputReportByteLength, caps.OutputReportByteLength
+                status_channel_verified = verified_channel(
+                    vid_pid, usage, interface, product, (*io_lengths, caps.FeatureReportByteLength),
+                    lambda kind, number, size: _report_verified(dll, preparsed, kind, number, size),
+                )
                 em905_report_verified = vid_pid == (0x25A7, 0xFA93) and (
                     usage == (0xFF02, 2) and caps.FeatureReportByteLength == 17 and _report_verified(dll, preparsed, 2, 8, 17)
                     or usage == (0xFF01, 0) and caps.InputReportByteLength == 17 and _report_verified(dll, preparsed, 0, 9, 17)
@@ -303,7 +310,9 @@ class WindowsHid:
                 eweadn_103d_verified = (vid_pid == (0x372E, 0x103D) and usage == (0xFF00, 1)
                     and feature_len == 64 and _report_verified(dll, preparsed, 2, 3, 64))
                 vgn_falcon3_verified = (vid_pid == (0x391D, 0x1A2A) and usage == (0xFFA0, 2)
-                    and io_lengths == (33, 33) and _report_pair_verified(dll, preparsed, 0xA0, 33))
+                    and ((io_lengths == (33, 33) and _report_pair_verified(dll, preparsed, 0xA0, 33))
+                         or (interface == 0 and io_lengths == (64, 64)
+                             and _report_pair_verified(dll, preparsed, 0xA1, 64, output_id=0xA0))))
                 hecate_g5_max_verified = (vid_pid == (0x35BB, 0xA00B) and usage == (0xFF02, 2)
                     and 8 <= in_len <= 512 and 5 <= out_len <= 512
                     and _report_verified(dll, preparsed, 0, 0xD0, in_len)
@@ -339,6 +348,11 @@ class WindowsHid:
                     and (strings["product_string"] or "").strip().casefold() == "mchose k7 ultra"
                     and feature_len in (21, 65) and _report_verified(dll, preparsed, 2, 0x11, feature_len)
                 )
+                aj159_nl_report_verified = (
+                    vid_pid == (0x7768, 0x6426) and interface == 1 and usage == (0xFFB2, 1)
+                    and io_lengths == (64, 64) and feature_len == 0
+                    and _report_pair_verified(dll, preparsed, 6, 64)
+                )
                 inphic_in9_report_verified = (
                     vid_pid == (0x7768, 0x642C) and interface == 1 and usage == (0xFFB2, 1)
                     and in_len == 64 and _report_verified(dll, preparsed, 0, 6, 64)
@@ -371,6 +385,15 @@ class WindowsHid:
                     vid_pid == (0x373B, 0x12E9) and usage in ((0xFF02, 2), (0xFF04, 2))
                     and io_lengths == (17, 17) and _report_pair_verified(dll, preparsed, 0x08, 17)
                 )
+                gladius_iv_verified = (
+                    vid_pid == (0x0B05, 0x1DBF) and interface == 3 and "&col03#" in path.casefold()
+                    and product == "rog gladius iv ace" and usage == (0xFF01, 1)
+                    and io_lengths == (64, 64) and _report_pair_verified(dll, preparsed, 3, 64)
+                )
+                p75_report_verified = (
+                    vid_pid == (0x36B0, 0x3002) and interface == 1 and usage == (0xFF60, 0x61)
+                    and io_lengths == (33, 33) and _report_pair_verified(dll, preparsed, 0, 33)
+                )
                 mchose_g98_report_verified = (
                     vid_pid == (0x41E4, 0x2004) and usage == (0xFF02, 2)
                     and io_lengths == (20, 20) and _report_pair_verified(dll, preparsed, 0x13, 20)
@@ -386,6 +409,9 @@ class WindowsHid:
                 "usage_page": caps.UsagePage,
                 "usage": caps.Usage,
                 "bus_type": 1,
+                "status_channel_verified": status_channel_verified,
+                "gladius_iv_verified": gladius_iv_verified,
+                "p75_report_verified": p75_report_verified,
                 "mc_report_verified": mc_report_verified,
                 "mchose_g98_report_verified": mchose_g98_report_verified,
                 "nuphy_wh80_verified": nuphy_wh80_verified,
@@ -430,6 +456,7 @@ class WindowsHid:
                 "hyperx_stinger_core_report_verified": hyperx_stinger_core_report_verified,
                 "vgn_s99_report_verified": vgn_s99_report_verified,
                 "mchose_k7_ultra_report_verified": mchose_k7_ultra_report_verified,
+                "aj159_nl_report_verified": aj159_nl_report_verified,
                 "inphic_in9_report_verified": inphic_in9_report_verified,
                 "aula_f87_pro_v2d_report_verified": aula_f87_pro_v2d_report_verified,
                 "hecate_g4m_pro_report_verified": hecate_g4m_pro_report_verified,

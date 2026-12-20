@@ -193,6 +193,21 @@ impl Layout {
             cursor+=right-left+12.0;
         }
     }
+    /// 放不下时从排在最后的组件开始收起，其余组件最多缩到 `min_scale`。`keep` 里的不收，至少留一个。
+    pub(crate) fn fit(&mut self,limit:f32,min_scale:f32,keep:&[usize]) {
+        while self.width*min_scale>limit {
+            let shown:Vec<_>=self.x.iter().enumerate().filter_map(|(slot,x)|x.map(|x|(slot,x))).collect();
+            if shown.len()<2 {return;}
+            let Some(&(slot,center))=shown.iter().filter(|(slot,_)|!keep.contains(slot)).max_by(|a,b|a.1.total_cmp(&b.1)) else {return;};
+            let (left,right)=(center-self.widths[slot]/2.0,center+self.widths[slot]/2.0);
+            let before=shown.iter().filter(|(_,x)|*x<center).map(|&(i,x)|x+self.widths[i]/2.0).fold(f32::NEG_INFINITY,f32::max);
+            let after=shown.iter().filter(|(_,x)|*x>center).map(|&(i,x)|x-self.widths[i]/2.0).fold(f32::INFINITY,f32::min);
+            let removed=right-left+if before.is_finite() {left-before}else{after-right};
+            self.x[slot]=None;
+            for x in self.x.iter_mut().flatten() {*x+=if *x>center {-removed/2.0}else{removed/2.0};}
+            self.width=(self.width-removed).max(96.0);
+        }
+    }
     /// 圆环换边经过时钟时，暂时淡出时钟，避免移动中相互遮挡。
     pub fn clearance(&self,slot:usize)->f32 {
         let Some(x)=self.x[slot] else{return 0.0;};
@@ -285,6 +300,28 @@ mod tests {
         }
     }
     use super::*;
+    #[test]
+    fn narrow_slots_drop_items_from_the_tail_without_overlap(){
+        for limit in [420.0,300.0,200.0,120.0,60.0] {
+            let mut layout=Layout::new(true,4,true,true,false,true,true);
+            layout.add_performance(150.0);
+            layout.reorder(&DEFAULT_ORDER);
+            let before=layout.clone();
+            layout.fit(limit,0.85,&[BELL,PET]);
+            assert!(layout.x[PET].is_some() && layout.width<=before.width);
+            assert!(layout.width*0.85<=limit || layout.x.iter().flatten().count()<=2,"{limit}：{}",layout.width);
+            // 留下的是排在前面的组件，相邻间距不变，整排仍然居中。
+            let kept:Vec<_>=before.x.iter().enumerate().filter(|(i,_)|*i!=PET).filter_map(|(i,x)|x.map(|x|(x,layout.x[i].is_some()))).collect();
+            let first_dropped=kept.iter().filter(|(_,on)|!on).map(|(x,_)|*x).fold(f32::INFINITY,f32::min);
+            assert!(kept.iter().all(|(x,on)|*on==(*x<first_dropped)));
+            let mut boxes:Vec<_>=layout.x.iter().enumerate().filter_map(|(i,x)|x.map(|x|(x-layout.widths[i]/2.0,x+layout.widths[i]/2.0))).collect();
+            boxes.sort_by(|a,b|a.0.total_cmp(&b.0));
+            assert!(boxes.windows(2).all(|pair|pair[1].0-pair[0].1>=6.9));
+            assert!((boxes[0].0+boxes.last().unwrap().1).abs()<0.5,"{limit}：{boxes:?}");
+        }
+        let mut wide=Layout::new(true,2,false,false,false,false,true);let before=wide.x.clone();
+        wide.fit(600.0,0.85,&[]);assert_eq!(wide.x,before,"放得下时不变");
+    }
     #[test]
     fn date_group_resizes_clock_slot_without_overlapping_other_items(){
         for width in [31.0,105.0,162.0]{

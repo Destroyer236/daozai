@@ -8,6 +8,8 @@ mod hit;
 mod motion;
 #[path = "plugin_canvas_pet.rs"]
 mod pet;
+#[path = "plugin_canvas_reorder.rs"]
+mod reorder;
 
 pub(crate) use motion::{draw_live, draw_live_with_pet, LiveOptions, LiveResult};
 

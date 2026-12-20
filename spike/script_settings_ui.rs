@@ -1,12 +1,16 @@
 use super::{egui, plugin_accent, plugin_switch, settings_control_row, settings_hint, Field, Values};
 use crate::{
     extras::{settings_segmented, time_stepper, SETTINGS_LABEL_W},
-    plugin_setting_catalog::{setting_color, timezone_cities, TimezoneCity, COLORS, ICONS},
+    plugin_setting_catalog::{setting_color, COLORS, ICONS},
+    timezones::{timezone_name, timezone_search},
 };
 use chrono::{Datelike, Local, Months, NaiveDate, Timelike};
 
 pub(super) fn field_row(ui: &mut egui::Ui, plugin: &str, field: &Field, value: &mut String) -> bool {
-    ui.push_id(&field.key, |ui| {
+    let problem = super::super::script_settings::invalid_reason(field, value);
+    let scroll_id = egui::Id::new(("plugin-setting-scroll", plugin, field.key.as_str()));
+    let scroll = ui.data_mut(|data| data.remove_temp::<bool>(scroll_id)).unwrap_or_default();
+    let result = ui.push_id(&field.key, |ui| {
         if field.kind == "list" {
             list_field(ui, plugin, field, value)
         } else {
@@ -30,7 +34,17 @@ pub(super) fn field_row(ui: &mut egui::Ui, plugin: &str, field: &Field, value: &
             }
             submit
         }
-    }).inner
+    });
+    if scroll {
+        result.response.scroll_to_me(Some(egui::Align::Center));
+        ui.ctx().request_repaint();
+    }
+    if let Some(problem) = problem {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(ui.visuals().error_fg_color, format!("⚠ {problem}"));
+        });
+    }
+    result.inner
 }
 
 fn field_label<'a>(plugin: &str, field: &'a Field) -> &'a str {
@@ -311,41 +325,6 @@ fn timezone_picker(ui: &mut egui::Ui, key: &str, value: &mut String) {
         });
 }
 
-fn timezone_name(zone: &str) -> Option<&'static str> {
-    timezone_cities("").find(|city| city.zone.eq_ignore_ascii_case(zone)).map(|city| city.city)
-}
-
-fn timezone_search(ui: &mut egui::Ui, id: egui::Id, selected: &str) -> Option<&'static TimezoneCity> {
-    let initial = ui.data(|data| data.get_temp::<String>(id));
-    let first = initial.is_none();
-    let mut query = initial.unwrap_or_default();
-    let screen = ui.ctx().screen_rect();
-    let search = ui.add(egui::TextEdit::singleline(&mut query)
-        .hint_text("搜索城市、国家或时区")
-        .desired_width((screen.width() - 24.0).clamp(245.0, 350.0)));
-    if first { search.request_focus(); }
-    if first || search.changed() {
-        ui.data_mut(|data| data.insert_temp(id, query.clone()));
-    }
-    let matches: Vec<_> = timezone_cities(&query).collect();
-    if matches.is_empty() { ui.weak("没有符合条件的时区"); }
-    let row_height = ui.spacing().interact_size.y
-        .max(ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().button_padding.y * 2.0);
-    let mut choice = None;
-    egui::ScrollArea::vertical().id_salt(id).max_height((screen.height() * 0.62).clamp(202.0, 420.0))
-        .show_rows(ui, row_height, matches.len(), |ui, rows| {
-            for &city in &matches[rows] {
-                let label = format!("{} · {} · {}", city.city, city.region, city.zone);
-                if ui.add(egui::Button::new(&label).selected(selected == city.zone).frame(false).truncate())
-                    .on_hover_text(label).clicked() {
-                    choice = Some(city);
-                }
-            }
-        });
-    if choice.is_some() { ui.data_mut(|data| data.remove::<String>(id)); }
-    choice
-}
-
 fn multiline_text(ui: &mut egui::Ui, value: &mut String) -> bool {
     let id = ui.make_persistent_id("multiline");
     let submit = ui.memory(|memory| memory.has_focus(id))
@@ -399,6 +378,19 @@ fn list_item_summary(plugin: &str, row: &Values) -> (String, String) {
             (get("name").to_owned(), format!("{kind} · {}", get("date")))
         }
     }
+}
+
+fn row_title(row: &Values) -> String {
+    row.values()
+        .map(|value| value.trim())
+        .find(|value| {
+            !value.is_empty()
+                && !matches!(*value, "true" | "false")
+                && !value.starts_with("http")
+                && NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err()
+        })
+        .map(|value| format!(" · {value}"))
+        .unwrap_or_default()
 }
 
 fn list_field(ui: &mut egui::Ui, plugin: &str, field: &Field, value: &mut String) -> bool {
@@ -533,6 +525,8 @@ fn list_field(ui: &mut egui::Ui, plugin: &str, field: &Field, value: &mut String
         ui.push_id(("editor", i), |ui| ui.group(|ui| {
                 if add_label.is_some() {
                     ui.strong(format!("编辑 {}", list_item_summary(plugin, row).0));
+                } else {
+                    ui.strong(format!("第 {} 行{}", i + 1, row_title(row)));
                 }
                 for child in children {
                     let repeats = day_list && child.key == "yearly"
@@ -606,7 +600,7 @@ mod tests {
     #[test]
     fn adding_a_city_preserves_the_selected_name_in_a_shared_timezone() {
         use crate::sdk_spike::local::management_test::{click, frame};
-        let city = timezone_cities("上海").find(|city| city.city == "上海").unwrap();
+        let city = crate::timezones::timezone_cities("上海").find(|city| city.city == "上海").unwrap();
         let label = format!("{} · {} · {}", city.city, city.region, city.zone);
         let field: Field = serde_json::from_value(serde_json::json!({
             "key":"cities","label":"城市","type":"list","default":"[]","maxItems":10,

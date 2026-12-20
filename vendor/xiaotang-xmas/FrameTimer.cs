@@ -22,8 +22,8 @@ internal struct FrameCadence
 
     internal void Advance(long renderedAt)
     {
-        // 错过的刷新直接跳过，下一帧仍沿显示器原来的节奏走。
-        if (renderedAt >= next) next += (Math.Floor((renderedAt - next) / period) + 1) * period;
+        // 已到下一帧的时间就立即绘制，避免轻微超时又空等一帧。长停顿后不追补旧帧。
+        next = Math.Max(next + period, renderedAt);
     }
 }
 

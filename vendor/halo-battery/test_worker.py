@@ -38,6 +38,19 @@ class FakeTransport:
 
 
 class WorkerTests(unittest.TestCase):
+    def test_in6_passive_frame_only_matches_its_shared_receiver(self):
+        from providers.inphic import PIDS, MODEL_NAMES, parse_frame
+        models = PIDS[0xFA60][1]
+        sample = [0x03, 0x41, 0x40, 0x01, 0x64]
+        self.assertEqual(parse_frame(sample, models), (100, False))
+        self.assertEqual(parse_frame([3, 0x41, 0x40, 3, 73], models), (73, True))
+        self.assertIsNone(parse_frame(sample, PIDS[0xFA65][1]))
+        self.assertIsNone(parse_frame([3, 0x41, 0x40, 2, 101], models))
+        self.assertIsNone(parse_frame([3, 0x41, 0x40, 1, 85, 0], models))
+        self.assertEqual(MODEL_NAMES[0xFA60, 0x41], "英菲克 IN6")
+        self.assertEqual(parse_frame([3, 0x55, 0x40, 1, 65], models), (65, False))
+        self.assertEqual(parse_frame([3, 0x10, 0x40, 3, 7], models), (70, True))
+
     def test_complete_provider_catalogue_can_start_worker(self):
         with patch.dict(sys.modules, {"hid": ModuleType("hid")}):
             from provider_registry import PROVIDERS

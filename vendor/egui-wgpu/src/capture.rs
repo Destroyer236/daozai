@@ -150,9 +150,9 @@ impl CaptureState {
         device: &wgpu::Device,
         output_frame: &wgpu::SurfaceTexture,
         encoder: &mut wgpu::CommandEncoder,
-    ) -> wgpu::Buffer {
+    ) -> Option<wgpu::Buffer> {
         self.copy_textures_with_region(device, output_frame, encoder, None)
-            .0
+            .map(|(buffer, _)| buffer)
     }
 
     pub(crate) fn copy_textures_with_region(
@@ -161,7 +161,7 @@ impl CaptureState {
         output_frame: &wgpu::SurfaceTexture,
         encoder: &mut wgpu::CommandEncoder,
         region: Option<ReadbackRegion>,
-    ) -> (wgpu::Buffer, Option<ReadbackRegion>) {
+    ) -> Option<(wgpu::Buffer, Option<ReadbackRegion>)> {
         debug_assert_eq!(
             self.texture.size(),
             output_frame.texture.size(),
@@ -172,6 +172,7 @@ impl CaptureState {
         let region = region.filter(|region| region.is_crop_of(surface));
         let buffer = self.copy_to_buffer(device, encoder, region);
 
+        // 读回失败也要将本帧画到窗口，不能提前返回或丢掉已排队的纹理更新。
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("texture_copy"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -191,7 +192,7 @@ impl CaptureState {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.draw(0..3, 0..1);
 
-        (buffer, region)
+        buffer.map(|buffer| (buffer, region))
     }
 
     fn copy_to_buffer(
@@ -199,7 +200,7 @@ impl CaptureState {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         region: Option<ReadbackRegion>,
-    ) -> wgpu::Buffer {
+    ) -> Option<wgpu::Buffer> {
         let mut source = self.texture.as_image_copy();
         let mut extent = self.texture.size();
         if let Some(region) = region {
@@ -211,14 +212,32 @@ impl CaptureState {
         let size = u64::from(padding.padded_bytes_per_row) * u64::from(extent.height);
         // 只复用已解除映射且大小匹配的缓冲；上一帧仍在读回时照常提交新帧。
         let available = self.available_buffer.lock().unwrap().take();
-        let buffer = available.filter(|b| b.size() == size).unwrap_or_else(|| {
-            device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = if let Some(buffer) = available.filter(|b| b.size() == size) {
+            buffer
+        } else {
+            // 只接住本次缓冲分配的错误。失败时 wgpu 返回无效句柄，不能再复制或映射。
+            #[cfg(all(windows, feature = "winit"))]
+            {
+                device.push_error_scope(wgpu::ErrorFilter::Validation);
+                device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            }
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("egui_screen_capture_buffer"),
                 size,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
-            })
-        });
+            });
+            #[cfg(all(windows, feature = "winit"))]
+            {
+                let memory = pollster::block_on(device.pop_error_scope());
+                let validation = pollster::block_on(device.pop_error_scope());
+                if let Some(error) = memory.or(validation) {
+                    log::warn!("跳过本帧读回，无法分配 {size} 字节缓冲：{error}");
+                    return None;
+                }
+            }
+            buffer
+        };
         encoder.copy_texture_to_buffer(
             source,
             wgpu::TexelCopyBufferInfo {
@@ -232,7 +251,7 @@ impl CaptureState {
             extent,
         );
 
-        buffer
+        Some(buffer)
     }
 
     /// Handles copying from the [`CaptureState`] texture to the surface texture and the cpu

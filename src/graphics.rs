@@ -7,6 +7,12 @@
 /// 兼容图形后端（低功耗显卡优先）：指定 Direct3D 12 或 Vulkan。
 fn compatible(mut options:eframe::NativeOptions,backends:eframe::wgpu::Backends)->eframe::NativeOptions {
     options.renderer=eframe::Renderer::Wgpu;
+    let handle_error=options.wgpu_options.on_surface_error.clone();
+    options.wgpu_options.on_surface_error=std::sync::Arc::new(move |error| match error {
+        eframe::wgpu::SurfaceError::Lost | eframe::wgpu::SurfaceError::Outdated =>
+            eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface,
+        other=>handle_error(other),
+    });
     #[cfg(all(windows, feature = "sdk-material"))]
     if backends!=eframe::wgpu::Backends::DX12 {options.wgpu_options.direct_composition=false;}
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup)=&mut options.wgpu_options.wgpu_setup {
@@ -51,7 +57,7 @@ fn select_display_adapter(adapters:&[eframe::wgpu::Adapter],surface:Option<&efra
     let usable:Vec<&eframe::wgpu::Adapter>=adapters.iter()
         .filter(|adapter|surface.is_none_or(|surface|adapter.is_surface_supported(surface)))
         .collect();
-    let island=island_monitor();
+    let island=island_monitor(&daozai::model::Settings::load().display_id);
     let fits:Vec<AdapterFit>=usable.iter().map(|adapter|{
         let kind=adapter.get_info().device_type;
         let monitors=adapter_monitors(adapter);
@@ -66,15 +72,18 @@ fn select_display_adapter(adapters:&[eframe::wgpu::Adapter],surface:Option<&efra
     Ok(usable[index].clone())
 }
 
-/// 设置里选定的岛体屏幕（未选时为主屏）的 HMONITOR。
+/// 岛体所在屏幕的 HMONITOR。未选屏幕或所选屏幕未连接时为主屏，跟随鼠标时为光标所在的屏幕。
 #[cfg(windows)]
-pub(crate) fn island_monitor()->Option<isize> {
+pub(crate) fn island_monitor(display_id:&str)->Option<isize> {
     use windows::Win32::{Foundation::POINT,Graphics::Gdi::{MonitorFromPoint,MONITOR_DEFAULTTOPRIMARY}};
-    let displays=daozai::display_layout::connected();
-    let display=daozai::display_layout::selected(&displays,&daozai::model::Settings::load().display_id)?;
-    let b=display.bounds;
-    let center=POINT{x:b.left+(b.right-b.left)/2,y:b.top+(b.bottom-b.top)/2};
-    let monitor=unsafe{MonitorFromPoint(center,MONITOR_DEFAULTTOPRIMARY)};
+    let (x,y)=if display_id==daozai::follow_display::FOLLOW_CURSOR {
+        crate::desktop_cursor().unwrap_or_default()
+    } else {
+        let displays=daozai::display_layout::connected();
+        let b=daozai::display_layout::selected(&displays,display_id)?.bounds;
+        (b.left+(b.right-b.left)/2,b.top+(b.bottom-b.top)/2)
+    };
+    let monitor=unsafe{MonitorFromPoint(POINT{x,y},MONITOR_DEFAULTTOPRIMARY)};
     (!monitor.is_invalid()).then_some(monitor.0 as isize)
 }
 
@@ -104,7 +113,12 @@ fn small_memory_blocks(descriptor:eframe::wgpu::DeviceDescriptor<'static>)->efra
 
 /// 兼容渲染优先使用 Direct3D 12，普通启动失败后交给外层尝试 OpenGL。
 fn launch_compatible(options:eframe::NativeOptions,launch:&mut impl FnMut(eframe::NativeOptions)->eframe::Result<()>)->eframe::Result<()> {
-    launch_compatible_with(daozai::renderer::compat_prefers_vulkan(),options,launch)
+    // 玻璃透镜只能用 Direct3D 12。用户选了它就按它启动，以前留下的 Vulkan 偏好只用于其他皮肤。
+    #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
+    let lens=options.wgpu_options.direct_composition && builtin_lens_selected(&daozai::model::Settings::load());
+    #[cfg(not(all(windows, feature = "sdk-js", feature = "sdk-material")))]
+    let lens=false;
+    launch_compatible_with(daozai::renderer::compat_prefers_vulkan() && !lens,options,launch)
 }
 
 /// `prefer_vulkan`：Direct3D 12 在这台电脑上内存失控过（见 `renderer::request_backend_fallback`），先用 Vulkan。
@@ -238,6 +252,21 @@ mod tests {
             Ok(())
         });
         assert!(result.is_ok());assert_eq!(attempts,2);
+    }
+
+    #[test]
+    fn compatible_surface_recovers_only_when_the_display_changed(){
+        use eframe::{egui_wgpu::SurfaceErrorAction, wgpu::{Backends, SurfaceError}};
+        for backend in [Backends::DX12, Backends::VULKAN] {
+            let options=compatible(eframe::NativeOptions::default(),backend);
+            let handle=options.wgpu_options.on_surface_error;
+            for error in [SurfaceError::Lost,SurfaceError::Outdated] {
+                assert!(matches!(handle(error), SurfaceErrorAction::RecreateSurface));
+            }
+            for error in [SurfaceError::Timeout,SurfaceError::OutOfMemory,SurfaceError::Other] {
+                assert!(matches!(handle(error), SurfaceErrorAction::SkipFrame));
+            }
+        }
     }
 
     #[test]

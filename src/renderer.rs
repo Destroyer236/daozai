@@ -27,7 +27,7 @@ pub fn compat_dx12() -> bool { compat_active() && COMPAT_DX12.load(Ordering::Rel
 pub fn set_compat_dx12(dx12: bool) { COMPAT_DX12.store(dx12, Ordering::Relaxed) }
 
 /// Direct3D 12 下内存失控（#351：部分 AMD 驱动跨显卡呈现时逐帧泄漏）时调用，崩溃现场也可以调用：
-/// 只写标记文件，下次启动改用 Vulkan。返回是否需要切换（已在用 Vulkan 时不再切换）。
+/// 只写标记文件，下次启动时根据皮肤和兼容渲染设置回退。
 pub fn request_backend_fallback(detail: &str) -> bool {
     if !compat_dx12() { return false; }
     let path = backend_marker();
@@ -41,11 +41,19 @@ fn apply_backend_fallback() -> Option<String> {
     let detail = std::fs::read_to_string(&path).ok()?;
     let _ = std::fs::remove_file(&path);
     let mut settings = crate::model::Settings::load();
-    if !settings.render_compat || compat_prefers_vulkan() { return None; }
+    let lens = settings.skin == crate::model::Skin::GlassLens;
+    if !lens && (!settings.render_compat || compat_prefers_vulkan()) { return None; }
+    // 玻璃透镜离不开 Direct3D 12，内存失控后换成外观相近的毛玻璃，避免反复重启。
+    if lens { settings.skin = crate::model::Skin::GlassDark; }
     let when = chrono::Local::now().format("%m-%d %H:%M");
     let detail = detail.trim();
     std::fs::write(vulkan_preference(), "1").ok()?;
-    settings.render_compat_reason = crate::tr!("{when} Direct3D 12 内存持续上涨（{detail}），已改用 Vulkan", "{when} Direct3D 12 memory kept growing ({detail}). Switched to Vulkan.";);
+    settings.render_compat_reason = if lens {
+        let skin = settings.skin.label();
+        crate::tr!("{when} Direct3D 12 内存持续上涨（{detail}），已换用「{skin}」", "{when} Direct3D 12 memory kept growing ({detail}). Switched to {skin}.";)
+    } else {
+        crate::tr!("{when} Direct3D 12 内存持续上涨（{detail}），兼容渲染将优先使用 Vulkan", "{when} Direct3D 12 memory kept growing ({detail}). Compatibility rendering now prefers Vulkan.";)
+    };
     settings.save();
     Some(settings.render_compat_reason)
 }
@@ -122,6 +130,19 @@ mod tests {
         assert!(apply_pending_fallback().is_none());
         clear_vulkan_preference();
         assert!(!compat_prefers_vulkan(), "开关兼容渲染后恢复先用 Direct3D 12");
+
+        // 透镜会单独启用 DX12。未开启兼容渲染时，换回毛玻璃后仍走普通渲染。
+        let mut settings = settings;
+        settings.render_compat = false;
+        settings.skin = crate::model::Skin::GlassLens;
+        settings.save();
+        assert!(request_backend_fallback("2.2GB"));
+        let reason = apply_pending_fallback().unwrap();
+        let restored = crate::model::Settings::load();
+        assert_eq!(restored.skin, crate::model::Skin::GlassDark);
+        assert!(!restored.render_compat && !reason.contains("Vulkan"), "{reason}");
+        assert!(reason.contains(restored.skin.label()) && reason == restored.render_compat_reason);
+        assert!(apply_pending_fallback().is_none());
         set_compat_active(false);
         set_compat_dx12(false);
         std::env::remove_var("DAOZAI_DATA_DIR");

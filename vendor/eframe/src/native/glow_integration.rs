@@ -1057,6 +1057,7 @@ impl GlutinWindowContext {
                 .map_err(|e| crate::Error::NoGlutinConfigs(config_template_builder.build(), e))?
         };
         if let Some(window) = &window {
+            super::winit_integration::install_windows_dpi_change_workaround(window);
             egui_winit::apply_viewport_builder_to_window(egui_ctx, window, &viewport_builder);
         }
 
@@ -1209,6 +1210,7 @@ impl GlutinWindowContext {
             };
             #[cfg(not(target_os = "windows"))]
             let window = glutin_winit::finalize_window(event_loop, window_attributes, &self.gl_config)?;
+            super::winit_integration::install_windows_dpi_change_workaround(&window);
             egui_winit::apply_viewport_builder_to_window(
                 &self.egui_ctx,
                 &window,

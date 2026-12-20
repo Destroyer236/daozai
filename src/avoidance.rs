@@ -1,13 +1,89 @@
 //! 自动避让设置与正在运行的应用选择。
+use crate::settings_search_focus::{self, Target};
 use eframe::egui::{self,Color32,Rect,Vec2};
-use crate::{extras::{settings_card,settings_label,setting_row},model::Settings};
+use crate::{extras::{settings_card,settings_hint,settings_label,setting_row},model::Settings};
 use std::sync::mpsc::{self,Receiver};
 
 #[derive(Clone,Debug)]
 pub(crate) struct Candidate {pub path:String,pub name:String,pub title:String,pub browser:bool}
 
-pub(crate) fn same_app(a:&str,b:&str)->bool {a.replace('/',"\\").to_lowercase()==b.replace('/',"\\").to_lowercase()}
+fn jianying_install_root(path: &str) -> Option<&str> {
+    let (dir, exe) = path.rsplit_once(['\\', '/'])?;
+    if !exe.eq_ignore_ascii_case("JianyingPro.exe") { return None; }
+
+    // 剪映主程序在版本目录内，升级后旧版本的文件可能已不存在。
+    if let Some((root, folder)) = dir.rsplit_once(['\\', '/']) {
+        let mut parts = folder.split('.');
+        if matches!(parts.clone().count(), 3 | 4)
+            && parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Some(root);
+        }
+    }
+    Some(dir)
+}
+
+pub(crate) fn same_app(a: &str, b: &str) -> bool {
+    let (a, b) = match (jianying_install_root(a), jianying_install_root(b)) {
+        (Some(root_a), Some(root_b)) => (root_a, root_b),
+        _ => (a, b),
+    };
+    a.replace('/', "\\").to_lowercase() == b.replace('/', "\\").to_lowercase()
+}
 pub(crate) fn contains_app(apps:&[(String,String)],path:&str)->bool {apps.iter().any(|(p,_)|same_app(p,path))}
+
+// 商店更新只改变包目录中的四段版本号。保留安装位置、架构、资源、发布者和包内路径。
+fn store_app_key(path: &str) -> Option<String> {
+    if !path.contains('_') { return None; }
+    let path = path.replace('/', "\\").to_lowercase();
+    let (root, rest) = path.split_once("\\windowsapps\\")?;
+    let (package, exe) = rest.split_once('\\')?;
+    if !exe.ends_with(".exe") { return None; }
+    let mut parts = package.split('_');
+    let (name, version, arch, resource, publisher) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || name.is_empty() || arch.is_empty() || publisher.is_empty()
+        || version.split('.').count() != 4
+        || !version.split('.').all(|n| n.bytes().all(|c| c.is_ascii_digit()) && n.parse::<u16>().is_ok())
+    { return None; }
+    Some(format!("{root}\\{name}_{arch}_{resource}_{publisher}\\{exe}"))
+}
+
+pub(crate) fn matches_rule(apps:&[(String,String)],path:&str)->bool {
+    contains_app(apps,path) || store_app_key(path).is_some_and(|key| {
+        apps.iter().any(|(saved,_)|store_app_key(saved).as_ref()==Some(&key))
+    })
+}
+
+fn stored_app_path(path: &str) -> String {
+    if let Some(root) = jianying_install_root(path) {
+        // 安装目录的启动程序可提供跨版本保留的图标。
+        let launcher = format!("{root}{}JianyingPro.exe", std::path::MAIN_SEPARATOR);
+        if std::path::Path::new(&launcher).is_file() { return launcher; }
+    }
+    path.to_owned()
+}
+
+pub(crate) fn merge_saved_apps(apps: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut merged: Vec<(String, String)> = Vec::with_capacity(apps.len());
+    for (path, name) in apps {
+        let store_key = store_app_key(&path);
+        if jianying_install_root(&path).is_none() && store_key.is_none() {
+            merged.push((path, name));
+            continue;
+        }
+        let path = stored_app_path(&path);
+        if let Some(entry) = merged.iter_mut().find(|(previous, _)| same_app(previous, &path)
+            || store_key.is_some() && store_app_key(previous) == store_key) {
+            if !std::path::Path::new(&entry.0).is_file() && std::path::Path::new(&path).is_file() {
+                *entry = (path, name);
+            }
+        } else {
+            merged.push((path, name));
+        }
+    }
+    merged
+}
 
 #[derive(Default)]
 pub(crate) struct Picker {
@@ -22,6 +98,12 @@ pub(crate) struct Picker {
     confirm_all:bool,
 }
 impl Picker {
+    pub(crate) fn show(&mut self,ctx:&egui::Context) {
+        self.open=true;
+        self.query.clear();
+        self.entries.clear();
+        if !cfg!(test){self.refresh(ctx);}
+    }
     fn refresh(&mut self,ctx:&egui::Context) {
         if self.rx.is_some(){return;}
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);self.error.clear();self.selected=None;
@@ -43,14 +125,18 @@ impl Picker {
     pub(crate) fn settings(&mut self,ui:&mut egui::Ui,settings:&mut Settings) {
         settings_label(ui,crate::tr!("自动避让", "Auto-avoid apps"));
         settings_card(ui,|ui|{
-            setting_row(ui,crate::tr!("自动避让", "Auto-avoid apps"),crate::tr!("下列应用遮住岛时，岛会收成细线", "Shrink to a thin line when an app listed below covers the island"),&mut settings.browser_minimal);
+            if settings.in_taskbar() {
+                settings_hint(ui,crate::tr!("已停靠在任务栏，岛体不会遮住应用窗口，无需避让。", "Docked in the taskbar, so the island does not cover app windows."));
+                ui.disable();
+            }
+            settings_search_focus::row(ui, Target::AutoAvoid, |ui| setting_row(ui,crate::tr!("自动避让", "Auto-avoid apps"),crate::tr!("下列应用遮住岛时，岛会收成细线", "Shrink to a thin line when an app listed below covers the island"),&mut settings.browser_minimal));
             ui.add_enabled_ui(settings.browser_minimal,|ui|{
                 ui.separator();
                 setting_row(ui,crate::tr!("常用浏览器", "Popular browsers"),crate::tr!("前台浏览器窗口遮住岛时避让", "Shrink when the active browser window covers the island"),&mut settings.avoid_browsers);
                 ui.separator();
                 crate::extras::settings_control_row(ui,crate::tr!("自定义应用", "Custom apps"),100.0,|ui|{
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                        if ui.button(crate::tr!("＋ 添加应用", "+ Add app")).clicked(){self.open=true;self.query.clear();self.refresh(ui.ctx());}
+                        if ui.button(crate::tr!("＋ 添加应用", "+ Add app")).clicked(){self.show(ui.ctx());}
                     }).response
                 });
                 ui.add_space(6.0);
@@ -85,10 +171,20 @@ impl Picker {
     }
     fn reason(app:&Candidate,settings:&Settings)->Option<&'static str> {
         if settings.avoid_browsers && app.browser {Some(crate::tr!("浏览器规则已覆盖", "Covered by the browser rule"))}
-        else if contains_app(&settings.avoid_apps,&app.path){Some(crate::tr!("已添加", "Added"))}else{None}
+        else if matches_rule(&settings.avoid_apps,&app.path){Some(crate::tr!("已添加", "Added"))}else{None}
     }
     pub(crate) fn dialog(&mut self,ctx:&egui::Context,settings:&mut Settings) {
+        self.dialog_for(ctx,settings,None);
+    }
+    pub(crate) fn dialog_for(&mut self,ctx:&egui::Context,settings:&mut Settings,music:Option<&mut crate::music_launcher::Launcher>) {
         if !self.open{return;}
+        let is_music=music.is_some();
+        let reason=|app:&Candidate,settings:&Settings|match music.as_deref(){
+            Some(launcher)=>launcher.reason(settings,&app.path),
+            None=>Self::reason(app,settings),
+        };
+        let mut chosen=None;
+        let mut browse=false;
         if let Some(rx)=&self.rx {
             match rx.try_recv() {
                 Ok(result)=>{self.rx=None;match result{Ok(entries)=>self.entries=entries,Err(error)=>self.error=error}},
@@ -97,12 +193,17 @@ impl Picker {
             }
         }
         let mut close=false;
-        let response=egui::Modal::new(egui::Id::new("avoidance-picker"))
+        let response=egui::Modal::new(egui::Id::new(if is_music{"music-picker"}else{"avoidance-picker"}))
             .frame(crate::extras::settings_modal_frame(ctx)).backdrop_color(Color32::from_black_alpha(110)).show(ctx,|ui|{
             ui.visuals_mut().override_text_color=Some(crate::settings_theme::color(ctx,Color32::from_gray(235),Color32::from_gray(30)));
             ui.set_width(410.0);
-            if crate::extras::settings_modal_title(ui,crate::tr!("添加应用", "Add app")){close=true;}
-            ui.label(egui::RichText::new(crate::tr!("选择正在运行的应用，添加后自动记住。", "Choose a running app to remember it.")).size(12.0).weak());
+            let title=if is_music{crate::tr!("添加音乐应用", "Add a music app")}else{crate::tr!("添加应用", "Add app")};
+            if crate::extras::settings_modal_title(ui,title){close=true;}
+            if is_music {
+                crate::extras::settings_hint(ui,crate::tr!("选择正在运行的播放器，或点「浏览本机」选择 .exe 主程序或无参数快捷方式（.lnk）。岛仔会自动读取名称和图标，无需选择图片。","Choose a running player, its .exe or a shortcut (.lnk) without arguments. The name and icon are read automatically."));
+            } else {
+                ui.label(egui::RichText::new(crate::tr!("选择正在运行的应用，添加后自动记住。", "Choose a running app to remember it.")).size(12.0).weak());
+            }
             ui.add_space(12.0);
             ui.add(egui::TextEdit::singleline(&mut self.query).hint_text(crate::tr!("搜索应用或窗口标题", "Search apps or window titles")).desired_width(f32::INFINITY));
             ui.add_space(8.0);
@@ -110,10 +211,11 @@ impl Picker {
             if self.rx.is_some(){ui.horizontal(|ui|{ui.spinner();ui.label(crate::tr!("正在读取应用…", "Loading apps…"));});}
             let query=self.query.trim().to_lowercase();
             let entries:Vec<_>=self.entries.iter().filter(|a|a.name.to_lowercase().contains(&query)||a.title.to_lowercase().contains(&query)).cloned().collect();
-            egui::ScrollArea::vertical().id_salt("avoidance-apps").max_height((ctx.screen_rect().height()-250.0).clamp(100.0,285.0)).show(ui,|ui|{
+            let reserve=if is_music {295.0+if self.error.is_empty(){0.0}else{35.0}}else{250.0};
+            egui::ScrollArea::vertical().id_salt(if is_music{"music-apps"}else{"avoidance-apps"}).max_height((ctx.screen_rect().height()-reserve).clamp(85.0,285.0)).show(ui,|ui|{
                 if entries.is_empty() && self.rx.is_none(){ui.label(crate::tr!("未找到匹配的应用，请先打开应用后刷新。", "No matches. Open the app, then refresh."));}
                 for app in &entries {
-                    let reason=Self::reason(app,settings);
+                    let reason=reason(app,settings);
                     let (rect,response)=ui.allocate_exact_size(egui::vec2(ui.available_width(),58.0),egui::Sense::click());
                     if self.selected.as_ref().is_some_and(|p|same_app(p,&app.path)) {
                         ui.painter().rect_filled(rect,7.0,ui.visuals().selection.bg_fill);
@@ -125,18 +227,22 @@ impl Picker {
                     c.centered_text(50.0,19.0,&c.fit(&app.name,13.0,crate::theme::W::Regular,width),13.0,crate::theme::W::Regular,ink,crate::paint::H::Left);
                     c.centered_text(50.0,39.0,&c.fit(&app.title,11.0,crate::theme::W::Regular,width),11.0,crate::theme::W::Regular,ui.visuals().weak_text_color(),crate::paint::H::Left);
                     if let Some(reason)=reason{c.centered_text(rect.width()-8.0,29.0,reason,10.5,crate::theme::W::Regular,ui.visuals().weak_text_color(),crate::paint::H::Right);}
-                    if response.clicked() && reason.is_none(){self.selected=Some(app.path.clone());}
+                    if response.clicked() && reason.is_none(){self.selected=Some(app.path.clone());self.error.clear();}
                     response.on_hover_text(format!("{}\n{}",app.title,app.path));
                 }
             });
             ui.add_space(10.0);
             ui.horizontal(|ui|{
-                ui.label(egui::RichText::new(crate::tr!("没有找到？先打开应用，再", "Missing an app? Open it, then")).size(11.5).weak());
+                if is_music {
+                    if ui.add_enabled(self.rx.is_none(),egui::Button::new(crate::tr!("浏览本机…", "Browse…"))).clicked(){browse=true;}
+                } else {
+                    ui.label(egui::RichText::new(crate::tr!("没有找到？先打开应用，再", "Missing an app? Open it, then")).size(11.5).weak());
+                }
                 if ui.add_enabled(self.rx.is_none(),egui::Button::new(crate::tr!("刷新列表", "Refresh"))).clicked(){self.refresh(ctx);}
             });
             ui.add_space(12.0);
             // 二次确认：一次添加很多应用，先说清楚数量。
-            if self.confirm_all {
+            if !is_music && self.confirm_all {
                 let addable=entries.iter().filter(|app|Self::reason(app,settings).is_none()).count();
                 ui.add_space(8.0);
                 egui::Frame::new().fill(crate::settings_theme::color(ctx,Color32::from_rgb(51,41,26),Color32::from_rgb(255,246,230))).corner_radius(8.0).inner_margin(egui::Margin::symmetric(12,10)).show(ui,|ui|{
@@ -146,7 +252,7 @@ impl Picker {
                     ui.horizontal(|ui|{
                         if ui.add_sized([88.0,28.0],egui::Button::new(crate::tr!("确定添加", "Confirm"))).clicked(){
                             for app in &entries {
-                                if Self::reason(app,settings).is_none(){settings.avoid_apps.push((app.path.clone(),app.name.clone()));}
+                                if Self::reason(app,settings).is_none(){settings.avoid_apps.push((stored_app_path(&app.path),app.name.clone()));}
                             }
                             self.confirm_all=false;close=true;
                         }
@@ -155,19 +261,42 @@ impl Picker {
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                let selected=self.entries.iter().find(|a|self.selected.as_ref().is_some_and(|p|same_app(p,&a.path)) && Self::reason(a,settings).is_none());
+                let selected=entries.iter().find(|a|self.selected.as_ref().is_some_and(|p|same_app(p,&a.path)) && reason(a,settings).is_none());
                 if ui.add_enabled(selected.is_some(),egui::Button::new(crate::tr!("添加", "Add")).min_size(egui::vec2(72.0,30.0))).clicked(){
-                    let app=selected.unwrap();settings.avoid_apps.push((app.path.clone(),app.name.clone()));close=true;
+                    let app=selected.unwrap();
+                    if is_music {chosen=Some(app.clone());}
+                    else {settings.avoid_apps.push((stored_app_path(&app.path),app.name.clone()));close=true;}
                 }
-                let addable=entries.iter().filter(|app|Self::reason(app,settings).is_none()).count();
-                let can_add_all=self.rx.is_none() && self.error.is_empty() && addable>0;
-                if !self.confirm_all {
+                if !is_music && !self.confirm_all {
+                    let can_add_all=self.rx.is_none() && self.error.is_empty() && entries.iter().any(|app|Self::reason(app,settings).is_none());
                     if ui.add_enabled(can_add_all,egui::Button::new(crate::tr!("全部添加", "Add all")).min_size(egui::vec2(80.0,30.0)))
                         .on_hover_text(crate::tr!("添加当前列表中所有可添加的应用", "Add all available apps in this list")).clicked(){self.confirm_all=true;}
                 }
                 if ui.add_sized([72.0,30.0],egui::Button::new(crate::tr!("取消", "Cancel"))).clicked(){if self.confirm_all{self.confirm_all=false;}else{close=true;}}
             });
         });
+        if let Some(launcher)=music {
+            if browse {
+                match crate::music_launcher::browse(){
+                    Ok(Some(app))=>{
+                        self.query=app.name.clone();
+                        self.selected=Some(app.path.clone());
+                        self.error=launcher.reason(settings,&app.path).unwrap_or_default().into();
+                        self.entries.retain(|old|!same_app(&old.path,&app.path));
+                        self.entries.insert(0,app);
+                        ctx.request_repaint();
+                    }
+                    Ok(None)=>{}
+                    Err(error)=>{self.error=error.into();self.selected=None;}
+                }
+            }
+            if let Some(app)=chosen {
+                match launcher.add(settings,app) {
+                    Ok(())=>close=true,
+                    Err(error)=>self.error=error.into(),
+                }
+            }
+        }
         if close || response.should_close(){self.open=false;self.confirm_all=false;}
     }
 }
@@ -180,6 +309,33 @@ mod tests {
         let apps=vec![(r"D:\Apps\Editor.exe".into(),"编辑器".into())];
         assert!(contains_app(&apps,"d:/apps/EDITOR.exe"));
         assert!(!contains_app(&apps,r"C:\Other\Editor.exe"));
+    }
+    #[test]
+    fn store_avoidance_matches_only_the_same_package_and_relative_executable() {
+        let old = r"C:\Program Files\WindowsApps\Example.Music_11.2.3.4_x64__8wekyb3d8bbwe\bin\Player.exe";
+        let current = "c:/program files/windowsapps/Example.Music_12.0.1.5_x64__8wekyb3d8bbwe/bin/PLAYER.EXE";
+        let apps = vec![(old.to_owned(),"播放器".to_owned())];
+        assert!(matches_rule(&apps,current));
+        assert!(!contains_app(&apps,current), "作为启动目标时仍需要具体的可执行路径");
+        for change in [("Example.Music","Example.Game"),("x64","x86"),("8wekyb3d8bbwe","newpublisher1"),
+            ("bin/","helper/"),("PLAYER.EXE","OTHER.EXE"),("12.0.1.5","12.x.1.5"),("c:/","d:/")] {
+            assert!(!matches_rule(&apps,&current.replace(change.0,change.1)));
+        }
+        let mut saved=apps;
+        saved.push((current.to_owned(),"播放器".to_owned()));
+        assert_eq!(merge_saved_apps(saved).len(),1);
+        let ordinary=old.replace("WindowsApps","Custom");
+        assert!(!matches_rule(&[(ordinary.clone(),String::new())],&ordinary.replace("11.2.3.4","11.2.3.5")));
+    }
+    #[test]
+    fn jianying_matches_after_its_version_directory_changes() {
+        let apps=vec![(r"D:\JianyingPro\11.7.0.14652\JianyingPro.exe".into(),"剪映".into())];
+        assert!(contains_app(&apps,"d:/jianyingpro/11.9.3.14945/JIANYINGPRO.EXE"));
+        assert!(contains_app(&apps,r"D:\JianyingPro\JianyingPro.exe"));
+        assert!(!contains_app(&apps,r"C:\JianyingPro\11.9.3.14945\JianyingPro.exe"));
+        assert!(!contains_app(&apps,r"D:\JianyingPro\portable\JianyingPro.exe"));
+        let other=vec![(r"D:\Editor\1.2.3.4\Editor.exe".into(),"编辑器".into())];
+        assert!(!contains_app(&other,r"D:\Editor\1.2.3.5\Editor.exe"));
     }
     #[test]
     fn picker_disables_duplicates_and_browser_rules_only_when_enabled() {

@@ -668,6 +668,51 @@ fn device_use_consent_is_per_plugin_and_revoking_it_discards_queued_events() -> 
 
 #[cfg(windows)]
 #[test]
+fn script_notice_page_target_is_opt_in_and_never_accepts_another_id() -> Result<()> {
+    let notice:ScriptNotice=serde_json::from_value(json!({
+        "id":"one","title":"班次提醒","body":"到下班时间了","openPage":true
+    }))?;
+    let fixture=Fixture::new()?;
+    let mut host=fixture.host()?;
+    host.interactions.notices.insert(ID.into(),notice);
+    let events=host.take_script_notices(true,0);
+    assert!(matches!(&events[..],[crate::plugin_notice::Event::Completed(card)]
+        if card.open_page && card.source==format!("sdk:{ID}") && card.session.is_none()));
+    let regular:ScriptNotice=serde_json::from_value(json!({"id":"old","title":"便签"}))?;
+    assert!(!regular.open_page);
+    assert!(serde_json::from_value::<ScriptNotice>(json!({
+        "id":"two","title":"班次提醒","openPage":"another.plugin"
+    })).is_err());
+    Ok(())
+}
+
+#[test]
+fn script_notice_open_page_support_allows_old_host_fallback() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("main.js"), r#"
+function refresh(input) {
+    const notice = {id:"one",title:"班次提醒",body:"到下班时间了"};
+    if (input.supports_notice_open_page === true) notice.openPage = true;
+    return {status:{state:"idle",label:"已更新"}, notice};
+}
+"#)?;
+    let host = fixture.host()?;
+    assert!(host.interactions.notices[ID].open_page, "声明提醒和状态页的插件需要能检测到跳转支持");
+
+    let plain = Fixture::new()?;
+    let mut manifest: Value = serde_json::from_str(MANIFEST)?;
+    manifest["capabilities"].as_array_mut().unwrap().retain(|c| c != "notice");
+    fs::write(&plain.manifest, manifest.to_string())?;
+    fs::write(plain.root.join("main.js"), r#"
+function refresh(input) {
+    return {status:{state:"idle",label: "supports_notice_open_page" in input ? "误报" : "普通状态页"}};
+}
+"#)?;
+    assert_eq!(shown(&plain.host()?), "普通状态页");
+    Ok(())
+}
+
+#[test]
 fn notices_respect_disable_deduplication_cooldown_and_restart() -> Result<()> {
     use crate::plugin_notice::Event;
     let fixture = Fixture::new()?;
@@ -822,15 +867,22 @@ function action({action}) {
     let current = revision(&host);
     let ctx = egui::Context::default();
     crate::theme::load_fonts(&ctx);
+    let inactive = std::cell::Cell::new(false);
+    let focus_requested = std::cell::Cell::new(false);
     let mut draw = |ui: &mut egui::Ui| {
+        if inactive.get() { ui.input_mut(|input| input.focused = false); }
         let card = Card::new(ui, egui::Pos2::ZERO, ui.max_rect());
-        host.draw_status_controls(
+        let response = host.draw_status_controls(
             &card, ID,
             crate::plugin_status_ui::StatusBackdrop { palette: None, island: egui::Color32::BLACK },
             true,
             false,
             crate::display_layout::DEFAULT_INTERACTION_INTERVAL,
         );
+        if response.gained_focus {
+            assert!(response.focused, "请求原生焦点的同一帧必须先允许窗口激活");
+            focus_requested.set(true);
+        }
     };
     let page = frame(&ctx, vec![], &mut draw);
     for label in ["新便签", "添加", "搜索"] {
@@ -844,7 +896,10 @@ function action({action}) {
     let search = rect("search");
     assert!(note.left() < search.left());
     assert!((note.top() - search.top() - 200.0 * crate::plugin_status_ui::STATUS_CANVAS_SCALE).abs() < 1.0);
+    inactive.set(true);
     click_at(&ctx, search.center(), &mut draw);
+    assert!(focus_requested.get());
+    inactive.set(false);
     frame(&ctx, vec![
         egui::Event::Ime(egui::ImeEvent::Enabled),
         egui::Event::Ime(egui::ImeEvent::Preedit("素材".into())),
@@ -1238,6 +1293,8 @@ function action(input) {
                 }
                 Err(error) => return Err(error),
             };
+            // Windows 会继承监听端的非阻塞模式，读请求时要等客户端发完数据。
+            stream.set_nonblocking(false)?;
             stream.set_read_timeout(Some(Duration::from_secs(2)))?;
             let mut reader = BufReader::new(&mut stream);
             let mut line = String::new();

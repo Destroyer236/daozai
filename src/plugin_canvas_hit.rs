@@ -3,6 +3,7 @@
 use super::{
     geometry::{self, Clip, Transform},
     motion::{group, mix_color, num, LiveOptions, LiveResult},
+    reorder,
     CanvasTheme,
 };
 use crate::{
@@ -29,6 +30,7 @@ pub(super) fn key(parent: NodeKey, index: usize, node: &Node) -> NodeKey {
 pub(super) struct InputState {
     scroll: BTreeMap<u64, f32>,
     hover: BTreeMap<u64, HoverTrack>,
+    pub reorder: reorder::State,
 }
 
 #[derive(Clone, Copy)]
@@ -228,6 +230,10 @@ impl InputState {
         self.regions(c, nodes, root, &root_clip, input.id, pointer, &mut regions);
         let under_pointer =
             |r: &&Region<'_>| pointer.is_some_and(|p| r.bounds.contains(p) && r.clip.contains(p));
+        let slots = reorder::slots(input, nodes);
+        let top_hit = regions.iter().rev().filter(under_pointer)
+            .find(|region| region.hit.is_some()).map(|region| region.key);
+        let reordering = self.reorder.update(input, &slots, top_hit, time, result);
         let hovered = regions
             .iter()
             .rev()
@@ -266,8 +272,8 @@ impl InputState {
             }
         }
         for region in &regions {
-            let Some(action) = region
-                .hit
+            let Some(action) = region.hit
+                .filter(|hit| !matches!(hit, Hit::Reorder { .. }))
                 .filter(|hit| input.options.allow_action || !matches!(hit, Hit::Action(_)))
             else {
                 continue;
@@ -289,7 +295,9 @@ impl InputState {
             }
             let keyboard_selection = details.is_some() && response.has_focus()
                 && !response.clicked_by(egui::PointerButton::Primary);
-            if response.clicked() && (keyboard_selection || pointer.is_none() || under_pointer(&region)) {
+            if !reordering && response.clicked()
+                && (keyboard_selection || pointer.is_none() || top_hit == Some(region.key))
+            {
                 result.hit = Some(action.clone());
             }
         }
@@ -298,8 +306,21 @@ impl InputState {
                 .iter()
                 .any(|region| region.key.value() == *id && region.scroll_end.is_some())
         });
-        self.visuals(input, nodes, input.id, hovered, time, &mut result.animating);
-        tip
+        self.reorder.paint(nodes, &slots, time);
+        self.visuals(input, nodes, input.id, hovered.filter(|_| !reordering), time, &mut result.animating);
+        if reordering { None } else { tip }
+    }
+
+    pub fn hit_at(input: &Input<'_, '_>, nodes: &[Node], pointer: Pos2) -> Option<Hit> {
+        let root = Transform::at(input.c.s, input.area.min);
+        let clip = Clip::new(input.area.intersect(input.c.painter.clip_rect()));
+        let mut regions = Vec::new();
+        Self::default().regions(input.c, nodes, root, &clip, input.id, None, &mut regions);
+        regions.into_iter().rev().filter(|r| r.bounds.contains(pointer) && r.clip.contains(pointer))
+            .find_map(|r| match r.hit {
+                Some(Hit::Reorder { click }) => click.clone().map(Hit::Action),
+                hit => hit.cloned(),
+            })
     }
 
     fn regions<'a>(
@@ -456,7 +477,11 @@ impl InputState {
                 .map(|lift| lift.initial() * value)
                 .filter(|lift| *lift != 0.0)
             {
-                *node = group(vec![node.clone()], [0.0, -lift], 0.0, None);
+                if let Kind::Group { translate, .. } = &mut node.kind {
+                    translate[1] = num(translate[1].initial() - lift);
+                } else {
+                    *node = group(vec![node.clone()], [0.0, -lift], 0.0, None);
+                }
             }
         }
     }
@@ -572,7 +597,7 @@ pub(super) fn bounds(c: &Card<'_>, node: &Node, transform: Transform) -> Rect {
         } => {
             let child = transform.child(translate, rotate.initial(), scale.initial());
             match clip {
-                Some(clip) if node.scroll.is_some() => child.bounds(clip),
+                Some(clip) if node.scroll.is_some() || matches!(&node.hit, Some(Hit::Reorder { .. })) => child.bounds(clip),
                 _ => {
                     let bounds = group.iter().fold(Rect::NOTHING, |rect, node| {
                         rect.union(bounds(c, node, child))

@@ -634,7 +634,7 @@ fn path_button(ui: &mut egui::Ui, text: &str, warn: bool, tip: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn market_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
+pub(super) fn market_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(text).color(Color32::WHITE))
         .fill(plugin_accent(ui))
         .corner_radius(6.0)
@@ -726,10 +726,11 @@ fn developer_link(ui: &mut egui::Ui) -> bool {
 }
 
 /// 设置归属在界面上的名字，顺序与设置侧栏一致。
-fn owners() -> [(&'static str, &'static str); 8] {[
+fn owners() -> [(&'static str, &'static str); 9] {[
     ("appearance", crate::tr!("外观", "Appearance")),
     ("pages", crate::tr!("页面管理", "Pages")),
     ("status", crate::tr!("独立功能", "Standalone features")),
+    ("music", crate::tr!("音乐", "Music")),
     ("calendar", crate::tr!("日程", "Calendar")),
     ("tasks", crate::tr!("待办与置物", "Tasks and shelf")),
     ("quota", crate::tr!("AI 额度", "AI Quota")),
@@ -749,6 +750,7 @@ fn owner_settings_tab(owner: &str) -> usize {
         "calendar" => crate::app::PAGE_SETTINGS_TABS[crate::app::CALENDAR_PAGE],
         "quota" => crate::app::PAGE_SETTINGS_TABS[crate::app::QUOTA_PAGE],
         "mail" => crate::app::PAGE_SETTINGS_TABS[crate::app::MAIL_PAGE],
+        "music" => crate::app::PAGE_SETTINGS_TABS[crate::app::MUSIC_PAGE],
         "pages" | "status" => crate::extras::SETTINGS_TAB_PAGES,
         "wireless" => crate::extras::SETTINGS_TAB_WIRELESS,
         "appearance" => crate::extras::SETTINGS_TAB_APPEARANCE,
@@ -924,24 +926,42 @@ impl LocalPlugins {
         ui: &mut egui::Ui,
         enhancement: &crate::bt::halo_component::Component,
         wireless_on: bool,
+        devices: &[crate::bt::Device],
     ) {
-        let Some(record) = self
+        self.smart_match_settings(ui, wireless_on, devices, enhancement);
+        let component = enhancement.status();
+        let error_id = ui.id().with("wireless-compat-enable-error");
+        let remove_control = |ui: &mut egui::Ui, active: bool| {
+            if !component.busy && component.has_cache && !active {
+                ui.collapsing(crate::tr!("卸载电量增强", "Remove battery component"), |ui| {
+                    settings_hint(ui, crate::tr!("清除本机组件及旧版本，保留兼容包和电量核对记录。", "Remove cached versions. Keep the compatibility pack and confirmed readings."));
+                    if ui.small_button(crate::tr!("确认卸载", "Confirm removal")).clicked() {
+                        let error = enhancement.set_enabled(false, false, || {})
+                            .and_then(|_| enhancement.uninstall()).err();
+                        ui.data_mut(|data| data.insert_temp(error_id, error));
+                        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                        ui.ctx().request_repaint();
+                    }
+                });
+            }
+            if let Some(error) = ui.data(|data| data.get_temp::<Option<String>>(error_id).flatten()) {
+                settings_hint(ui, &error);
+            }
+        };
+        let Some((package, enabled)) = self
             .records
             .get(WIRELESS_PLUGIN_ID)
             .filter(|record| record.from_market)
+            .and_then(|record| Some((record.package.as_ref()?, record.enabled)))
         else {
+            remove_control(ui, false);
             return;
         };
-        let Some(package) = record.package.as_ref() else {
-            return;
-        };
-        let enabled = record.enabled;
         let version = format!("{} v{}", package.manifest.name, package.manifest.version);
-        let error_id = ui.id().with("wireless-compat-enable-error");
         let mut toggle = false;
         let mut enhancement_toggle = false;
         let mut enhancement_update = false;
-        let component = enhancement.status();
+        let mut enhancement_restore = false;
         if component.busy {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -960,24 +980,39 @@ impl LocalPlugins {
             toggle = plugin_setting_switch_row(
                 ui, WIRELESS_PLUGIN_ID, crate::tr!("启用兼容包", "Enable compatibility pack"), &version, enabled, true,
             );
-            ui.add_enabled_ui(can_start, |ui| {
+            ui.add_enabled_ui(can_start || component.enabled, |ui| {
                 enhancement_toggle = plugin_setting_switch_row(
                     ui, "wireless-battery-component", &enhancement_title,
                     crate::tr!("自动读取已连接的 AirPods 和兼容接收器电量", "Automatically read battery levels for connected AirPods and compatible receivers"),
-                    can_start && component.enabled, true,
+                    component.enabled, true,
                 );
             });
+            if !component.enabled && !component.busy {
+                if let Some(message) = component.update_message {
+                    settings_hint(ui, message);
+                } else if component.verified_install.is_none() {
+                    settings_hint(ui, crate::tr!("首次开启需联网下载约 9 MB，安装后可离线使用。", "First use requires a 9 MB download. Works offline after installation."));
+                }
+            }
+            if component.enabled && !can_start {
+                settings_hint(ui, crate::tr!("采集已暂停，开启无线设备和兼容包后恢复。", "Paused until wireless devices and the compatibility pack are enabled."));
+            }
             if can_start && component.enabled {
                 if let Some(error) = &component.error {
                     settings_hint(ui, error);
                 }
                 if component.busy {
                     settings_hint(ui, crate::tr!("正在准备 HaloBattery 采集组件…", "Preparing the HaloBattery component…"));
+                } else if component.preview {
+                    settings_hint(ui, crate::tr!("使用本地验收组件", "Using the local test component"));
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         enhancement_update = ui.small_button(
-                            if component.installed { crate::tr!("检查组件更新", "Check for component updates") } else { crate::tr!("重试", "Retry") }
+                            if component.installed { crate::tr!("检查组件更新", "Check for component updates") } else { crate::tr!("下载组件", "Download component") }
                         ).clicked();
+                        if component.rollback {
+                            enhancement_restore = ui.small_button(crate::tr!("切换到上一版", "Restore previous version")).clicked();
+                        }
                         if let Some(message) = component.update_message {
                             settings_hint(ui, message);
                         }
@@ -1003,9 +1038,7 @@ impl LocalPlugins {
                 });
             }
             ui.hyperlink_to(crate::tr!("反馈设备适配", "Request device support"), WIRELESS_FEEDBACK_URL);
-            if let Some(error) = ui.data(|data| data.get_temp::<Option<String>>(error_id).flatten()) {
-                settings_hint(ui, &error);
-            }
+            remove_control(ui, can_start && component.enabled);
         });
         if toggle {
             let error = self
@@ -1018,7 +1051,7 @@ impl LocalPlugins {
             ui.data_mut(|data| data.insert_temp(error_id, error));
             ui.ctx().request_repaint();
         }
-        if enhancement_toggle || enhancement_update {
+        if enhancement_toggle || enhancement_update || enhancement_restore {
             let ctx = ui.ctx().clone();
             let viewport = ctx.viewport_id();
             let wake = move || {
@@ -1029,6 +1062,8 @@ impl LocalPlugins {
                 let error = enhancement.set_enabled(!component.enabled, true, wake).err();
                 ui.data_mut(|data| data.insert_temp(error_id, error));
                 ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            } else if enhancement_restore {
+                enhancement.rollback(wake);
             } else if component.installed {
                 enhancement.check_update(wake);
             } else {
@@ -1291,6 +1326,8 @@ impl LocalPlugins {
             }
             page
         };
+        #[cfg(windows)]
+        self.market_file_update_dialog(ui);
         if !self.notice.is_empty() {
             settings_hint(ui, &self.notice);
             ui.add_space(4.0);
@@ -1460,7 +1497,8 @@ impl LocalPlugins {
             "calendar" => calendar_on,
             "quota" => quota_on,
             "status" => !r.status_page_disabled,
-            "pages" | "wireless" | "appearance" | "mail" => true,
+            "wireless" if manifest.has_surface(Surface::WirelessDevices) => self.live.contains(&Surface::WirelessDevices),
+            "pages" | "wireless" | "appearance" | "mail" | "music" => true,
             _ => tasks_on,
         };
         let has_settings = manifest.has_settings_content();
@@ -2054,6 +2092,37 @@ impl LocalPlugins {
         }
     }
 
+    #[cfg(windows)]
+    fn market_file_update_dialog(&mut self, ui: &egui::Ui) {
+        use crate::extras::{settings_modal_frame, settings_modal_title};
+        let Some((name, version)) = self.market_file_update() else { return };
+        let ctx = ui.ctx();
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("plugin-market-file-update"))
+            .frame(settings_modal_frame(ctx))
+            .backdrop_color(Color32::from_black_alpha(110))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                settings_apply_style(ui);
+                cancel = settings_modal_title(ui, &crate::tr!("更新「{name}」到 {version}", "Update {name} to {version}";));
+                settings_hint(ui, crate::tr!(
+                    "新版新增了读取所选文件的功能。更新会保留原有设置和数据，不会给插件授权读取任何文件。之后可在插件设置里单独选择文件。",
+                    "This version adds the ability to read a selected file. Updating keeps existing settings and data and does not grant access to any file. You can choose a file separately in the plugin settings."
+                ));
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let accept = ui.button(crate::tr!("确认更新", "Update")).clicked();
+                    cancel |= ui.button(crate::tr!("取消", "Cancel")).clicked();
+                    accept
+                }).inner
+            });
+        if cancel || modal.should_close() || modal.inner {
+            self.resolve_market_file_update(modal.inner && !cancel);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            ctx.request_repaint();
+        }
+    }
+
     /// 开发者工具弹窗。导入测试集市目录成功后返回真，界面切到本地测试集市。
     #[cfg(windows)]
     fn developer_dialog(&mut self, ui: &mut egui::Ui) -> bool {
@@ -2573,6 +2642,7 @@ impl LocalPlugins {
         let record = &self.records[id];
         let package = record.package.as_ref().unwrap();
         let manifest = &package.manifest;
+        let settings = manifest.settings.clone();
         let has_settings = manifest.has_settings();
         let supports_pinned = self.pinned_name(id).is_some();
         #[cfg(windows)]
@@ -2740,7 +2810,7 @@ impl LocalPlugins {
                         });
                     });
                 }
-                if ui.add_enabled(apps.len() < 8, egui::Button::new(crate::tr!("添加应用", "Add app"))).clicked() {
+                if ui.add_enabled(apps.len() < super::plugin_apps::MAX_LAUNCH_APPS, egui::Button::new(crate::tr!("添加应用", "Add app"))).clicked() {
                     match crate::system::pick_plugin_app() {
                         Ok(Some(path)) => if let Err(error) = self.set_launch_app(id, Some(&path), None) {
                             self.notice = error.to_string();
@@ -2758,7 +2828,7 @@ impl LocalPlugins {
         }
         if has_settings {
             ui.add_space(4.0);
-            let notice_id = ui.make_persistent_id("plugin-save-result");
+            let notice_id = ui.make_persistent_id(("plugin-save-result", id));
             let save = ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let save = ui.add(egui::Button::new(egui::RichText::new(crate::tr!("保存设置", "Save settings")).color(Color32::WHITE))
@@ -2771,6 +2841,8 @@ impl LocalPlugins {
             }).inner;
             if save || submit {
                 let values = self.drafts[id].clone();
+                let invalid = script_settings::invalid_setting(&settings, &values)
+                    .map(|(field, _)| field.key.clone());
                 let notice = match self.save(id, values) {
                     Ok(()) => {
                         ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
@@ -2778,6 +2850,10 @@ impl LocalPlugins {
                     }
                     Err(error) => error.to_string(),
                 };
+                if let Some(key) = invalid {
+                    ui.data_mut(|data| data.insert_temp(
+                        egui::Id::new(("plugin-setting-scroll", id, key.as_str())), true));
+                }
                 ui.data_mut(|data| data.insert_temp(notice_id, notice));
             }
         }

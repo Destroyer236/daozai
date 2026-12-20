@@ -4,6 +4,9 @@ use super::*;
 #[cfg(windows)]
 use eframe::egui;
 
+#[cfg(windows)]
+pub(super) const MAX_LAUNCH_APPS: usize = 24;
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Grant {
     pub(super) target: PathBuf,
@@ -14,7 +17,7 @@ pub(super) struct Grant {
 impl Grant {
     fn from_path(path: &Path) -> Result<Self> {
         let selected = source_read::open_local_file(path, &AtomicBool::new(false))?;
-        let target = if extension(path, "lnk") { shortcut_target(path)? } else { path.to_path_buf() };
+        let target = if extension(path, "lnk") { crate::system::shortcut_target(path)? } else { path.to_path_buf() };
         if !extension(&target, "exe") {
             return Err(fail("请选择本机 EXE 或指向本机 EXE 的无参数快捷方式"));
         }
@@ -26,12 +29,12 @@ impl Grant {
     }
 
     pub(super) fn texture(&self, ctx: &egui::Context, key: &str) -> Option<(egui::TextureId, egui::Vec2)> {
-        let cache = egui::Id::new(("approved-app-icon", key));
+        let cache = egui::Id::new(("approved-app-icon-large", key));
         if let Some(texture) = ctx.data(|data| data.get_temp::<Option<egui::TextureHandle>>(cache)) {
             return texture.map(|texture| (texture.id(), texture.size_vec2()));
         }
         let texture = source_read::open_local_file(&self.target, &AtomicBool::new(false)).ok()
-            .and_then(|_approved| crate::icons::shell_icon(&self.target))
+            .and_then(|_approved| crate::icons::launcher_icon(&self.target))
             .map(|image| ctx.load_texture(key, image, egui::TextureOptions::LINEAR));
         ctx.data_mut(|data| data.insert_temp(cache, texture.clone()));
         texture.map(|texture| (texture.id(), texture.size_vec2()))
@@ -44,59 +47,74 @@ fn extension(path: &Path, expected: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn shortcut_target(path: &Path) -> Result<PathBuf> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::{
-        core::{Interface, PCWSTR},
-        Win32::{
-            System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ},
-            UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH},
-        },
-    };
-    let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut target = vec![0; 32768];
-    let mut arguments = [0; 2];
-    unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-        link.cast::<IPersistFile>()?.Load(PCWSTR(path.as_ptr()), STGM_READ)?;
-        link.GetArguments(&mut arguments)?;
-        if arguments[0] != 0 {
-            return Err(fail("请选择无启动参数的本机应用快捷方式"));
-        }
-        link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
-    }
-    let end = target.iter().position(|&code| code == 0).filter(|&end| end > 0)
-        .ok_or_else(|| fail("快捷方式没有可用的本机目标"))?;
-    Ok(String::from_utf16(&target[..end])?.into())
-}
-
-#[cfg(windows)]
 impl LocalPlugins {
+    pub(crate) fn accepts_launch_app_drop(&self, plugin: &str) -> bool {
+        self.records.get(plugin).is_some_and(|record| {
+            record.enabled && !record.status_page_disabled && !record.market_revoked
+                && record.package.as_ref().is_some_and(|package| {
+                    package.manifest.is_status_page()
+                        && package.manifest.has_capability("apps.launch")
+                })
+        })
+    }
+
+    /// 仅在当前插件页接收拖放，
+    /// 其他格式留给已有的文件拖放处理。
+    pub(crate) fn try_drop_launch_apps(&mut self, plugin: &str, paths: &[PathBuf]) -> Option<Result<()>> {
+        if paths.is_empty() || !self.accepts_launch_app_drop(plugin) {
+            return None;
+        }
+        if !paths.iter().all(|path| extension(path, "exe") || extension(path, "lnk")) {
+            return if self.file_drop_spec(plugin).is_some() {
+                None
+            } else {
+                Some(Err(fail("请拖入本机 EXE 或指向本机 EXE 的无参数快捷方式")))
+            };
+        }
+        Some(self.update_launch_apps(plugin, paths.iter().map(PathBuf::as_path), None))
+    }
+
     pub(super) fn set_launch_app(&mut self, plugin: &str, picked: Option<&Path>, remove: Option<&str>) -> Result<()> {
+        self.update_launch_apps(plugin, picked.into_iter(), remove)
+    }
+
+    fn update_launch_apps<'a>(
+        &mut self,
+        plugin: &str,
+        picked: impl ExactSizeIterator<Item = &'a Path>,
+        remove: Option<&str>,
+    ) -> Result<()> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        use std::fmt::Write;
+
         let mut record = self.installed(plugin)?;
         if !record.package.as_ref().unwrap().manifest.has_capability("apps.launch") {
             return Err(fail("此插件未声明本机应用启动权限"));
         }
-        if let Some(path) = picked {
-            use ring::rand::{SecureRandom, SystemRandom};
-            use std::fmt::Write;
-            if record.launch_apps.len() >= 8 {
-                return Err(fail("同一插件最多可授权 8 个本机应用"));
-            }
+        if picked.len() > MAX_LAUNCH_APPS.saturating_sub(record.launch_apps.len()) {
+            return Err(fail(&format!("同一插件最多可授权 {MAX_LAUNCH_APPS} 个本机应用")));
+        }
+        let random = SystemRandom::new();
+        for path in picked {
             let grant = Grant::from_path(path)?;
             if record.launch_apps.values().any(|app| app.target == grant.target) {
                 return Err(fail("已授权同一个本机应用"));
             }
             let mut bytes = [0; 16];
-            SystemRandom::new().fill(&mut bytes).map_err(|_| fail("无法生成应用授权 ID"))?;
+            random.fill(&mut bytes).map_err(|_| fail("无法生成应用授权 ID"))?;
             let mut key = String::with_capacity(32);
             for byte in bytes { write!(key, "{byte:02x}")?; }
             record.launch_apps.insert(key, grant);
-        } else if let Some(key) = remove {
+        }
+        if let Some(key) = remove {
             record.launch_apps.remove(key);
         }
         self.put(plugin, record)?;
-        self.forget_view(plugin);
+        // 刷新期间保留原布局。
+        if let Some(job) = self.jobs.get(plugin) {
+            job.cancelled.store(true, Ordering::Release);
+        }
+        self.next.remove(plugin);
         Ok(())
     }
 

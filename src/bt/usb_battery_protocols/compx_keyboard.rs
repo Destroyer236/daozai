@@ -17,13 +17,19 @@ const CMD_BATTERY: u8 = 0x4a;
 const ONLINE_TIMEOUT: Duration = Duration::from_millis(400);
 const BATTERY_TIMEOUT: Duration = Duration::from_millis(800);
 
+fn receiver_hardware(instance: &str) -> Option<&str> {
+    instance.strip_prefix("usb:").unwrap_or(instance)
+        .strip_prefix("USB\\")?.split_once('\\').map(|(hardware, _)| hardware)
+}
+
 pub(super) fn read(instance: &str) -> Option<(u8, Option<bool>)> {
     // 01BB 的实测样本仅确认直接读电量及校验和，保留充电状态未知。
     // https://github.com/wushuai0802/myfinder-device-battery/blob/main/engine/tests/test_vgn_beiying.py
-    let shared_by = instance.starts_with(r"USB\VID_258A&PID_01BB\");
+    let hardware = receiver_hardware(instance)?;
+    let shared_by = hardware == "VID_258A&PID_01BB";
     // V98 Pro V3 的接收器仅使用 VGN HUB 的直接电量查询。
     // https://github.com/RIVERCROFT111/wdbattery
-    let vgn_v98_pro_v3 = instance.starts_with(r"USB\VID_258A&PID_024F\");
+    let vgn_v98_pro_v3 = hardware == "VID_258A&PID_024F";
     if any_keyboard_key_pressed() {
         return None;
     }
@@ -43,7 +49,7 @@ pub(super) fn read(instance: &str) -> Option<(u8, Option<bool>)> {
     if !shared_by && !vgn_v98_pro_v3 {
         match query(&mut handle, CMD_ONLINE, ONLINE_TIMEOUT, parse_online) {
             Some(true) => {}
-            None if instance.starts_with(r"USB\VID_3554&PID_FA09\")
+            None if hardware == "VID_3554&PID_FA09"
                 && !any_keyboard_key_pressed() => {
                 // 在线查询未回应时，先用原厂型号码确认已知的共用接收器。
                 query(&mut handle, CMD_IDENTITY, ONLINE_TIMEOUT, parse_shared_keyboard_identity)?;
@@ -95,14 +101,15 @@ fn parse_online(report: &[u8]) -> Option<bool> {
 }
 
 fn parse_shared_keyboard_identity(report: &[u8]) -> Option<()> {
-    // LEOBOG ONE 的 Dev/kb/A75/KB.ini 中定义的 Psd。
+    // LEOBOG ONE 的 Dev/kb/{A75,Hi86}/KB.ini 中定义的 Psd。
     // https://www.leobog.com/drive/
     // 迈从旧款型号表中的 Z75 Psd。Z75S 的型号码不同。
     // https://github.com/BochengYao/MCHOSE-Keyboard-Battery/blob/main/src/ModelTable.h
     let frame = valid_frame(report, CMD_IDENTITY)?;
     (frame[1..4] == [CMD_IDENTITY, 1, 0]
         && (frame[4] & 0x0f) >= 6
-        && matches!(&frame[5..11], [3, 0, 0, 0, 0, 0x65] | [0x0a, 0, 0, 0, 0, 1]))
+        && matches!(&frame[5..11],
+            [3, 0, 0, 0, 0, 0x65] | [3, 0, 0, 0, 1, 0x8d] | [0x0a, 0, 0, 0, 0, 1]))
         .then_some(())
 }
 
@@ -158,7 +165,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_keyboard_requires_an_a75_or_z75_model_code() {
+    fn shared_keyboard_matches_the_pollers_device_id() {
+        let expected = Some("VID_3554&PID_FA09");
+        assert_eq!(receiver_hardware(r"usb:USB\VID_3554&PID_FA09\RADIO"), expected);
+        assert_eq!(receiver_hardware(r"USB\VID_3554&PID_FA09\RADIO"), expected);
+        assert_ne!(receiver_hardware(r"usb:USB\VID_3554&PID_FA09&MI_02\A"), expected);
+    }
+
+    #[test]
+    fn shared_keyboard_requires_an_a75_hi86_or_z75_model_code() {
         let mut frame = [0; REPORT_LEN];
         // 按 LEOBOG ONE 的 A75 型号指纹组装的回包夹具。
         frame[..11].copy_from_slice(&[0x13, 0x05, 1, 0, 10, 3, 0, 0, 0, 0, 0x65]);
@@ -175,6 +190,9 @@ mod tests {
         }
         frame[19] ^= 1;
         assert_eq!(parse_shared_keyboard_identity(&frame), None);
+        frame[5..11].copy_from_slice(&[3, 0, 0, 0, 1, 0x8d]);
+        frame[19] = checksum(&frame[..19]);
+        assert_eq!(parse_shared_keyboard_identity(&frame), Some(()));
         frame[5..11].copy_from_slice(&[0x0a, 0, 0, 0, 0, 1]);
         frame[19] = checksum(&frame[..19]);
         assert_eq!(parse_shared_keyboard_identity(&frame), Some(()));

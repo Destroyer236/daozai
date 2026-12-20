@@ -1,4 +1,4 @@
-"""按实测 USB 身份读取 Wave 75、G3 A 和前行者 X87。"""
+"""按实测 USB 身份读取 Wave 75、P75、G3 A 和前行者 X87。"""
 
 import time
 
@@ -111,6 +111,42 @@ class Wave75Provider(_ReceiverProvider):
                 return reply[8], None
         finally:
             device.write(_request(b"\xaa\x11\0\0\x18", self.size))
+        return None
+
+
+class P75Provider(_ReceiverProvider):
+    # 共用接收器，型号以 0x12 回显的键盘 USB 身份为准。实测 0x02 不是官方型号枚举值。
+    # https://github.com/wushuai0802/myfinder-device-battery/issues/1330
+    name = "pmo_p75"
+    device_name = "PMO P75"
+    identity = 0x36B0, 0x3002
+    product = "wireless 2.4g dongle"
+    usage = 0xFF60, 0x0061
+    interface = 1
+
+    @classmethod
+    def matches(cls, row):
+        return super().matches(row) and row.get("p75_report_verified") is True
+
+    def read(self, device):
+        def exchange(cmd, length):
+            prefix = bytes((0xaa, cmd, 0, 0, length))
+            if device.write(_request(prefix, self.size)) != self.size:
+                return None
+            reply = _wait_reply(device, self.size, prefix, 450)
+            return reply if reply and reply[7] == 0x55 else None
+
+        try:
+            if not exchange(0x10, 26):
+                return None
+            info = exchange(0x12, 26)
+            if not info or info[8:14] != b"\xaa\xbb\xb0\x36\x2b\x30":
+                return None
+            battery = exchange(0x30, 24)
+            if battery and 1 <= battery[8] <= 100:
+                return battery[8], None
+        finally:
+            device.write(_request(b"\xaa\x11\0\0\x1a", self.size))
         return None
 
 

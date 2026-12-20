@@ -15,6 +15,7 @@ using System.Drawing.Drawing2D;
 internal sealed class SnowBank
 {
     private const float Repose = .9f;         // tan(休止角)，约 42°
+    private const float MinimumDrawDepth = .7f;
     private readonly bool hasEnds;
     private readonly float phase, initialFill;
     private float maxDepth;
@@ -319,12 +320,19 @@ internal sealed class SnowBank
         return .6f * depths[i] + .2f * (depths[i - 1] + depths[i + 1]);
     }
 
+    internal bool HasVisibleSnow(float depthScale)
+    {
+        foreach (float depth in depths)
+            if (depth * depthScale >= MinimumDrawDepth) return true;
+        return false;
+    }
+
     internal void Draw(Graphics g, float left, float edge, Color top, Color bottom, float depthScale = 1)
     {
         float peak = 0;
         for (int i = 0; i < depths.Length; i++) peak = Math.Max(peak, depths[i]);
         peak *= depthScale;
-        if (peak < .7f) return;
+        if (peak < MinimumDrawDepth) return;
         using (var path = new GraphicsPath())
         {
             float x = left, y = edge - Smooth(0) * depthScale;
@@ -392,6 +400,10 @@ internal sealed class WindowRoof
     internal readonly SnowBank Snow;
     internal float Left { get { return Bounds.Left + 2 * Snow.Scale; } }
     internal float Edge { get { return Bounds.Top; } }
+    internal static Rectangle SnowStrip(Rectangle bounds, float scale)
+    {
+        return Rectangle.FromLTRB(bounds.Left, bounds.Top - (int)(22 * scale), bounds.Right, bounds.Top + 2);
+    }
     private double lastMove;
     private float vx, vy, credit, load;
 
@@ -436,6 +448,12 @@ internal sealed class WindowRoof
         int cloak;
         return Native.IsWindowVisible(window) && !Native.IsIconic(window)
             && (Native.GetDwmFlag(window, 14, out cloak, 4) != 0 || cloak == 0);
+    }
+
+    internal bool MayDrawOn(ScreenLayer layer)
+    {
+        return Exposed && Opacity > 0 && Bounds.Right > layer.Bounds.Left && Bounds.Left < layer.Bounds.Right
+            && Edge >= layer.Bounds.Top && Edge <= layer.WorkArea.Bottom + 16 * Snow.Scale;
     }
 
     internal void RememberFrame(Rectangle visible, Rectangle frame)

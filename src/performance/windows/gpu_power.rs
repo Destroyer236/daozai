@@ -10,6 +10,7 @@ use std::{
 
 pub(super) struct NvidiaPower {
     address: [u32; 3],
+    attached: bool,
     executable: PathBuf,
     in_flight: Option<(Instant, Child)>,
     retry_at: Option<Instant>,
@@ -17,7 +18,7 @@ pub(super) struct NvidiaPower {
 }
 
 impl NvidiaPower {
-    pub(super) fn new(address: [u32; 3]) -> Option<Self> {
+    pub(super) fn new(address: [u32; 3], attached: bool) -> Option<Self> {
         if !valid_pci_address(address) { return None; }
         // Use only the Windows system directory, not CWD, PATH, or environment overrides.
         let mut buf = [0u16; 512];
@@ -25,10 +26,10 @@ impl NvidiaPower {
         if length == 0 || length >= buf.len() { return None; }
         let executable = PathBuf::from(std::ffi::OsString::from_wide(&buf[..length])).join("nvidia-smi.exe");
         if !executable.is_file() { return None; }
-        Some(Self { address, executable, in_flight: None, retry_at: None, recent: None })
+        Some(Self { address, attached, executable, in_flight: None, retry_at: None, recent: None })
     }
 
-    pub(super) fn poll(&mut self, now: Instant, wanted: bool) -> Option<f32> {
+    pub(super) fn poll(&mut self, now: Instant, wanted: bool, load: Option<f32>) -> Option<f32> {
         if !wanted {
             self.cancel();
             self.recent = None;
@@ -60,7 +61,9 @@ impl NvidiaPower {
                 }
             }
         }
-        if self.in_flight.is_none() && self.retry_at.is_none_or(|at| now >= at) {
+        // 不主动唤醒空闲的无输出独显，负载短暂下降时仍收取已发出的查询。
+        let active = self.attached || load.is_some_and(|value| value >= 1.);
+        if active && self.in_flight.is_none() && self.retry_at.is_none_or(|at| now >= at) {
             let [bus, device, function] = self.address;
             // Windows' adapter address has no PCI segment. Never query all cards:
             // this intentionally supports only segment zero here.
@@ -108,6 +111,19 @@ fn parse_power(csv: &str, address: [u32; 3]) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nvidia_power_keeps_a_fresh_sample_when_load_drops_and_clears_it_when_disabled() {
+        let now = Instant::now();
+        let mut power = NvidiaPower {
+            address: [1, 0, 0], attached: false, executable: PathBuf::new(), in_flight: None,
+            retry_at: None, recent: Some((now, 21.)),
+        };
+        assert_eq!(power.poll(now, true, Some(0.1)), Some(21.));
+        assert_eq!(power.poll(now + Duration::from_secs(5), true, None), None);
+        assert!(power.retry_at.is_none(), "空闲的无输出独显不应发起查询");
+        assert_eq!(power.poll(now, false, Some(23.)), None);
+        assert!(power.recent.is_none());
+    }
     #[test]
     fn nvidia_power_requires_a_matching_single_pci_row_and_valid_watts() {
         let card = [1, 0, 0];

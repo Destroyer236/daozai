@@ -43,6 +43,31 @@ test('单次审批和完成回复都沿用原会话', async t => {
   assert.deepEqual(payloads.at(-1), { method: 'complete', id: payloads.at(-1).id, session: session.id, markdown: '# 已完成' });
 });
 
+test('超长中文回复和审批原因按 UTF-8 字符边界截断', async t => {
+  const payloads = [];
+  const hooks = fixture(t, async request => {
+    payloads.push(request);
+    const decision = request.method === 'poll_decision' ? { decision: 'allow_once' } : null;
+    return { ok: true, preview: true, decision };
+  });
+  const emit = (type, data) => hooks.get('session/event')(session, { type, data });
+  const text = '好'.repeat(11000);
+  const reason = '原'.repeat(800);
+  emit('turn/start');
+  emit('tool/call', { name: 'fixture', callId: 'one', arguments: '{"operation":"fixture"}' });
+  emit('assistant/message', { message: { content: [{ type: 'text', text }] } });
+  const answer = await hooks.get('approval/request')({ agent: { session }, toolName: 'fixture', callId: 'one', reason }, () => 'native');
+  assert.equal(answer, 'allowed-once');
+  const status = payloads.find(payload => payload.method === 'status_update');
+  assert.equal(status.interaction.reason, '原'.repeat(766));
+  assert.ok(!status.interaction.reason.includes('\uFFFD'));
+  emit('turn/end');
+  for (let i = 0; i < 50 && !payloads.some(payload => payload.method === 'complete'); i++) await delay(1);
+  const complete = payloads.find(payload => payload.method === 'complete');
+  assert.equal(complete.markdown, '好'.repeat(10666));
+  assert.ok(!complete.markdown.includes('\uFFFD'));
+});
+
 test('单个回调保留多选和自填，权限范围问题交给原界面', async t => {
   const answers = [{ id: 'choice', selected: ['甲', '乙'], custom: '丙' }];
   const sent = [];

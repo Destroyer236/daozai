@@ -70,6 +70,54 @@ def _poll_mouse(vid, pid, matches_channel, source, label, read, *, interface=1):
                          charging_known=charging is not None)]
 
 
+class BloodyR72Provider(Provider):
+    name = "bloody_r72_pro_duo"
+    _snapshot = bytes.fromhex("00 80 FF 00 00 00 00 00 80")
+
+    def poll(self):
+        # Gateway 已限定为同一个物理接收器。Nano 和座充均需同时匹配两个集合。
+        rows = [row for row in hid.enumerate(0x1956)
+                if row["vendor_id"] == 0x1956 and row["product_id"] in (0x3031, 0x3079)
+                and row["usage"] == 1]
+        events = [r for r in rows if r["usage_page"] == 0xFF01]
+        commands = [r for r in rows if r["usage_page"] == 0xFF02]
+        if (len(events) != 1 or len(commands) != 1
+                or events[0]["product_id"] != commands[0]["product_id"]):
+            return []
+        reader, writer = hid.device(), hid.device()
+        try:
+            reader.open_path(events[0]["path"], read_only=True)
+            writer.open_path(commands[0]["path"])
+            caps = writer.get_report_lengths()
+            if (reader.get_report_lengths()["input"] not in (8, 9)
+                    or (caps["input"], caps["output"], caps["feature"]) != (65, 65, 9)):
+                return []
+            # 短读超时后底层保留挂起的读取，握手前先排除旧帧，避免漏掉即时回包。
+            for _ in range(8):
+                if not reader.read(9, 5):
+                    break
+            else:
+                return []
+            if writer.send_feature_report(self._snapshot) != len(self._snapshot):
+                return []
+            deadline = monotonic() + 1.0
+            while monotonic() < deadline:
+                frame = bytes(reader.read(9, 100))
+                if (len(frame) == 8 and frame[:2] == b"\x06\x56"
+                        and frame[2] <= 100 and frame[3:] == bytes(5)):
+                    return [DeviceStatus(self.name, "Bloody R72 Pro Duo", frame[2],
+                                         source=self.name, kind="mouse", charging_known=False)]
+        except (OSError, ValueError):
+            return []
+        finally:
+            for device in (writer, reader):
+                try:
+                    device.close()
+                except OSError:
+                    pass
+        return []
+
+
 class AlienwareAw610mProvider(Provider):
     name = "alienware_aw610m"
 

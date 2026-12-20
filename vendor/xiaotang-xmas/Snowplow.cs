@@ -162,6 +162,13 @@ internal sealed class Snowplow : IDisposable
         bucketSnow = 0;
     }
 
+    internal Rectangle PaintBounds()
+    {
+        // 车身下落时纵向跨越屏幕，横向留出铲斗、轮胎形变和旋转的余量。
+        int extent = (int)Math.Ceiling(Width * 1.5f * scale);
+        return Rectangle.FromLTRB((int)x - extent, Layer.WorkArea.Top, (int)x + extent, Layer.WorkArea.Bottom);
+    }
+
     internal void Draw(Graphics g)
     {
         var state = g.Save();

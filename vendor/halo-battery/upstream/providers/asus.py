@@ -688,6 +688,16 @@ class AsusProvider(Provider):
             self._diag.append(f"  -> {res[2] or str(res[0]) + '%'}{' charging' if res[1] else ''}")
             keep(name, "mouse", res)
 
+        # 战刃 IV Ace 的鼠标报告在 MI_03&Col03，不能套用旧接收器的 MI_02。
+        # https://github.com/wushuai0802/myfinder-device-battery/issues/2825
+        gladius = [d for d in infos if d.get("gladius_iv_verified") is True]
+        if len(gladius) == 1:
+            reply = self._ask(gladius[0]["path"], OMNI_MOUSE_REQUEST, is_omni_mouse_reply, OMNI_PACKET_LENGTH)
+            if reply and len(reply) == OMNI_PACKET_LENGTH and 1 <= reply[5] <= 100:
+                reading = parse_omni_mouse(reply)
+                if reading is not None:
+                    keep("ROG Gladius IV Ace", "mouse", reading)
+
         speednova, keyboard_receivers = self._poll_speednova_keyboard(infos)
         for d in infos:
             pid = d.get("product_id")

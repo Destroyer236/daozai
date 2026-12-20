@@ -1,0 +1,28 @@
+name: 无线设备反馈汇总
+on:
+  workflow_dispatch:
+  issue_comment:
+    types: [created, edited, deleted]
+permissions:
+  contents: read
+  issues: read
+concurrency:
+  group: wireless-feedback-${{ github.event.issue.number || 'manual' }}
+  cancel-in-progress: true
+jobs:
+  review:
+    if: github.event_name == 'workflow_dispatch' || (github.event.issue.number == 267 && !github.event.issue.pull_request)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 校验汇总逻辑
+        run: python3 -m unittest discover -s scripts -p test_wireless_feedback.py
+      - name: 汇总待审核设备
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/267/comments?per_page=100" |
+            python3 scripts/wireless_feedback.py >> "$GITHUB_STEP_SUMMARY"
