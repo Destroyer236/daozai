@@ -709,7 +709,7 @@ impl App {
         self.alerts.retain(|a|a.messenger()!=Some(source));
         if self.notice.as_ref().is_some_and(|a|a.messenger()==Some(source)){self.notice=None;self.notification_bell_until=0.0;}
     }
-    fn mark_messenger(&mut self,source:crate::app::Messenger,pid:u32,window:isize){
+    pub fn mark_messenger(&mut self,source:crate::app::Messenger,pid:u32,window:isize){
         if let Some(index)=self.pending_messengers.iter().position(|u|u.source==source && u.pid==pid){
             if window!=0 && self.pending_messengers[index].window!=window {
                 self.pending_messengers[index].window=window;
@@ -756,7 +756,7 @@ impl App {
         if crate::messenger::Messenger::from_notification_id(&id).is_none() &&
             self.history.iter().any(|a|format!("{} · {}",a.title,a.body)==body
                 || crate::locale::is_english() && format!("{} · {}",a.display_title(),a.display_body())==body){return;}
-        if !self.notification_apps.observe(&id,&app) || !self.settings.notifications{return;}
+        if !self.notification_apps.observe(&id,client.map_or(app.as_str(),|client|client.name())) || !self.settings.notifications{return;}
         let unread=client.map(|client|unread.filter(|u|u.source==client && u.pid!=0).unwrap_or(crate::app::Unread::of(client)));
         if let Some(unread)=unread{self.mark_messenger(unread.source,unread.pid,unread.window);}
         let duration=f64::from(self.settings.notification_duration_ds)/10.0;

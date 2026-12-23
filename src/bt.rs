@@ -16,6 +16,13 @@ mod receivers;
 pub(crate) use receivers::Candidate;
 #[cfg(windows)]
 pub(crate) const MATCH_WINDOW: std::time::Duration = std::time::Duration::from_secs(12);
+// 本体 USB 和增强组件共用扫描节奏，截止后不再为这次适配发起查询。
+#[cfg(windows)]
+fn match_retry(start: std::time::Instant, now: std::time::Instant) -> Option<std::time::Instant> {
+    use std::time::Duration;
+    let last = start + MATCH_WINDOW - Duration::from_millis(600);
+    (now + Duration::from_secs(1) <= last).then(|| (now + Duration::from_secs(3)).min(last))
+}
 #[cfg(windows)]
 pub(crate) mod halo_component;
 #[cfg(windows)]

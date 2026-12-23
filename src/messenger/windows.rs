@@ -247,6 +247,8 @@ pub(crate) fn client_processes(source:Messenger)->Option<Vec<u32>>{
     }
 }
 
+pub(crate) fn qq_flash(pid:u32){super::qq::flash(pid)}
+
 pub enum TaskbarEvent {Status(Messenger,String),Message(Unread,Option<Target>)}
 struct TaskbarEntry {client:Messenger,source:Option<Box<dyn TaskbarSource>>,retry:Option<Instant>,status:String}
 struct ToastEntry {client:Messenger,paths:Vec<String>,history:AccountHistory}
@@ -264,11 +266,27 @@ impl ToastAccounts {
             entry.history.observe(at.unwrap_or(0),if at.is_some(){accounts}else{None});
         }
     }
-    pub fn target(&mut self,client:Messenger,id:u32,created:i64)->Option<Target>{
-        self.entries.iter_mut().find(|entry|entry.client==client)?.history.target(id,created,client.adapter().native.ready)
+    pub fn target(&mut self,client:Messenger,id:u32,created:i64,app:&mut String,single_qq:bool)->(Option<Target>,Vec<Target>){
+        let Some(entry)=self.entries.iter_mut().find(|entry|entry.client==client) else{return (None,vec![]);};
+        let history=&mut entry.history;
+        let choices=history.qq_choices(created);
+        if !choices.is_empty(){
+            let signals=if single_qq{super::qq::flashes(&choices)}else{vec![]};
+            if let Some((target,index))=history.qq_flash_target(id,created,&signals){
+                if (client.adapter().native.ready)(target){
+                    *app=crate::tr!("QQ · 账号 {index}","QQ · Account {index}";);
+                    return (Some(target),choices);
+                }
+            }
+            *app=crate::tr!("QQ · 点击选择账号","QQ · Choose account").into();
+        }
+        (history.target(id,created,client.adapter().native.ready),choices)
     }
-    pub fn retain(&mut self,exists:impl Fn(Messenger,u32,i64)->bool){
-        for entry in &mut self.entries{let client=entry.client;entry.history.retain(|id,created|exists(client,id,created));}
+    pub fn retain(&mut self,exists:impl Fn(Messenger,u32,i64)->bool)->Vec<Unread>{
+        self.entries.iter_mut().flat_map(|entry|{
+            let client=entry.client;
+            entry.history.retain(|id,created|exists(client,id,created))
+        }).collect()
     }
 }
 
@@ -276,9 +294,10 @@ pub struct Runtime {
     processes:HashMap<u32,Option<windows::core::Owned<windows::Win32::Foundation::HANDLE>>>,
     targets:HashMap<Unread,Target>,
     taskbar:Vec<TaskbarEntry>,
+    pub qq_choices:Vec<Target>,
 }
 impl Default for Runtime {
-    fn default()->Self{Self{processes:HashMap::new(),targets:HashMap::new(),taskbar:Messenger::ALL.into_iter()
+    fn default()->Self{Self{processes:HashMap::new(),targets:HashMap::new(),qq_choices:Vec::new(),taskbar:Messenger::ALL.into_iter()
         .filter(|client|client.adapter().native.taskbar.is_some()).map(|client|TaskbarEntry{client,source:None,retry:None,status:String::new()}).collect()}}
 }
 impl Runtime {
@@ -320,11 +339,12 @@ impl Runtime {
                 if entry.source.is_none() && entry.retry.is_none_or(|at|at.elapsed()>=Duration::from_secs(10)){
                     match (entry.client.adapter().native.taskbar.unwrap())(ctx.clone()){
                         Ok(source)=>{entry.source=Some(source);entry.retry=None;}
-                        Err(error)=>{entry.retry=Some(Instant::now());entry.status=format!("{error} · 10 秒后重试");events.push(TaskbarEvent::Status(entry.client,entry.status.clone()));}
+                        Err(error)=>{entry.retry=Some(Instant::now());entry.status=format!("{error} · 10 秒后重试");if entry.client!=Messenger::Qq{events.push(TaskbarEvent::Status(entry.client,entry.status.clone()));}}
                     }
                 }
                 if entry.source.is_some(){format!("正在监听 · {}任务栏闪动时提醒",entry.client.name())}else{entry.status.clone()}
             };
+            if entry.client==Messenger::Qq{continue;} // QQ 仍由系统通知提供状态和正文。
             if entry.status!=status{entry.status=status.clone();events.push(TaskbarEvent::Status(entry.client,status));}
             if let Some(source)=&entry.source{
                 for notice in source.take().into_iter().filter(|notice|notice.pid!=0 || entry.client.adapter().keep_unidentified){
@@ -378,6 +398,11 @@ impl Runtime {
         let process=unsafe{windows::core::Owned::new(process)};
         let started=process_started(*process).ok_or(OpenError::Unavailable)?;
         self.track(Target{unread,started})
+    }
+    pub fn choose_qq(&mut self,owner:HWND)->Result<Option<Unread>,OpenError>{
+        let Some(target)=super::qq::choose(owner,&self.qq_choices)? else{return Ok(None);};
+        self.track(target)?;
+        Ok(Some(target.unread))
     }
     pub fn request(&self,unread:Unread,settings:&Settings)->OpenRequest{
         let allow_tray = (unread.source.adapter().tray_enabled)(settings);
@@ -524,7 +549,7 @@ mod tests {
             fn forget(&self,_:u32){}
         }
         let dropped=Rc::new(Cell::new(false));let taken=Rc::new(Cell::new(0));
-        let mut runtime=Runtime{processes:HashMap::new(),targets:HashMap::new(),taskbar:vec![TaskbarEntry{
+        let mut runtime=Runtime{processes:HashMap::new(),targets:HashMap::new(),qq_choices:Vec::new(),taskbar:vec![TaskbarEntry{
             client:Messenger::Wechat,source:Some(Box::new(Source{dropped:dropped.clone(),taken:taken.clone()})),retry:None,status:String::new(),
         }]};
         let mut settings=Settings::default();settings.notifications=true;settings.wechat_notifications=true;

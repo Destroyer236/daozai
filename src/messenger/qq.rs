@@ -5,7 +5,48 @@ use windows::{core::{w,PCWSTR},Win32::{Foundation::{HWND,LPARAM,WPARAM},System::
 use std::path::PathBuf;
 
 pub(crate) const ADAPTER:NativeAdapter=NativeAdapter{paths,main_frame,accounts:Some(accounts),ready,strict_window:true,
-    open:|target,paths,allow_tray|open(target.unread,paths,allow_tray).map(|_|target),taskbar:None};
+    open:|target,paths,allow_tray|open(target.unread,paths,allow_tray).map(|_|target),taskbar:Some(|ctx|Ok(Box::new(crate::wechat::Listener::for_client(Messenger::Qq,ctx)?)))};
+
+// 闪动只辅助归属，不单独生成通知。仅短时保留进程号与系统时间。
+static FLASHES:std::sync::Mutex<Vec<(i64,u32)>>=std::sync::Mutex::new(Vec::new());
+pub(super) fn flash(pid:u32){
+    let Ok(now)=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else{return;};
+    let at=(now.as_nanos()/100) as i64+116444736000000000;
+    if let Ok(mut items)=FLASHES.lock(){
+        items.retain(|(time,other)|*other!=pid && time.abs_diff(at)<30_000_000);
+        items.push((at,pid));
+    }
+}
+pub(super) fn flashes(choices:&[Target])->Vec<(i64,Target)>{
+    let Ok(items)=FLASHES.lock() else{return vec![];};
+    items.iter().filter_map(|&(at,pid)|{
+        let target=choices.iter().find(|t|t.unread.pid==pid && t.started<=at as u64)?;
+        Some((at,*target))
+    }).collect()
+}
+// 无法从系统通知确认归属时只列出当时在场的客户端，必须明确点选，退出后不自动改绑。
+pub(super) fn choose(owner:HWND,choices:&[Target])->Result<Option<Target>,OpenError>{unsafe{
+    use windows::Win32::Foundation::POINT;
+    let live=accounts(&client_paths(Messenger::Qq)).ok_or(OpenError::Unavailable)?;
+    let mut pos=POINT::default();
+    GetCursorPos(&mut pos).map_err(|_|OpenError::Unavailable)?;
+    let menu=CreatePopupMenu().map_err(|_|OpenError::Unavailable)?;
+    let mut available=false;
+    for (offset,target) in choices.iter().enumerate(){
+        if !live.contains(target){continue;}
+        let index=offset+1;
+        let pid=target.unread.pid;
+        let label=crate::tr!("QQ 账号 {index}  ·  进程 {pid}","QQ account {index}  ·  PID {pid}";);
+        let text=windows::core::HSTRING::from(label);
+        available|=AppendMenuW(menu,MF_STRING,index,PCWSTR(text.as_ptr())).is_ok();
+    }
+    if !available{let _=DestroyMenu(menu);return Err(OpenError::Exited);}
+    let _=SetForegroundWindow(owner);
+    let selected=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pos.x,pos.y,0,owner,None).0;
+    let _=DestroyMenu(menu);
+    Ok(selected.checked_sub(1).and_then(|index|choices.get(index as usize)).copied())
+}}
+
 fn main_frame(class:&str,style:u32,extended:u32)->bool{matches!(class,"Chrome_WidgetWin_1"|"TXGuiFoundation") && frame_style(class,style,extended)}
 fn open(unread:Unread,paths:&[String],_:bool)->Result<(),OpenError>{unsafe{
     let window=HWND(unread.window as *mut _);

@@ -13160,6 +13160,20 @@ fn qq_expired_unidentified_notice_can_be_reopened_and_explicitly_cleared(){
 }
 
 #[test]
+fn qq_tags_follow_the_account_picker_even_when_messages_arrive_in_reverse_order(){
+    use crate::app::{Messenger,Unread};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let a=Unread{source:Messenger::Qq,pid:100,window:11};
+    let b=Unread{source:Messenger::Qq,pid:200,window:22};
+    h.app.qq_order=vec![a,b];
+    h.app.pending_messengers=vec![b,Unread::of(Messenger::Qq),a];
+    assert_eq!((h.app.unread_tag(0),h.app.unread_tag(1),h.app.unread_tag(2)),(Some(2),None,Some(1)));
+    h.app.discard_unread(a);
+    assert_eq!(h.app.unread_tag(0),Some(2));
+}
+
+#[test]
 fn qq_unknown_reminders_are_not_numbered_as_another_known_account(){
     use crate::app::{Messenger,Unread};
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());

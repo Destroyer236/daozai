@@ -29,7 +29,22 @@ pub fn take_surface_failures() -> ([usize; 5], usize) {
     )
 }
 
+/// 每个窗口独立统计连续超时，成功取帧或遇到其他错误后重新计数。
+#[derive(Default)]
+pub struct SurfaceTimeouts(u8);
+
+impl SurfaceTimeouts {
+    /// 单次阻塞仍跳帧，持续阻塞时才重建交换链。
+    pub fn recover(&mut self, timeout: bool) -> bool {
+        self.0 = if timeout { self.0 + 1 } else { 0 };
+        if self.0 < 3 { return false; }
+        self.0 = 0;
+        true
+    }
+}
+
 struct SurfaceState {
+    timeouts: SurfaceTimeouts,
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
     width: u32,
@@ -443,6 +458,7 @@ impl Painter {
             ViewportId::ROOT,
             SurfaceState {
                 surface,
+                timeouts: SurfaceTimeouts::default(),
                 width: size.width.max(1),
                 height: size.height.max(1),
                 alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
@@ -490,6 +506,7 @@ impl Painter {
             viewport_id,
             SurfaceState {
                 surface,
+                timeouts: SurfaceTimeouts::default(),
                 width: size.width,
                 height: size.height,
                 alpha_mode,
@@ -701,7 +718,7 @@ impl Painter {
         let Some(render_state) = self.render_state.as_mut() else {
             return vsync_sec;
         };
-        let Some(surface_state) = self.surfaces.get(&viewport_id) else {
+        let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
             return vsync_sec;
         };
 
@@ -759,6 +776,7 @@ impl Painter {
                 renderer.free_texture(id);
             }
         };
+        let stalled = surface_state.timeouts.recover(matches!(output_frame, Err(wgpu::SurfaceError::Timeout)));
         let output_frame = match output_frame {
             Ok(frame) => frame,
             Err(err) => {
@@ -791,7 +809,7 @@ impl Painter {
                 #[cfg(all(windows, feature = "direct-composition"))]
                 if surface_state.dcomp.is_some() {
                     self.direct_composition_error = match err {
-                        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                        _ if stalled || matches!(err, wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                             Self::configure_surface(surface_state, render_state, &self.configuration)
                                 .err()
                         }
@@ -800,7 +818,7 @@ impl Painter {
                     return vsync_sec;
                 }
 
-                if matches!(
+                if stalled || matches!(
                     (*self.configuration.on_surface_error)(err),
                     SurfaceErrorAction::RecreateSurface
                 ) {

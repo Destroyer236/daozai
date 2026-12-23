@@ -720,7 +720,8 @@ unsafe fn avoidance_for_window(foreground:HWND,island:RECT,pid:u32,settings:&cra
 pub enum Incoming {
     Revoked,
     Status(String),
-    Message(String, String, String, Option<crate::messenger::Target>),
+    Message(String, String, String, Option<crate::messenger::Target>, Vec<crate::messenger::Target>),
+    Removed(crate::messenger::Unread),
 }
 #[path="toast_source.rs"]
 mod toast_source;
@@ -984,19 +985,25 @@ fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::Notification
                     let (version,body)=baseline.observe(number,created,client,tracked,body);
                     current.insert(number,version);
                     if let Some(body)=body{
-                        let target=client.filter(|client|client.adapter().capture==crate::messenger::Capture::SystemToast).map(|client|(client,accounts.target(client,number,created)))
-                            .and_then(|(client,target)|{
-                                if target.is_none(){crate::messenger::windows::trace(format!("通知 {id}·创建 {created} 未能绑定 {} 账号",client.name()));}
-                                target
-                            });
-                        if !body.trim().is_empty(){messages.push((created,app,id,body,target));}
+                        if !body.trim().is_empty(){messages.push((created,number,app,id,body,client));}
                     }
                 }
-                baseline.finish(current,complete);
-                accounts.retain(|client,id,created|baseline.previous.as_ref().and_then(|items|items.get(&id)).is_some_and(|item|item.created==created && item.client==Some(client)));
+                // 同一批有多条 QQ 通知时，不能把一次闪动分配给多个账号的消息。
+                let single_qq=messages.iter().filter(|m|m.5==Some(crate::messenger::Messenger::Qq)).count()==1;
                 messages.sort_by_key(|item|item.0);
-                for (_,app,id,body,target) in messages {
-                    if !send(Incoming::Message(app,id,body,target)){return Ok(());}
+                let messages:Vec<_>=messages.into_iter().map(|(created,number,mut app,id,body,client)|{
+                    let (target,choices)=client.filter(|client|client.adapter().capture==crate::messenger::Capture::SystemToast)
+                        .map(|client|accounts.target(client,number,created,&mut app,single_qq)).unwrap_or_default();
+                    (app,id,body,target,choices)
+                }).collect();
+                baseline.finish(current,complete);
+                if complete {
+                    for unread in accounts.retain(|client,id,created|baseline.previous.as_ref().and_then(|items|items.get(&id)).is_some_and(|item|item.created==created && item.client==Some(client))){
+                        if !send(Incoming::Removed(unread)){return Ok(());}
+                    }
+                }
+                for (app,id,body,target,choices) in messages {
+                    if !send(Incoming::Message(app,id,body,target,choices)){return Ok(());}
                 }
                 let status=match filter{crate::messenger::NotificationFilter::Only(client)=>crate::tr!("仅监听 {} · {channels}", "Listening to {} only · {channels}";client.name()),crate::messenger::NotificationFilter::All=>crate::tr!("正在监听 Windows 通知 · 当前可见 {count} 条\n{channels}", "Listening to Windows notifications · Visible: {count}\n{channels}";)};
                 if status!=last_status {

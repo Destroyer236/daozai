@@ -148,17 +148,18 @@ pub(crate) struct AccountHistory {
     client:Messenger,
     previous:Option<(i64,Option<Vec<Target>>)>,
     current:Option<(i64,Option<Vec<Target>>)>,
-    single_since:Option<i64>,
+    stable_since:Option<i64>,
     targets:HashMap<u32,(i64,Option<Target>)>,
 }
 impl AccountHistory {
-    pub(crate) fn new(client:Messenger)->Self{Self{client,previous:None,current:None,single_since:None,targets:HashMap::new()}}
+    pub(crate) fn new(client:Messenger)->Self{Self{client,previous:None,current:None,stable_since:None,targets:HashMap::new()}}
     pub(crate) fn observe(&mut self,at:i64,accounts:Option<Vec<Target>>){
         let accounts=accounts.filter(|accounts|accounts.iter().all(|target|target.unread.source==self.client));
-        // 连续单账号区间可覆盖延迟到达的通知，多开、采样失败或长时间暂停后重新计时。
-        self.single_since=match(self.current.as_ref(),accounts.as_ref()){
+        // 同一组账号可覆盖延迟到达的通知，账号变化、采样失败或长时间暂停后重新计时。
+        self.stable_since=match(self.current.as_ref(),accounts.as_ref()){
             (Some((last,Some(previous))),Some(current)) if at>*last && at.checked_sub(*last).is_some_and(|gap|gap<=30_000_000)=>{
-                match(previous.as_slice(),current.as_slice()){([a],[b]) if a==b=>Some(self.single_since.unwrap_or(*last)),_=>None}
+                (current.len()==previous.len() && current.iter().all(|t|previous.contains(t)))
+                    .then_some(self.stable_since.unwrap_or(*last))
             },
             _=>None,
         };
@@ -177,13 +178,54 @@ impl AccountHistory {
         })().filter(|target|ready(*target));
         self.targets.insert(id,(created,target));target
     }
+    // 多开时只接受通知前后两次采样均在场的同一组进程，编号按启动顺序固定。
+    fn qq_choices(&self,created:i64)->Vec<Target>{
+        let (Some(from),Some((to,Some(live))))=(self.stable_since,&self.current) else{return vec![];};
+        if self.client!=Messenger::Qq || live.len()<2 || from>=created || created>*to{
+            return vec![];
+        }
+        let mut choices=live.clone();
+        choices.sort_by_key(|t|(t.started,t.unread.pid));
+        if choices.iter().enumerate().any(|(i,t)|choices[..i].iter().any(|v|v.unread.pid==t.unread.pid)){return vec![];}
+        choices
+    }
+
+    fn qq_flash_target(&mut self,id:u32,created:i64,flashes:&[(i64,Target)])->Option<(Target,usize)>{
+        let choices=self.qq_choices(created);
+        if choices.is_empty(){return None;}
+        // 同一通知的正文更新不能改绑。两个客户端同时闪动时留给用户选择。
+        let target=match self.targets.get(&id).filter(|(at,_)|*at==created){
+            Some((_,target))=>(*target)?,
+            None=>{
+                let mut matches=flashes.iter().filter(|(at,_)|at.abs_diff(created)<=7_500_000).map(|(_,t)|*t);
+                let first=matches.next()?;
+                if !matches.all(|other|other==first){return None;}
+                first
+            }
+        };
+        let index=choices.iter().position(|t|*t==target)?;
+        self.targets.insert(id,(created,Some(target)));
+        Some((target,index+1))
+    }
+
     fn stable_account(&self)->Option<(i64,i64,Target)>{
         let (from,Some(previous))=self.previous.as_ref()? else{return None;};
         let (to,Some(current))=self.current.as_ref()? else{return None;};
         if to.checked_sub(*from)? > 30_000_000 || to<=from{return None;}
-        match(previous.as_slice(),current.as_slice()){([a],[b]) if a==b=>Some((self.single_since?,*to,*a)),_=>None}
+        match(previous.as_slice(),current.as_slice()){([a],[b]) if a==b=>Some((self.stable_since?,*to,*a)),_=>None}
     }
-    pub(crate) fn retain(&mut self,exists:impl Fn(u32,i64)->bool){self.targets.retain(|id,(created,_)|exists(*id,*created));}
+    pub(crate) fn retain(&mut self,exists:impl Fn(u32,i64)->bool)->Vec<Unread>{
+        let mut removed=Vec::new();
+        let unread=|target:Option<Target>|target.map_or(Unread::of(self.client),|t|t.unread);
+        self.targets.retain(|id,(created,target)|{
+            if exists(*id,*created){return true;}
+            let key=unread(*target);
+            if !removed.contains(&key){removed.push(key);}
+            false
+        });
+        removed.retain(|key|!self.targets.values().any(|(_,target)|unread(*target)==*key));
+        removed
+    }
 }
 
 fn wechat_icon(c:&Card,x:f32,y:f32){
@@ -205,6 +247,39 @@ fn qq_icon(c:&Card,x:f32,y:f32){
 mod tests {
     use super::*;
     #[test]
+    fn qq_multiple_clients_require_a_unique_matching_flash(){
+        let a=Target{unread:Unread{source:Messenger::Qq,pid:21,window:101},started:7};
+        let b=Target{unread:Unread{pid:22,window:102,..a.unread},started:8};
+        let mut history=AccountHistory::new(Messenger::Qq);
+        history.observe(10_000_000,Some(vec![a,b]));
+        history.observe(20_000_000,Some(vec![b,a]));
+        let created=18_000_000;
+        assert_eq!(history.target(1,created,|_|true),None);
+        assert_eq!(history.qq_flash_target(2,created,&[(created,b)]),Some((b,2)));
+        assert_eq!(history.qq_flash_target(3,created,&[(created,b),(created,a)]),None);
+        assert_eq!(history.qq_flash_target(4,created,&[(1,a)]),None);
+        assert_eq!(history.qq_flash_target(5,created,&[(created,Target{started:9,..a})]),None);
+        assert_eq!(history.qq_flash_target(2,created,&[(created,a)]),Some((b,2)));
+        history.observe(25_000_000,Some(vec![a,b]));
+        assert_eq!(history.qq_flash_target(2,created,&[]),Some((b,2)));
+        assert_eq!(history.qq_flash_target(1,created,&[(created,a)]),None);
+        history.observe(30_000_000,Some(vec![a]));
+        assert_eq!(history.qq_flash_target(2,created,&[(created,a)]),None);
+    }
+
+    #[test]
+    fn qq_only_remove_badge_after_the_last_notification_for_that_client_disappears(){
+        let mut history=AccountHistory::new(Messenger::Qq);
+        let target=Target{unread:Unread{source:Messenger::Qq,pid:21,window:101},started:7};
+        history.targets.insert(10,(11,Some(target)));
+        history.targets.insert(12,(13,Some(target)));
+        history.targets.insert(14,(15,None));
+        assert!(history.retain(|id,_|id!=10).is_empty());
+        assert_eq!(history.retain(|id,_|id==14),[target.unread]);
+        assert_eq!(history.retain(|_,_|false),[Unread::of(Messenger::Qq)]);
+    }
+
+    #[test]
     fn qq_logo_has_no_pale_fringe_around_the_black_head(){
         let image=image::load_from_memory(include_bytes!("../assets/qq-client.png")).unwrap().into_rgba8();
         for y in image.height()/5..image.height()/3{
@@ -219,7 +294,11 @@ mod tests {
             assert_eq!(Messenger::from_notification_id(adapter.notification_id),Some(client));
             assert!(!adapter.process_names.is_empty());
             #[cfg(windows)]{
-                assert_eq!(adapter.native.taskbar.is_some(),adapter.capture==Capture::Taskbar);
+                assert_eq!(adapter.native.taskbar.is_some(),adapter.capture==Capture::Taskbar || client==Messenger::Qq);
+                if client==Messenger::Qq{
+                    assert_eq!(adapter.capture,Capture::SystemToast);
+                    assert!(!suppresses_toast("QQ",adapter.notification_id,u8::MAX));
+                }
             }
         }
         assert_eq!(Messenger::from_notification_id(" qq "),Some(Messenger::Qq));

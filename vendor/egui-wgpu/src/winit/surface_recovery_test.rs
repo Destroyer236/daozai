@@ -91,6 +91,15 @@ pub fn verify_dx12_surface_recovery() {
     draw(&mut painter, texture.id(), false);
     state.device.poll(wgpu::Maintain::Wait);
     let buffer_count = || state.device.get_internal_counters().hal.buffers.read();
+    // 模拟远程桌面切换时连续超时，确认交换链重新配置后恢复正常提交。
+    for count in [1, 2, 0, 1] {
+        painter.surface_error_for_test = Some(wgpu::SurfaceError::Timeout);
+        draw(&mut painter, texture.id(), false);
+        assert_eq!(painter.surfaces[&ViewportId::ROOT].timeouts.0, count);
+    }
+    draw(&mut painter, texture.id(), false);
+    assert_eq!(painter.surfaces[&ViewportId::ROOT].timeouts.0, 0);
+    state.device.poll(wgpu::Maintain::Wait);
     let baseline = buffer_count();
     assert!(baseline > 0, "回归测试需要启用 DX12 缓冲计数");
 

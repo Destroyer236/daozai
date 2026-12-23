@@ -238,6 +238,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn consecutive_timeouts_recover_without_reconfiguring_every_frame() {
+        let mut window=eframe::egui_wgpu::winit::SurfaceTimeouts::default();
+        assert!(!window.recover(true));
+        assert!(!window.recover(false));
+        for _ in 0..2 {
+            assert!(!window.recover(true));
+            assert!(!window.recover(true));
+            assert!(window.recover(true));
+        }
+    }
+
+    #[test]
     fn opengl_20_failure_retries_without_opengl(){
         let mut attempts=0;
         let result=run_with(false,eframe::NativeOptions::default(),|options|{

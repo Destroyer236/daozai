@@ -700,6 +700,12 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wp: WPARAM, lp: LPA
             }
             if message==state.message && matches!(wp.0, FLASH | 4 | 0x8004) {
                 let target=HWND(lp.0 as *mut _);
+                if state.source==crate::messenger::Messenger::Qq {
+                    if wp.0==FLASH && matches(target,&state.paths){
+                        crate::messenger::windows::qq_flash(window_pid(target));
+                    }
+                    return DefSubclassProc(hwnd,message,wp,lp);
+                }
                 let foreground=foreground_main_pid(state.source,&state.paths);
                 let ours=matches(target,&state.paths);
                 if ours {

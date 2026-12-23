@@ -966,7 +966,12 @@ impl eframe::App for Shell {
                 while let Ok(event)=rx.try_recv(){match event {
                     daozai::system::Incoming::Revoked=>{self.app.settings.read_notifications=false;self.app.settings.save();},
                     daozai::system::Incoming::Status(s)=>self.app.listener_status=s,
-                    daozai::system::Incoming::Message(a,id,b,target)=>{
+                    daozai::system::Incoming::Removed(unread)=>self.app.discard_unread(unread),
+                    daozai::system::Incoming::Message(a,id,b,target,choices)=>{
+                        if app::Messenger::from_notification_id(&id)==Some(app::Messenger::Qq) {
+                            self.app.qq_order=choices.iter().map(|t|t.unread).collect();
+                            if target.is_none(){self.messengers.qq_choices=choices;}
+                        }
                         if target.is_some_and(|target|self.messengers.track(target)==Err(OpenError::Exited)){continue;}
                         self.app.receive_notification_from(a,id,b,target.map(|target|target.unread));
                     }
@@ -1160,9 +1165,12 @@ impl eframe::App for Shell {
         let page_animating = self.app.render_compat_running && out.expanded
             && !self.app.is_plugin_status_page() && ctx.requested_repaint_last_pass();
         #[cfg(windows)]
-        let interactive_transition = !hidden_now && (out.interactive_transition || page_animating);
+        let page_interval=page_animation_interval(out.expanded && out.animating && !out.interactive_transition
+            && !self.app.is_plugin_status_page(),out.repaint_after,self.interaction_interval);
         #[cfg(windows)]
-        let visual_interval=if page_animating || !out.animating {self.interaction_interval} else {out.repaint_after.max(self.interaction_interval)};
+        let interactive_transition = !hidden_now && (out.interactive_transition || page_animating || page_interval.is_some());
+        #[cfg(windows)]
+        let visual_interval=page_interval.unwrap_or_else(||if page_animating || !out.animating {self.interaction_interval} else {out.repaint_after.max(self.interaction_interval)});
         #[cfg(windows)]
         let last_transition_frame = std::mem::replace(&mut self.was_interactive_transition,interactive_transition);
 
@@ -1389,6 +1397,19 @@ impl eframe::App for Shell {
                             messenger::windows::trace(format!("唤起 {} 账号 {}：未开始，上一次唤起还没结束",unread.source.name(),unread.pid));
                             self.app.messenger_unavailable(OpenError::Busy.message(unread.source));ctx.request_repaint();continue;
                         }
+                        let mut unread=unread;
+                        if unread.source==app::Messenger::Qq && unread.unidentified() && !self.messengers.qq_choices.is_empty(){
+                            let Some(native)=&self.native else{continue;};
+                            match self.messengers.choose_qq(native.hwnd()){
+                                Ok(Some(chosen))=>{
+                                    self.app.discard_unread(unread);
+                                    self.app.mark_messenger(chosen.source,chosen.pid,chosen.window);
+                                    unread=chosen;
+                                }
+                                Ok(None)=>continue,
+                                Err(error)=>{self.app.messenger_unavailable(error.message(unread.source));continue;}
+                            }
+                        }
                         match self.messengers.request(unread,&self.app.settings).start(ctx.clone()){
                             Ok(rx)=>self.tray_opening=Some((unread,rx)),
                             Err(error)=>{
@@ -1554,9 +1575,15 @@ impl eframe::App for Shell {
         }
         self.app.mail_reader_ui(ctx);
         // 交互切换以帧起点为准，扣掉本帧已经花费的时间。
+        #[cfg(windows)] let paced=out.interactive_transition || page_interval.is_some();
         #[cfg(windows)] let repaint_after=if hidden_now {Duration::from_secs(1)}
-            else if interactive_transition {visual_interval.saturating_sub(self.frame_at.elapsed())}
-            else {out.repaint_after};
+            else if paced && visual_interval<=self.interaction_interval {
+                // 下一帧入口已按显示器周期限速，避免事件循环再次等待一个刷新周期。
+                Duration::ZERO
+            } else {
+                animation_delay(if paced {visual_interval}else{out.repaint_after},
+                    self.frame_at.elapsed(),out.animating || out.interactive_transition)
+            };
         #[cfg(not(windows))] let repaint_after=out.repaint_after;
         schedule_repaint(ctx,repaint_after);
         // 只记慢帧：卡顿反馈时能直接看出是渲染慢还是输入被吞（页面/展开状态一并记下）。
@@ -1706,6 +1733,17 @@ fn transition_readback_wait(last:Option<Instant>,now:Instant,screen:Duration,vis
     (!wait.is_zero()).then_some(wait)
 }
 
+#[cfg(any(windows,test))]
+fn page_animation_interval(active:bool,period:Duration,screen:Duration)->Option<Duration>{
+    // 展开的普通页面动画最多按 60 Hz 交付，收起、低频内容和插件保留自己的节奏。
+    (active && period<=Duration::from_secs_f64(1.0/30.0))
+        .then(||period.min(daozai::display_layout::DEFAULT_INTERACTION_INTERVAL).max(screen))
+}
+
+fn animation_delay(period:Duration,elapsed:Duration,animating:bool)->Duration{
+    if animating {period.saturating_sub(elapsed)} else {period}
+}
+
 fn schedule_repaint(ctx:&egui::Context,interval:Duration){
     // egui 会预减一帧；本程序自行调度刷新，补回后才能保持实际的等待间隔。
     let predicted=ctx.input(|i|Duration::from_secs_f32(i.predicted_dt));
@@ -1727,6 +1765,24 @@ mod repaint_tests {
             delay=output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         }
         delay
+    }
+
+    #[test]
+    fn expanded_page_uses_display_cadence_without_a_settings_window(){
+        let sixty=Duration::from_nanos(16_666_667);
+        let thirty=Duration::from_secs_f64(1.0/30.0);
+        assert_eq!(page_animation_interval(true,thirty,sixty),Some(sixty));
+        assert_eq!(page_animation_interval(true,thirty,thirty),Some(thirty));
+        assert_eq!(page_animation_interval(false,thirty,sixty),None);
+        assert_eq!(page_animation_interval(true,Duration::from_secs(1),sixty),None);
+    }
+
+    #[test]
+    fn animation_deadline_includes_frame_work_with_settings_closed(){
+        let period=Duration::from_nanos(16_666_667);
+        assert_eq!(animation_delay(period,Duration::from_millis(6),true),period-Duration::from_millis(6));
+        assert_eq!(animation_delay(period,Duration::from_millis(20),true),Duration::ZERO);
+        assert_eq!(animation_delay(period,Duration::from_millis(6),false),period);
     }
 
     #[test]

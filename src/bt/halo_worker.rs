@@ -111,13 +111,15 @@ impl Snapshot {
         if let Some(start) = match_started {
             let end = start + super::MATCH_WINDOW;
             if self.observed < end && targets.receivers.iter().any(|receiver| {
-                !self.devices.iter().any(|r| {
+                let mut members = self.devices.iter().filter(|r| {
                     r.usb_instance.as_deref() == Some(receiver.usb_instance.as_str())
-                        && r.level.is_some() && r.online != Some(false)
-                        && r.sampled_at.is_some_and(|at| at >= start)
+                }).peekable();
+                members.peek().is_none() || members.any(|r| {
+                    r.level.is_none() || r.online == Some(false)
+                        || r.sampled_at.is_none_or(|at| at < start)
                 })
             }) {
-                return (self.observed + Duration::from_secs(3)).min(end);
+                return super::match_retry(start, self.observed).unwrap_or(self.observed + POLL_INTERVAL);
             }
         }
         self.observed + POLL_INTERVAL
@@ -161,8 +163,9 @@ impl Shared {
         state.stopped || state.targets.is_none()
     }
 
-    fn publish(&self, targets: &Arc<Targets>, mut snapshot: Snapshot) {
+    fn publish(&self, targets: &Arc<Targets>, mut snapshot: Snapshot) -> Instant {
         let mut state = self.state();
+        let mut next = snapshot.next_poll(targets, state.match_started);
         if !state.stopped
             && state
                 .targets
@@ -208,8 +211,11 @@ impl Shared {
                     .collect();
                 snapshot.devices.extend(missing);
             }
+            // 本轮完全缺席的成员只在合并后的快照中可见，也要检查它的采样时间。
+            next = next.min(snapshot.next_poll(targets, state.match_started));
             state.latest = Some(Arc::new(snapshot));
         }
+        next
     }
 }
 
@@ -266,7 +272,9 @@ impl Worker {
             })
         });
         state.latest = None;
-        state.match_started = None;
+        if state.targets.is_none() {
+            state.match_started = None;
+        }
         self.shared.changed.notify_all();
     }
 
@@ -439,11 +447,17 @@ fn supervise(exe: &Path, shared: &Shared) {
             shared.wait(shared.state(), CHECK);
             continue;
         };
-        shared.state().latest = None;
         if failed && !shared.cancelled() {
-            let deadline = Instant::now() + RETRY_INTERVAL;
-            while !shared.cancelled() && Instant::now() < deadline {
-                shared.wait(shared.state(), CHECK);
+            let now = Instant::now();
+            let mut state = shared.state();
+            let scan = state.match_started;
+            let deadline = scan.and_then(|start| super::match_retry(start, now)).unwrap_or(now + RETRY_INTERVAL);
+            if !scan.is_some_and(|start| now < start + super::MATCH_WINDOW) {
+                state.latest = None;
+            }
+            while !state.stopped && state.targets.is_some() && state.match_started == scan && Instant::now() < deadline {
+                shared.wait(state, CHECK);
+                state = shared.state();
             }
         }
     }
@@ -566,7 +580,6 @@ fn exchange(
             shared.wait(state, CHECK.min(next_poll - started));
             continue;
         }
-        let match_started = state.match_started;
         drop(state);
         tx.try_send((id, targets.clone()))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
@@ -575,8 +588,7 @@ fn exchange(
         };
         let observed = Instant::now();
         let snapshot = validate_reply(reply, id, &targets, started, observed)?;
-        next_poll = snapshot.next_poll(&targets, match_started);
-        shared.publish(&targets, snapshot);
+        next_poll = shared.publish(&targets, snapshot);
         previous = Some(targets);
         id += 1;
     }
@@ -897,8 +909,35 @@ mod tests {
             let cached = poll(next, vec![mouse.clone(), late]);
             assert!(cached.next_poll(&targets, Some(start)) <= start + super::super::MATCH_WINDOW);
         }
+        let mut sibling = mouse.clone();
+        sibling["key"] = json!("second-member");
+        sibling["level"] = Value::Null;
+        let second = reading(Some(SECOND), true, Some(0));
+        let partial = poll(retry, vec![mouse, sibling, second]);
+        assert_eq!(partial.next_poll(&targets, Some(start)), retry + Duration::from_secs(3));
         let end = start + super::super::MATCH_WINDOW;
         assert_eq!(poll(end, vec![]).next_poll(&targets, Some(start)), end + POLL_INTERVAL);
+    }
+
+    #[test]
+    fn smart_match_retries_when_one_known_member_is_missing_from_the_reply() {
+        let worker = Worker { shared: Arc::new(Shared::default()), thread: None };
+        worker.set_targets(1, vec![receiver(FIRST)]);
+        let start = Instant::now();
+        let old = start - Duration::from_secs(1);
+        let mut sibling = reading(Some(FIRST), true, Some(0));
+        sibling["key"] = json!("second");
+        let targets = worker.shared.state().targets.clone().unwrap();
+        let snapshot = validate_reply(reply(vec![sibling.clone()]), 4, &targets, old, old).unwrap();
+        worker.shared.publish(&targets, snapshot);
+        worker.refresh(start);
+        let targets = worker.shared.state().targets.clone().unwrap();
+        let first = reading(Some(FIRST), true, Some(0));
+        let snapshot = validate_reply(reply(vec![first.clone()]), 4, &targets, start, start).unwrap();
+        let due = worker.shared.publish(&targets, snapshot);
+        assert_eq!(due, start + Duration::from_secs(3));
+        let snapshot = validate_reply(reply(vec![first, sibling]), 4, &targets, due, due).unwrap();
+        assert_eq!(worker.shared.publish(&targets, snapshot), due + POLL_INTERVAL);
     }
 
     #[test]

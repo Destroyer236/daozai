@@ -455,7 +455,8 @@ impl Enhancement {
         if self.worker.is_none() && self.retry_after.is_none_or(|at| now >= at) {
             let path = self.executable.as_ref()?.clone();
             self.worker = halo_worker::Worker::spawn(path).ok();
-            self.retry_after = Some(now + Duration::from_secs(15));
+            self.retry_after = Some(self.pending_match.and_then(|start| super::match_retry(start, now))
+                .unwrap_or(now + Duration::from_secs(15)));
             if let Some(worker) = &self.worker {
                 worker.set_targets(self.generation, self.targets.clone());
             }
@@ -725,6 +726,7 @@ fn run_scans(
                 if let (Some(reply), true, Some(ids)) = (request, scanned, &instances) {
                     battery.refresh(now);
                     if !enhancement.targets.is_empty() {
+                        enhancement.retry_after = None;
                         enhancement.pending_match = Some(now);
                     }
                     let _ = reply.send(match_candidates(ids, devices, &battery, &enhancement));

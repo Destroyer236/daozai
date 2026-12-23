@@ -176,32 +176,54 @@ impl SwitchKeys {
 #[cfg(windows)]
 mod shortcuts {
     use super::*;
-    use std::cell::RefCell;
+    use std::sync::{Arc,Mutex,mpsc};
     use windows::Win32::{Foundation::{HINSTANCE,LPARAM,LRESULT,WPARAM},System::LibraryLoader::GetModuleHandleW,UI::WindowsAndMessaging::*};
-    thread_local!{static KEYS:RefCell<SwitchKeys>=RefCell::new(SwitchKeys::default());}
-    pub struct Shortcuts(HHOOK);
+    thread_local!{static KEYS:Arc<Mutex<SwitchKeys>>=Arc::default();}
+    pub struct Shortcuts {
+        pub(super) thread_id:u32,
+        keys:Arc<Mutex<SwitchKeys>>,
+        thread:Option<std::thread::JoinHandle<()>>,
+    }
     impl Shortcuts {
-        pub fn start()->Option<Self>{unsafe{
-            Some(Self(SetWindowsHookExW(WH_KEYBOARD_LL,Some(on_key),HINSTANCE(GetModuleHandleW(None).ok()?.0),0).ok()?))
-        }}
-        pub fn allows(&self,context:(usize,usize))->bool{KEYS.with(|keys|keys.borrow_mut().allows(context,Instant::now()))}
-        pub fn clear(&self){KEYS.with(|keys|keys.borrow_mut().clear());SWITCH_AT.store(0,std::sync::atomic::Ordering::Relaxed);}
+        pub fn start()->Option<Self>{
+            // Windows 同步等待低级钩子返回。独立泵消息，避免交换链阻塞时拖住其他程序的键盘输入。
+            let (tx,rx)=mpsc::sync_channel(1);
+            let thread=std::thread::Builder::new().name("daozai-input".into()).spawn(move||unsafe{
+                let mut msg=MSG::default();
+                let _=PeekMessageW(&mut msg,None,0,0,PM_NOREMOVE);
+                let Ok(module)=GetModuleHandleW(None) else{return;};
+                let Ok(hook)=SetWindowsHookExW(WH_KEYBOARD_LL,Some(on_key),HINSTANCE(module.0),0) else{return;};
+                let id=windows::Win32::System::Threading::GetCurrentThreadId();
+                if tx.send((id,KEYS.with(Arc::clone))).is_ok(){
+                    while GetMessageW(&mut msg,None,0,0).0>0 { DispatchMessageW(&msg); }
+                }
+                let _=UnhookWindowsHookEx(hook);
+            }).ok()?;
+            let (thread_id,keys)=rx.recv().ok()?;
+            Some(Self{thread_id,keys,thread:Some(thread)})
+        }
+        pub fn allows(&self,context:(usize,usize))->bool{self.keys.lock().is_ok_and(|mut keys|keys.allows(context,Instant::now()))}
+        pub fn clear(&self){if let Ok(mut keys)=self.keys.lock(){keys.clear();}SWITCH_AT.store(0,std::sync::atomic::Ordering::Relaxed);}
     }
     impl Drop for Shortcuts {
-        fn drop(&mut self){unsafe{let _=UnhookWindowsHookEx(self.0);}}
+        fn drop(&mut self){
+            if unsafe{PostThreadMessageW(self.thread_id,WM_QUIT,WPARAM(0),LPARAM(0))}.is_ok(){
+                if let Some(thread)=self.thread.take(){let _=thread.join();}
+            }
+        }
     }
     unsafe extern "system" fn on_key(code:i32,wp:WPARAM,lp:LPARAM)->LRESULT{
         if code==0 {
             let event=&*(lp.0 as *const KBDLLHOOKSTRUCT);
             if !event.flags.contains(LLKHF_INJECTED){
                 let down=matches!(wp.0 as u32,WM_KEYDOWN|WM_SYSKEYDOWN);
-                crate::native::click_through_key_changed(event.vkCode, down);
+                crate::native::post_click_through_key(event.vkCode, down);
                 let foreground=GetForegroundWindow();
                 let thread=GetWindowThreadProcessId(foreground,None);
                 let mut info=GUITHREADINFO{cbSize:std::mem::size_of::<GUITHREADINFO>()as u32,..Default::default()};
                 let focus=if GetGUIThreadInfo(thread,&mut info).is_ok()&&!info.hwndFocus.0.is_null(){info.hwndFocus}else{foreground};
                 KEYS.with(|keys|{
-                    let mut keys=keys.borrow_mut();keys.key(event.vkCode,down,(foreground.0 as usize,focus.0 as usize),Instant::now());
+                    let Ok(mut keys)=keys.try_lock() else{return;};keys.key(event.vkCode,down,(foreground.0 as usize,focus.0 as usize),Instant::now());
                     if keys.pending.is_some(){SWITCH_AT.store(windows::Win32::System::SystemInformation::GetTickCount64(),std::sync::atomic::Ordering::Relaxed);}
                 });
             }
@@ -363,6 +385,14 @@ mod tests {
         assert!(!keys.allows((2,22),now));assert!(!keys.allows(context,now));
         keys.key(0xa0,true,context,now);keys.key(0xa0,false,(2,22),now);
         assert!(!keys.allows((2,22),now),"切换窗口后释放旧窗口按键不能重新触发提示");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn shortcut_listener_pumps_keys_off_the_render_thread(){
+        let listener=Shortcuts::start().unwrap();
+        assert_ne!(listener.thread_id,unsafe{windows::Win32::System::Threading::GetCurrentThreadId()});
+        listener.clear();
+        assert!(!listener.allows((1,11)));
     }
     #[cfg(windows)]
     #[test]
