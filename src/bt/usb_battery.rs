@@ -315,6 +315,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lightspeed_only_queries_listed_receivers_with_unambiguous_ids() {
+        let mut poller = Poller::new();
+        let devices: Vec<_> = ["C539", "C53D", "C541", "C545", "C547", "C54D", "C53F", "C543", "C548"]
+            .into_iter().map(|pid| Device {
+                id: format!(r"usb:USB\VID_046D&PID_{pid}\FIXTURE"),
+                kind: DeviceKind::Receiver24G,
+                ..Default::default()
+            }).collect();
+        poller.sync(&devices, None, Instant::now(), false);
+        for device in &devices[..6] {
+            assert_eq!(poller.protocol(&device.id), Some(BatteryProtocol::LogitechHidpp20), "{}", device.id);
+        }
+        for device in &devices[6..] {
+            assert_eq!(poller.protocol(&device.id), None, "{}", device.id);
+        }
+    }
+
+    #[test]
     fn hidpp_paired_mouse_uses_verified_model_and_clears_it_on_unplug() {
         let now = Instant::now();
         let id = r"usb:USB\VID_046D&PID_C54D\MODEL";
