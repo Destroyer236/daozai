@@ -94,6 +94,7 @@ pub(super) fn read_om6239(instance: &str) -> NativeRead {
     NativeRead {
         battery,
         device_name,
+        ..Default::default()
     }
 }
 

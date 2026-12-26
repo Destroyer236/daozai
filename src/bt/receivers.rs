@@ -43,7 +43,19 @@ fn shared_receiver_name(name: &str) -> bool {
         || (name.contains("键盘") && name.contains("鼠标"))
 }
 
-fn named_device_kind(name: &str) -> Option<DeviceKind> {
+// LIGHTSPEED 的硬件 ID 可复用，只接受接收器或配对设备明确报告的型号。
+pub(super) fn superlight_name(product: &str) -> Option<&'static str> {
+    match product.trim().to_ascii_lowercase().as_str() {
+        "pro x superlight 2" | "g pro x superlight 2" => Some("罗技 G PRO X SUPERLIGHT 2"),
+        "pro x superlight 2 dex" | "g pro x superlight 2 dex" => Some("罗技 G PRO X SUPERLIGHT 2 DEX"),
+        _ => None,
+    }
+}
+
+pub(super) fn named_device_kind(name: &str) -> Option<DeviceKind> {
+    if matches!(name, "罗技 G PRO X SUPERLIGHT 2" | "罗技 G PRO X SUPERLIGHT 2 DEX" | "前行者 X23 Pro 无线接收器") {
+        return Some(DeviceKind::Mouse);
+    }
     if shared_receiver_name(name) {
         return None;
     }
@@ -137,7 +149,7 @@ fn receiver_snapshot_with_metadata(
                     }
                     "VID_04F3&PID_026F" => match read_product().as_str() {
                         "mbf1000 pro" | "mofii mbf1000 pro" => "魔比风 MBF1000 Pro",
-                        "x23 pro" | "eweadn x23 pro" => "前行者 X23 Pro 无线接收器",
+                        "x23 pro" | "eweadn x23 pro" | "x23 pro receiver" => "前行者 X23 Pro 无线接收器",
                         _ => "04F3:026F 2.4G 鼠标接收器",
                     },
                     "VID_3554&PID_FB3E" => match read_product().as_str() {
@@ -182,6 +194,7 @@ fn receiver_snapshot_with_metadata(
                         "hw098sc-2" | "bow hw098sc-2" | "航世 hw098sc-2" => "航世 HW098SC-2 2.4G 接收器",
                         _ => listed,
                     },
+                    "VID_046D&PID_C54D" => superlight_name(&read_product()).unwrap_or(listed),
                     _ => listed,
                 }
             };
@@ -1228,6 +1241,12 @@ mod tests {
     #[test]
     fn wireless_mouse_and_keyboard_receivers_use_specific_identities() {
         for (hardware, product, expected) in [
+            ("04F3&PID_026F", "X23 Pro Receiver", "前行者 X23 Pro"),
+            ("04F3&PID_026F", "MBF1000 Pro", "魔比风 MBF1000 Pro"),
+            ("04F3&PID_026F", "2.4G Mouse", "04F3:026F"),
+            ("046D&PID_C54D", "PRO X SUPERLIGHT 2", "罗技 G PRO X SUPERLIGHT 2"),
+            ("046D&PID_C54D", "PRO X SUPERLIGHT 2 DEX", "罗技 G PRO X SUPERLIGHT 2 DEX"),
+            ("046D&PID_C54D", "USB Receiver", "罗技 LIGHTSPEED 接收器"),
             ("3554&PID_FA09", "Hi86 Keyboard", "LEOBOG Hi86"),
             ("3554&PID_FA09", "2.4G Wireless Receiver", "CompX"),
             ("3837&PID_1018", "MCHOSE A7 V3", "迈从 A7 V3"),

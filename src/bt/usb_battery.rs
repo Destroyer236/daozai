@@ -15,12 +15,13 @@ const MAX_READS: usize = 4;
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(20);
 
-type Read = fn(&str, BatteryProtocol) -> usb_battery_protocols::NativeRead;
+type Read = fn(&str, BatteryProtocol, bool) -> usb_battery_protocols::NativeRead;
 
 #[derive(Default)]
 struct TargetUpdate {
     reading: Option<BatteryReading>,
     device_name: Option<&'static str>,
+    ambiguous: bool,
 }
 
 // 页面启停也不能让同一个物理实例同时收发两组请求。
@@ -85,6 +86,7 @@ struct Target {
     task: Option<Receiver<TargetUpdate>>,
     reading: Option<BatteryReading>,
     device_name: Option<&'static str>,
+    receiver_label: Option<(String, Option<DeviceKind>)>,
 }
 
 impl Target {
@@ -96,6 +98,7 @@ impl Target {
             task: None,
             reading: None,
             device_name: None,
+            receiver_label: None,
         }
     }
 
@@ -115,7 +118,6 @@ impl Target {
             Err(TryRecvError::Disconnected) => TargetUpdate::default(),
         };
         self.task = None;
-        let scanning = self.match_started.is_some_and(|start| now < start + super::MATCH_WINDOW);
         let fresh = result.reading.as_ref().is_some_and(|r| {
             self.match_started.is_none_or(|start| r.observed >= start)
         });
@@ -125,11 +127,11 @@ impl Target {
         } else {
             self.retry(now);
         }
-        // 唤醒期间保留上次读数的原始时间，展示时仍受 FRESH_FOR 限制。
-        if result.reading.is_some() || !scanning {
+        // 单次漏读沿用原始时间，poll 仍按 FRESH_FOR 过期。换设备时不能沿用旧值。
+        if result.ambiguous || result.reading.is_some() || result.device_name.is_some() && result.device_name != self.device_name {
             self.reading = result.reading;
         }
-        if result.device_name.is_some() {
+        if result.ambiguous || result.device_name.is_some() {
             self.device_name = result.device_name;
         }
     }
@@ -180,10 +182,12 @@ impl Poller {
             if enhancement_available && protocol == BatteryProtocol::InphicIn10 {
                 continue;
             }
-            let target = previous
+            let mut target = previous
                 .remove(&device.id)
                 .filter(|old| old.protocol == protocol)
                 .unwrap_or_else(|| Target::new(protocol, now));
+            // 新枚举的名称和图标优先于上次扫描的快照。
+            target.receiver_label = None;
             self.targets.insert(device.id.clone(), target);
         }
     }
@@ -221,7 +225,14 @@ impl Poller {
             if let Some(target) = self.targets.get_mut(&device.id) {
                 target.collect(now);
                 if let Some(name) = target.device_name {
-                    device.name = name.into();
+                    if device.name != name {
+                        let previous = std::mem::replace(&mut device.name, name.into());
+                        target.receiver_label.get_or_insert((previous, device.receiver_icon_kind));
+                        device.receiver_icon_kind = super::receivers::named_device_kind(name).or(device.receiver_icon_kind);
+                    }
+                } else if let Some((name, kind)) = target.receiver_label.take() {
+                    device.name = name;
+                    device.receiver_icon_kind = kind;
                 }
                 device.reading = target
                     .reading
@@ -238,10 +249,11 @@ impl Poller {
                     };
                     let (tx, rx) = mpsc::channel();
                     let (protocol, read) = (target.protocol, self.read);
+                    let identify = device.reading.is_none() && device.id.starts_with(r"usb:USB\VID_046D&PID_C54D\");
                     let worker = thread::Builder::new()
                         .name("daozai-usb-battery".into())
                         .spawn(move || {
-                            let result = read(&slot.0, protocol);
+                            let result = read(&slot.0, protocol, identify);
                             let reading = result
                                 .battery
                                 .filter(|(percent, _)| *percent <= 100)
@@ -256,6 +268,7 @@ impl Poller {
                             let _ = tx.send(TargetUpdate {
                                 reading,
                                 device_name: result.device_name,
+                                ambiguous: result.ambiguous,
                             });
                             drop(slot);
                         });
@@ -291,7 +304,7 @@ pub(crate) fn native_receiver_fixture(hardware: &str, level: u8) -> Device {
         reading: Some(BatteryReading::new(
             level, BatterySource::UsbReceiver, now, Some(false),
         )),
-        device_name: None,
+        ..Default::default()
     }).unwrap();
     battery.poll(std::slice::from_mut(&mut device), now, |_| true);
     device
@@ -300,6 +313,78 @@ pub(crate) fn native_receiver_fixture(hardware: &str, level: u8) -> Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidpp_paired_mouse_uses_verified_model_and_clears_it_on_unplug() {
+        let now = Instant::now();
+        let id = r"usb:USB\VID_046D&PID_C54D\MODEL";
+        let device = Device { id: id.into(), kind: DeviceKind::Receiver24G, ..Default::default() };
+        let mut devices = [device.clone()];
+        let mut poller = Poller::new();
+        poller.sync(&devices, None, now, false);
+        let (tx, rx) = mpsc::channel();
+        poller.targets.get_mut(id).unwrap().task = Some(rx);
+        tx.send(TargetUpdate {
+            reading: Some(BatteryReading::new(63, BatterySource::UsbReceiver, now, Some(false))),
+            device_name: Some("罗技 G PRO X SUPERLIGHT 2"),
+            ..Default::default()
+        }).unwrap();
+        poller.poll(&mut devices, now, |_| true);
+        assert_eq!(devices[0].name, "罗技 G PRO X SUPERLIGHT 2");
+        assert_eq!(devices[0].icon_kind(), DeviceKind::Mouse);
+        assert_eq!(devices[0].battery, Some(63));
+        poller.invalidate(id);
+        devices[0] = device;
+        poller.poll(&mut devices, now, |_| true);
+        assert_eq!(devices[0].icon_kind(), DeviceKind::Receiver24G);
+        assert!(devices[0].battery.is_none());
+        assert!(devices[0].name.is_empty());
+    }
+
+    #[test]
+    fn hidpp_multiple_slots_clear_previous_single_device_sample() {
+        let now = Instant::now();
+        let id = r"usb:USB\VID_046D&PID_C54D\MULTI";
+        let mut devices = [Device {
+            id: id.into(), name: "罗技 LIGHTSPEED 接收器".into(),
+            kind: DeviceKind::Receiver24G, ..Default::default()
+        }];
+        let mut poller = Poller::new();
+        poller.sync(&devices, None, now, false);
+        let target = poller.targets.get_mut(id).unwrap();
+        target.reading = Some(BatteryReading::new(79, BatterySource::UsbReceiver, now, None));
+        target.device_name = Some("罗技 G PRO X SUPERLIGHT 2");
+        poller.poll(&mut devices, now, |_| true);
+        assert_eq!(devices[0].icon_kind(), DeviceKind::Mouse);
+        let (tx, rx) = mpsc::channel();
+        poller.targets.get_mut(id).unwrap().task = Some(rx);
+        tx.send(TargetUpdate { ambiguous: true, ..Default::default() }).unwrap();
+        poller.poll(&mut devices, now + POLL_INTERVAL, |_| true);
+        assert_eq!(devices[0].name, "罗技 LIGHTSPEED 接收器");
+        assert_eq!(devices[0].icon_kind(), DeviceKind::Receiver24G);
+        assert!(devices[0].reading.is_none() && devices[0].battery.is_none());
+    }
+
+    #[test]
+    fn missed_native_poll_keeps_the_sample_only_until_its_original_expiry() {
+        let start = Instant::now();
+        let id = r"usb:USB\VID_046D&PID_C54D\TEST";
+        let mut devices = [Device { id:id.into(), kind:DeviceKind::Receiver24G, ..Default::default() }];
+        let mut poller = Poller::new();
+        poller.sync(&devices, None, start, false);
+        let target = poller.targets.get_mut(id).unwrap();
+        target.reading = Some(BatteryReading::new(0, BatterySource::UsbReceiver, start, Some(false)));
+        let (tx, rx) = mpsc::channel();
+        target.task = Some(rx);
+        tx.send(TargetUpdate::default()).unwrap();
+        let missed = start + POLL_INTERVAL;
+        poller.poll(&mut devices, missed, |_| true);
+        assert_eq!(devices[0].battery, Some(0));
+        assert_eq!(devices[0].reading.as_ref().unwrap().observed, start);
+        assert_eq!(poller.targets[id].next_read, missed + RETRY_INTERVAL);
+        poller.poll(&mut devices, start + FRESH_FOR + Duration::from_millis(1), |_| true);
+        assert!(devices[0].reading.is_none() && devices[0].battery.is_none());
+    }
 
     #[test]
     fn smart_match_retries_every_native_protocol_until_a_fresh_level() {
@@ -317,7 +402,7 @@ mod tests {
         let complete = |target: &mut Target, now, reading| {
             let (tx, rx) = mpsc::channel();
             target.task = Some(rx);
-            tx.send(TargetUpdate { reading, device_name: None }).unwrap();
+            tx.send(TargetUpdate { reading, ..Default::default() }).unwrap();
             target.collect(now);
         };
         poller.refresh(start);
@@ -369,7 +454,7 @@ mod tests {
         let id = devices[0].id.clone();
         let now = Instant::now();
         let mut battery = Poller::new();
-        battery.read = |_, _| usb_battery_protocols::NativeRead::default();
+        battery.read = |_, _, _| usb_battery_protocols::NativeRead::default();
         battery.sync(&devices, None, now, false);
         assert!(battery.targets.is_empty());
         battery.sync(&devices, Some(&package), now, false);
@@ -382,7 +467,7 @@ mod tests {
                 now,
                 Some(false),
             )),
-            device_name: None,
+            ..Default::default()
         })
         .unwrap();
         battery.poll(&mut devices, now, |_| false);
@@ -428,7 +513,7 @@ mod tests {
                         now,
                         Some(level == 50),
                     )),
-                    device_name: None,
+                    ..Default::default()
                 })
                 .unwrap();
             } else {
@@ -524,6 +609,7 @@ mod tests {
                 Some(false),
             )),
             device_name: Some("英菲克 INX SE"),
+            ..Default::default()
         })
         .unwrap();
         battery.poll(&mut devices, now, |_| true);
