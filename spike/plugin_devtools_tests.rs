@@ -271,6 +271,21 @@ fn local_reload_releases_a_removed_pinned_capability() -> Result<()> {
 }
 
 #[test]
+fn script_renders_rows_with_nested_string_callbacks() -> Result<()> {
+    let source = br#"
+        function cleanText(text) {
+            return text.split('\n').map(line => line.replace(/[ \t]+$/g, '')).join('\n');
+        }
+        function makeRow(text) { return cleanText(text); }
+        function render(rows) { return rows.map(makeRow).join(' '); }
+        function refresh() { return {card: render(['a ', 'b '])}; }
+    "#;
+    let result = run_script(source, "main.js", "{}".into(), INVOCATION, &mut Vec::new())?;
+    assert_eq!(result, r#"{"card":"a b"}"#);
+    Ok(())
+}
+
+#[test]
 fn limits_script_logs_and_locates_syntax_and_runtime_errors() -> Result<()> {
     let mut logs = Vec::new();
     let source = "function refresh() { for (let j = 0; j < 25; ++j) console.log('测'.repeat(220), j); return {}; }";

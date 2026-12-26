@@ -152,6 +152,10 @@ keyring = { version = "3", features = ["windows-native"] }
 egui-wgpu = { version = "0.31", default-features = false, features = ["surface-test"] }
 pollster = "0.4"
 
+# 未优化的 MSVC 代码会让普通嵌套回调耗尽 128 KiB 脚本栈。
+[profile.dev.package.rquickjs-sys]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = true
