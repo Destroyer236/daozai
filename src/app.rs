@@ -5363,6 +5363,10 @@ impl App {
         let (prev_w,prev_h)=(self.w.pos,self.h.pos);
         self.w.step(dt);
         self.h.step(dt);
+        // 侧边长胶囊展开到短页面时，回弹不能越过页面底边，否则整行快捷键会被裁掉一帧。
+        if self.open && prev_h>=self.h.target && self.h.pos<self.h.target && self.side() && self.page_shortcuts_enabled() {
+            self.h.snap(self.h.target);
+        }
         if follow_width {self.page_width.pos=self.w.pos;self.page_width.vel=self.w.vel;}
         // 常驻条比展开面板还宽时（比如开了综合监测），展开是「由宽变窄」。宽高各走各的弹簧会出现又宽又高的空黑框。
         // 这时宽度不再单独弹，直接跟着高度的进度走：同一个动作里一边往下长一边收窄，收起时反过来，和短岛一样一气呵成。

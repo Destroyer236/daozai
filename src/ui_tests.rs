@@ -9192,6 +9192,35 @@ fn bottom_page_shortcuts_follow_the_installed_plugin_and_saved_preference() {
 
 #[cfg(feature = "sdk-js")]
 #[test]
+fn side_page_shortcuts_stay_visible_once_revealed() {
+    use crate::app::{FOCUS_PAGE,MUSIC_PAGE,TODO_PAGE};
+    use crate::model::Dock;
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for dock in [Dock::Left,Dock::Right] {
+        let mut h=H::new();
+        install_page_shortcuts_fixture(&mut h);
+        h.app.plugins.enable(SHORTCUT_FIXTURE_ID,true).unwrap();
+        h.app.settings.dock=dock;
+        let pages=[TODO_PAGE,MUSIC_PAGE,FOCUS_PAGE];
+        h.app.settings.visible_pages=std::array::from_fn(|page|pages.contains(&page));
+        for _ in 0..64 {frame_control_draw(&mut h,None,vec![]);}
+        // 侧边有多项常驻时，竖向胶囊比展开后的音乐页高。
+        h.app.h.snap(300.0);
+        h.app.show_page(MUSIC_PAGE);
+        let id=egui::Id::new(("card",true,("page-shortcut",MUSIC_PAGE)));
+        let mut visible=false;
+        for frame in 0..100 {
+            frame_control_draw(&mut h,None,vec![]);
+            let shown=h.ctx.read_response(id).is_some();
+            assert!(!visible || shown,"{dock:?} 展开时第 {frame} 帧快捷栏消失，岛高 {} 页高 {}",h.app.h.pos,h.app.page_height.pos);
+            visible=shown;
+        }
+        assert!(visible);
+    }
+}
+
+#[cfg(feature = "sdk-js")]
+#[test]
 fn bottom_page_shortcuts_share_a_row_with_dots_on_every_dock() {
     use crate::app::{FOCUS_PAGE,MUSIC_PAGE,TODO_PAGE};
     use crate::model::Dock;
