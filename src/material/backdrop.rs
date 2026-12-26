@@ -211,6 +211,11 @@ pub struct Backdrop {
 }
 
 impl Backdrop {
+    pub(super) fn reset_session(&mut self) {
+        // 锁屏和窗口重建时丢弃所有像素及抓屏资源，保留成功采样记录供恢复时重试。
+        *self = Self { revision: self.revision, ..Self::default() };
+    }
+
     pub(super) fn retry_at(&self) -> Option<Instant> {
         self.retry_at
     }
@@ -1016,6 +1021,21 @@ mod tests {
         assert!(backdrop.current(geometry).is_some());
         assert!(backdrop.retry_at().is_none());
         assert_eq!(backdrop.retry_delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_temporary_failure_after_unlock_retries_without_retaining_old_pixels() {
+        let geometry = geometry();
+        let mut backdrop = Backdrop::default();
+        backdrop.apply_sample(geometry, Instant::now(), Some(plate(geometry).bgra));
+        backdrop.reset_session();
+        assert!(backdrop.current(geometry).is_none());
+        backdrop.fail("恢复显示器时临时不可用".into());
+        let retry = backdrop.retry_at().expect("已正常显示的材质应自动恢复");
+        assert!(backdrop.failed.is_none());
+        backdrop.apply_sample(geometry, retry, Some(plate(geometry).bgra));
+        assert!(backdrop.current(geometry).is_some());
+        assert_eq!(backdrop.retry_at(), None);
     }
 
     #[test]

@@ -1115,6 +1115,9 @@ impl eframe::App for Shell {
         #[cfg(all(windows, feature = "sdk-material"))]
         if !env.material_active {
             if let Some(material) = &mut self.material { material.suspend(); }
+            if self.app.material_capture_forced {
+                Self::restore_capture_preference(&mut self.app, self.native.as_mut());
+            }
         }
         // 普通全屏允许触摸临时唤醒，游戏防误触期间始终隐藏。
         #[cfg(windows)]

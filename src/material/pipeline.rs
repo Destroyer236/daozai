@@ -49,6 +49,7 @@ pub(super) struct Pipeline {
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     pub(super) needs_backdrop: bool,
+    pub(super) animated_overlay: bool,
     backdrop: Option<BackdropTexture>,
 }
 
@@ -61,7 +62,8 @@ struct BackdropTexture {
 impl Pipeline {
     pub(super) fn new(state: &egui_wgpu::RenderState, shader: &str) -> Result<Self, String> {
         let source = format!("{PRELUDE}\n{shader}");
-        let (_, needs_backdrop) = validate_shader(&source)?;
+        let (module, needs_backdrop) = validate_shader(&source)?;
+        let animated_overlay = !needs_backdrop && reads_clock(&module);
         let device = &state.device;
         with_error_scopes(device, || {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -158,6 +160,7 @@ impl Pipeline {
                 uniform,
                 sampler,
                 needs_backdrop,
+                animated_overlay,
                 backdrop: None,
             }
         })
@@ -291,6 +294,18 @@ pub(crate) fn validate_plugin_shader(shader: &str) -> Result<(), String> {
     validate_shader(&format!("{PRELUDE}\n{shader}")).map(|_| ())
 }
 
+fn reads_clock(module: &wgpu::naga::Module) -> bool {
+    use wgpu::naga::Expression::{AccessIndex, GlobalVariable};
+    // 只识别材质主函数对 Frame 第五个字段 env.x（秒）的直接读取，避免静态描边持续刷新。
+    module.functions.iter().any(|(_, f)| f.name.as_deref() == Some("material") &&
+        f.expressions.iter().any(|(_, expr)| {
+            let AccessIndex { base, index: 0 } = *expr else { return false };
+            let AccessIndex { base, index: 4 } = f.expressions[base] else { return false };
+            let GlobalVariable(handle) = f.expressions[base] else { return false };
+            module.global_variables[handle].name.as_deref() == Some("frame")
+        }))
+}
+
 fn validate_shader(source: &str) -> Result<(wgpu::naga::Module, bool), String> {
     use wgpu::naga::{front::wgsl, valid};
 
@@ -378,6 +393,16 @@ mod tests {
     #[test]
     fn built_in_lens_shader_validates_with_the_material_prelude() {
         validate_shader(&format!("{PRELUDE}\n{}", super::super::GLASS_LENS_SHADER)).unwrap();
+    }
+
+    #[test]
+    fn material_clock_ignores_comments_scale_and_unused_helpers() {
+        for (value, animated) in [("frame.env.x", true), ("frame.env.z", false), ("0.5", false)] {
+            let source = format!("{PRELUDE}\n// frame.env.x\nfn unused() -> f32 {{ return frame.env.x; }}\nfn material(input: MaterialIn) -> vec4<f32> {{ return vec4<f32>({value}); }}");
+            let (module, needs_backdrop) = validate_shader(&source).unwrap();
+            assert!(!needs_backdrop);
+            assert_eq!(reads_clock(&module), animated);
+        }
     }
 
     #[test]
