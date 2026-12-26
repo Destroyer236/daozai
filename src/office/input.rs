@@ -99,6 +99,11 @@ fn leading(text: &str, now: NaiveDateTime, strict: bool) -> Option<(NaiveDateTim
     let time = match clock {
         Some((mut hour, minute)) => {
             match part {
+                Some("凌晨") if hour == 12 => hour = 0,
+                Some("晚上" | "傍晚") if hour == 12 => {
+                    hour = 0;
+                    day += Duration::days(1);
+                }
                 Some("下午" | "傍晚" | "晚上") if hour < 12 => hour += 12,
                 Some("中午") if hour < 3 => hour += 12,
                 // 只说「三点」时，办公场景默认指下午。
@@ -176,6 +181,23 @@ mod tests {
             ("周一 复盘", "复盘", "12-28 09:00"),
         ] {
             assert_eq!(at(text), (title.into(), due.into()), "{text}");
+        }
+    }
+
+    #[test]
+    fn midnight_respects_the_named_evening_and_calendar_boundaries() {
+        for (text, due) in [
+            ("凌晨12点 提交", "12-23 00:00"),
+            ("明天凌晨十二点 提交", "12-23 00:00"),
+            ("晚上12点 提交", "12-23 00:00"),
+            ("今晚十二点半 提交", "12-23 00:30"),
+            ("明晚12:15 提交", "12-24 00:15"),
+            ("周二晚上12点 提交", "12-23 00:00"),
+            ("12月31日晚上12点 提交", "01-01 00:00"),
+            ("明天中午十二点 提交", "12-23 12:00"),
+            ("明天12:00 提交", "12-23 12:00"),
+        ] {
+            assert_eq!(at(text), ("提交".into(), due.into()), "{text}");
         }
     }
 
