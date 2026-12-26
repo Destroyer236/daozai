@@ -1668,9 +1668,10 @@ impl Package {
         if output.pinned.as_ref().is_some_and(|pinned| !has(Surface::IslandPinned) || !pinned.valid()) {
             return Err(fail("常驻位需要声明 island.pinned 并返回符合格式的 pinned"));
         }
-        if let Some(pinned) = &output.pinned {
+        if let Some(pinned) = &mut output.pinned {
             pinned.validate_canvas(self)?;
             pinned.validate_primary(self, output.status.as_ref())?;
+            pinned.expires_at = output.status.as_ref().and_then(|status| status.expires_at);
         }
         if !ready {
             output.status = None;
@@ -2643,7 +2644,7 @@ impl LocalPlugins {
             self.source_settings_pending.retain(|id| !belongs(id));
             self.device_use.retain(|id| !belongs(id));
         }
-        self.pinned.retain_outputs(|id| !belongs(id));
+        self.pinned.retain_outputs(|id, _| !belongs(id));
         for (id, job) in &self.jobs {
             if belongs(id) {
                 job.cancelled.store(true, Ordering::Release);

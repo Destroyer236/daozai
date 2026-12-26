@@ -24,6 +24,8 @@ const ORDER_FILE: &str = "island-pinned.json";
 #[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Pinned {
+    #[serde(skip)]
+    pub(super) expires_at: Option<i64>,
     text: Option<String>,
     value: Option<PinnedValue>,
     icon: Option<PinnedIcon>,
@@ -132,6 +134,10 @@ fn valid_text(text: &str, max: usize) -> bool {
 }
 
 impl Pinned {
+    fn fresh_at(&self, now: i64) -> bool {
+        self.expires_at.is_none_or(|at| now < at)
+    }
+
     fn primary_entries(&self) -> impl Iterator<Item = &PinnedPrimary> {
         self.primary.iter().chain(self.canvas.iter().flat_map(Slides::all)
             .chain(self.side_canvas.iter()).filter_map(|slide| slide.primary.as_ref()))
@@ -641,6 +647,7 @@ pub(super) struct PinnedState {
     pub(super) order: Vec<String>,
     order_unreadable: bool,
     pub(super) output: BTreeMap<String, Pinned>,
+    next_expiry: Option<i64>,
     started: BTreeMap<String, Instant>,
     reserve_width: Option<(f32, f32)>,
 }
@@ -648,7 +655,8 @@ pub(super) struct PinnedState {
 impl PinnedState {
     pub(super) fn offers_primary(&self, id: &str, matches: impl Fn(&PinnedPrimary) -> bool) -> bool {
         let Some(output) = self.output.get(id) else { return false };
-        if output.masked() || !self.order.iter().any(|pinned| pinned == id) { return false; }
+        if !output.fresh_at(chrono::Utc::now().timestamp()) || output.masked()
+            || !self.order.iter().any(|pinned| pinned == id) { return false; }
         match &output.canvas {
             Some(slides) => slides.all().iter().chain(output.side_canvas.iter())
                 .filter_map(|slide| slide.primary.as_ref().or(output.primary.as_ref())).any(matches),
@@ -693,6 +701,7 @@ impl PinnedState {
             return;
         }
         if let Some(value) = value {
+            self.next_expiry = self.next_expiry.into_iter().chain(value.expires_at).min();
             self.output.insert(id.into(), value.clone());
         } else {
             self.output.remove(id);
@@ -702,9 +711,10 @@ impl PinnedState {
         }
     }
 
-    pub(super) fn retain_outputs(&mut self, mut keep: impl FnMut(&str) -> bool) {
+    pub(super) fn retain_outputs(&mut self, mut keep: impl FnMut(&str, &Pinned) -> bool) {
         let count = self.output.len();
-        self.output.retain(|id, _| keep(id));
+        self.output.retain(|id, output| keep(id, output));
+        self.next_expiry = self.output.values().filter_map(|output| output.expires_at).min();
         if self.output.len() != count {
             self.reserve_width = None;
         }
@@ -731,6 +741,10 @@ impl PinnedState {
         instant: Instant,
         now: chrono::DateTime<chrono::Utc>,
     ) -> (Vec<PinnedDisplay>, Option<Duration>) {
+        // 切换详情入口时状态页会暂时清空，常驻位仍按同一次输出的期限撤下。
+        if self.next_expiry.is_some_and(|at| at <= now.timestamp()) {
+            self.retain_outputs(|_, output| output.fresh_at(now.timestamp()));
+        }
         if suppressed {
             return (Vec::new(), None);
         }
@@ -747,7 +761,8 @@ impl PinnedState {
             let turn_elapsed = Duration::from_millis((elapsed.as_millis() % ROTATION.as_millis()) as u64);
             display.elapsed = ROTATION.mul_f64((turn / count) as f64) + turn_elapsed;
             let rotate = (count > 1).then(|| ROTATION - turn_elapsed);
-            next = next.into_iter().chain(update).chain(rotate).min();
+            let expiry = output.expires_at.map(|at| Duration::from_millis((at * 1000 - now.timestamp_millis()) as u64));
+            next = next.into_iter().chain(update).chain(rotate).chain(expiry).min();
             displays.push(display);
         }
         (displays, next)
@@ -779,7 +794,9 @@ impl LocalPlugins {
     }
 
     pub(crate) fn pinned_preview(&self, id: &str, ui: &eframe::egui::Ui) -> Option<PinnedDisplay> {
-        let (mut display, _) = self.pinned.output.get(id)?.display_slide(chrono::Utc::now(), 0);
+        let now = chrono::Utc::now();
+        let output = self.pinned.output.get(id).filter(|pin| pin.fresh_at(now.timestamp()))?;
+        let (mut display, _) = output.display_slide(now, 0);
         display.plugin = id.into();
         display.preview = true;
         if !self.attach_pinned_images(&mut display) { return None; }
@@ -1177,6 +1194,42 @@ mod tests {
                 assert!(width(ui, json!({"text":"假期"})) < short);
             });
         });
+    }
+
+    #[test]
+    fn pinned_deadlines_do_not_expire_other_items_or_a_renewed_reading() -> Result<()> {
+        let id = "sensor.gpu";
+        let mut state = PinnedState::default();
+        state.order = vec![id.into(), "other.item".into()];
+        let mut pin: Pinned = serde_json::from_value(json!({"text":"GPU 71%","primary":{"view":"gpu"}}))?;
+        pin.expires_at = Some(90);
+        state.set_output(id, Some(&pin));
+        state.set_output("other.item", Some(&serde_json::from_value(json!({"text":"时间"}))?));
+        let start = Instant::now();
+        let frame = |state: &mut PinnedState, ms| state.displays(
+            false, start + Duration::from_millis(ms), chrono::DateTime::from_timestamp_millis(ms as i64).unwrap(),
+        );
+        for ms in [9000, 10000, 60000, 89999] {
+            let (items, delay) = frame(&mut state, ms);
+            assert_eq!(items.len(), 2);
+            assert_eq!(delay, Some(Duration::from_millis(90000 - ms)));
+        }
+        assert!(!state.offers_primary(id, |_| true));
+        pin.expires_at = Some(100);
+        state.set_output(id, Some(&pin));
+        let (items, delay) = frame(&mut state, 90000);
+        assert_eq!(items.len(), 2);
+        assert_eq!(delay, Some(Duration::from_secs(10)));
+        state.reserve_width = Some((1.0, 123.0));
+        assert!(state.displays(true, start, chrono::DateTime::from_timestamp(100, 0).unwrap()).0.is_empty());
+        assert_eq!(state.reserve_width, None);
+        let (items, delay) = frame(&mut state, 100000);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "时间");
+        assert_eq!(delay, None);
+        assert_eq!(state.order[0], id);
+        assert!(serde_json::from_value::<Pinned>(json!({"text":"旧值","expires_at":100})).is_err());
+        Ok(())
     }
 
     #[test]

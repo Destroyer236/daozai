@@ -265,6 +265,33 @@ fn canvas_invalid_image_is_reported_in_status_and_devtools() -> Result<()> {
 }
 
 #[test]
+fn status_expiry_retires_the_pinned_reading_until_a_fresh_result_arrives() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let id = "fixture.expiring";
+    let path = fixture.plugin(id, "status", &["status.page", "island.pinned", "storage"], json!({}), r#"
+        function refresh(input) {
+            const expires = input.storage || 1;
+            return {status:{state:"running",label:"监控",expires_at:expires},pinned:{text:"GPU 71%"}};
+        }
+    "#)?;
+    let mut host = fixture.host();
+    host.install(&path)?;
+    host.enable(id, true)?;
+    host.set_pinned(id, true)?;
+    settle(&mut host, false);
+    assert_eq!(status(&host, id).1, StatusHealth::Stale);
+    assert!(host.pinned_displays(false).0.is_empty(), "过期读数仍在常驻位");
+
+    host.records.get_mut(id).unwrap().storage = json!(chrono::Utc::now().timestamp() + 90);
+    host.next.remove(id);
+    settle(&mut host, false);
+    let (pins, next) = host.pinned_displays(false);
+    assert_eq!(pins[0].text, "GPU 71%");
+    assert!(next.is_some_and(|delay| delay <= Duration::from_secs(90)));
+    Ok(())
+}
+
+#[test]
 fn script_timeout_retries_without_marking_saved_status_or_pinned_content_invalid() -> Result<()> {
     let fixture = Fixture::new()?;
     let id = "fixture.timeout";
