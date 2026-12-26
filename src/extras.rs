@@ -2006,6 +2006,12 @@ fn release_support_images(ctx: &egui::Context) {
     release_support_image(ctx, SUPPORT_RECENT);
     release_support_image(ctx, SUPPORT_WALL);
 }
+
+fn release_settings_images(ctx: &egui::Context) {
+    release_support_images(ctx);
+    #[cfg(feature="sdk-js")]
+    crate::sdk_spike::local::release_settings_covers(ctx);
+}
 pub(crate) fn settings_control_row(ui:&mut egui::Ui,title:&str,label_width:f32,controls:impl FnOnce(&mut egui::Ui)->egui::Response)->egui::Response{
     ui.horizontal(|ui|{
         // 同一张卡片里的控件左缘对齐：标签列至少 SETTINGS_LABEL_W。
@@ -3299,7 +3305,7 @@ impl App {
             self.settings_search.clear();
             self.settings_search_selection = None;
             self.settings_search_focus = None;
-            if self.window_layout().close(){release_support_images(ctx);}
+            if self.window_layout().close(){release_settings_images(ctx);}
             release_support_codes(ctx);
             self.music_picker.open=false;
             self.weather_source.close();
@@ -4828,7 +4834,7 @@ impl App {
             if before!=format!("{:?}",self.settings){self.settings.save();}
             ctx.set_style(original_style);
         });
-        if !self.settings_open && self.window_layout().close(){release_support_images(ctx);}
+        if !self.settings_open && self.window_layout().close(){release_settings_images(ctx);}
         if self.settings_open&&self.module_on(crate::app::WEATHER_PAGE) {self.weather_tutorial_ui(ctx);}
         else {self.weather_source.close();}
     }

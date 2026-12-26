@@ -186,7 +186,40 @@ fn source_credential_fields_show_destinations_and_keep_inputs_separate() -> Resu
 const SOURCE_DIALOG: &str = "plugin-source-dialog";
 
 fn forget_covers(ui: &egui::Ui) {
-    ui.data_mut(|data| data.remove::<CoverCache>(egui::Id::new(COVERS)));
+    release_settings_covers(ui.ctx());
+}
+
+pub(crate) fn release_settings_covers(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<CoverCache>(egui::Id::new(COVERS)));
+}
+
+#[cfg(test)]
+#[test]
+fn plugin_covers_fit_the_view_and_release_on_settings_close() {
+    let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = egui::Context::default();
+    let mut app = crate::app::App::new(&ctx, crate::app::Options { fetch_lyrics: false, pet_idle: 1e9 });
+    let draw = |width| {
+        super::management_test::frame(&ctx, vec![], |ui| {
+            assert!(plugin_cover(ui, egui::Id::new("test"), width, egui::CornerRadius::ZERO, "", false,
+                || Some(Ok(include_bytes!("examples/music-bar/cover.png").to_vec()))));
+        });
+    };
+    let bytes = || ctx.tex_manager().read().allocated().filter(|(_, meta)| meta.name == "plugin-cover")
+        .map(|(_, meta)| meta.bytes_used()).sum::<usize>();
+    app.window_layout().open();
+    draw(64.0);
+    assert_eq!(bytes(), 128 * 72 * 4);
+    draw(470.0);
+    assert!(bytes() >= 470 * 264 * 4);
+    let _ = ctx.run(Default::default(), |ctx| app.settings_ui(ctx, false));
+    assert_eq!(bytes(), 0);
+    app.window_layout().open();
+    ctx.set_pixels_per_point(2.0);
+    draw(160.0);
+    assert_eq!(bytes(), 384 * 216 * 4);
+    draw(170.0);
+    assert_eq!(bytes(), 384 * 216 * 4);
 }
 
 /// 插件封面，按 16:9 居中裁切。`muted` 用于已停用的插件：去色后淡化到 45%，
@@ -200,10 +233,17 @@ fn plugin_cover(
     muted: bool,
     load: impl FnOnce() -> Option<std::result::Result<Vec<u8>, ()>>,
 ) -> bool {
-    let key = if muted { key.with("muted") } else { key };
+    // 列表、卡片和详情按实际显示像素分档，缩放或打开大图时重新取清晰的封面。
+    let pixels = width * ui.ctx().pixels_per_point();
+    let edge = if pixels <= 128.0 { 128 } else if pixels <= 384.0 { 384 } else { 768 };
+    let key = key.with((muted, edge));
     let size = egui::vec2(width, width * 9.0 / 16.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let cache_id = egui::Id::new(COVERS);
+    if !ui.is_rect_visible(rect) {
+        return ui.data_mut(|data| data.get_temp_mut_or_default::<CoverCache>(cache_id)
+            .iter().any(|(id, texture)| *id == key && texture.is_some()));
+    }
     let cached = ui.data_mut(|data| {
         let cache = data.get_temp_mut_or_default::<CoverCache>(cache_id);
         let index = cache.iter().position(|(id, _)| *id == key)?;
@@ -212,9 +252,6 @@ fn plugin_cover(
         cache.push_front(entry);
         Some(texture)
     });
-    if !ui.is_rect_visible(rect) {
-        return cached.is_some_and(|texture| texture.is_some());
-    }
     let frame = ui.ctx().cumulative_pass_nr();
     let queued = cached.is_none()
         && !ui.data_mut(|data| {
@@ -246,7 +283,7 @@ fn plugin_cover(
                 let crop_h = h.min((w * 9 / 16).max(1));
                 let mut pixels = image
                     .crop_imm((w - crop_w) / 2, (h - crop_h) / 2, crop_w, crop_h)
-                    .thumbnail(768, 432)
+                    .thumbnail(edge, edge * 9 / 16)
                     .to_rgba8();
                 if muted {
                     for pixel in pixels.pixels_mut() {

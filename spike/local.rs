@@ -77,7 +77,7 @@ mod storage_backup;
 mod wireless_match;
 #[path = "local_ui.rs"]
 mod ui;
-pub(crate) use ui::{plugin_setting_switch_row, plugin_tag, sidebar_plugin_tag, SettingsNavigation};
+pub(crate) use ui::{plugin_setting_switch_row, plugin_tag, release_settings_covers, sidebar_plugin_tag, SettingsNavigation};
 use super::{fail, Result};
 use crate::plugin_status::{PluginStatus, StatusHealth, StatusLayout};
 use crate::plugin_canvas::Canvas;
