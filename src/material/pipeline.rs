@@ -730,6 +730,25 @@ mod tests {
                 if open > 0.0 {
                     let middle = mean(body.left() + 80.0, body.right() - 80.0, body.top() + 60.0, body.bottom() - 60.0);
                     assert!(middle < 105, "{dock:?} 底色过亮：{middle}");
+                    if !pill && dock.is_side() {
+                        // 侧边贴边下方不应沿竖直边长出白色积雪条。
+                        let x = if dock == Dock::Left { body.left() + 1.0 } else { body.right() - 4.0 };
+                        let side_wall = mean(x, x + 3.0, body.bottom() - 36.0, body.bottom() - 16.0);
+                        assert!(side_wall < 120, "{dock:?} 侧边贴边处出现异常积雪条：{side_wall}");
+                    }
+                    // 均匀蓝底区域内，磨砂背景的相邻行均值不应出现晶格拼接跳变。
+                    let blue_x0 = (body.left().max(730.0)) as usize;
+                    let blue_x1 = (body.right() - 28.0).min(width as f32 - 1.0) as usize;
+                    let y0 = (body.top() + 26.0) as usize;
+                    let y1 = (body.bottom() - 26.0) as usize;
+                    if blue_x1 > blue_x0 + 40 && y1 > y0 + 40 {
+                        let row_mean = |y: usize| {
+                            let sum: u64 = (blue_x0..blue_x1).map(|x| u64::from(pixels[(y * width + x) * 4])).sum();
+                            sum as f32 / (blue_x1 - blue_x0) as f32
+                        };
+                        let max_row_jump = (y0..y1 - 1).map(|y| (row_mean(y + 1) - row_mean(y)).abs()).fold(0.0_f32, f32::max);
+                        assert!(max_row_jump < 3.5, "{dock:?} {pill} 背景出现横向拼接跳变：{max_row_jump:.2}");
+                    }
                 }
                 if let Some(dir) = std::env::var_os("DAOZAI_SNOW_PREVIEW") {
                     for (pixel, behind) in pixels.chunks_exact_mut(4).zip(plate.bgra.chunks_exact(4)) {
