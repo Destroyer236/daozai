@@ -1875,7 +1875,7 @@ impl LocalPlugins {
                 match kind {
                     SourceKind::File => {
                         pick = ui.button(if grant.is_some() { crate::tr!("更换读取文件…", "Change file…") } else { crate::tr!("选择并授权读取文件…", "Choose and authorize a file…") }).clicked();
-                        settings_hint(ui, crate::tr!("只读你选中的一个本地 UTF-8 文件。", "Reads one local UTF-8 file you select."));
+                        settings_hint(ui, crate::tr!("只读一个本地 UTF-8 文本文件（最多 128 KiB）。截图和 PDF 需先转换。", "Reads one local UTF-8 text file up to 128 KiB. Convert images or PDFs first."));
                     }
                     SourceKind::Loopback => {
                         ui.add(egui::TextEdit::singleline(&mut dialog.url)

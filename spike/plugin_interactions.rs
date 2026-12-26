@@ -759,8 +759,26 @@ impl LocalPlugins {
         let Some((_, status, health)) = self.status_page(id) else {
             return InteractionResponse::default();
         };
-        let layout = self.status_layout(id);
         let record = &self.records[id];
+        let Some(status) = status else {
+            let hint = match (health, record.source_kind()) {
+                (StatusHealth::Offline, Some(SourceKind::File)) =>
+                    Some(crate::tr!("检查文件路径和 UTF-8 文本格式", "Check the file path and UTF-8 encoding")),
+                (StatusHealth::Offline, Some(SourceKind::Loopback)) =>
+                    Some(crate::tr!("检查本机采集程序和授权地址", "Check the local service and address")),
+                (StatusHealth::Unconfigured, Some(SourceKind::Loopback)) =>
+                    Some(crate::tr!("启动采集程序，在插件设置中授权地址", "Start the local service and allow its URL")),
+                (StatusHealth::Unconfigured, _) =>
+                    Some(crate::tr!("可在插件设置中授权读取", "Grant read access in plugin settings")),
+                #[cfg(windows)]
+                (StatusHealth::Offline, Some(SourceKind::Https)) =>
+                    Some(crate::tr!("在插件设置中检查网络授权与错误", "Check network access in plugin settings")),
+                _ => None,
+            };
+            plugin_status_ui::draw_unavailable(c, health, hint);
+            return InteractionResponse::default();
+        };
+        let layout = self.status_layout(id);
         let package = record.package.as_ref().unwrap();
         let logs = &self.devtools.logs;
         let revision = self.status.get(id).and_then(|state| state.as_ref().ok()).map_or(0, |state| state.0);
@@ -804,10 +822,8 @@ impl LocalPlugins {
                 }
             }
         };
-        let (mut response, action) = if let Some(controls) = status.filter(|status| {
-            health == crate::plugin_status::StatusHealth::Ready && status.has_interactions()
-        }) {
-            let mut status = controls.clone();
+        let (mut response, action) = if status.has_interactions() {
+            let mut status = status.clone();
             let layout = layout.cloned();
             let draft = self.interactions.forms.entry(id.to_owned())
                 .or_insert_with(|| FormDraft { revision, values: Values::new() });
@@ -821,7 +837,7 @@ impl LocalPlugins {
             interaction.finish()
         } else {
             plugin_status_ui::draw_status_page(
-                c, id, status, health, layout, backdrop, hide_sensitive, Some(&mut paint_canvas),
+                c, id, status, layout, backdrop, hide_sensitive, Some(&mut paint_canvas),
             );
             (InteractionResponse::default(), None)
         };

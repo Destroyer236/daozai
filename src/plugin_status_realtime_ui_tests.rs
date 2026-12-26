@@ -44,8 +44,7 @@ impl Fixture {
                         draw_status_page(
                             &c,
                             "test.status",
-                            Some(&self.status),
-                            StatusHealth::Ready,
+                            &self.status,
                             Some(&self.layout),
                             StatusBackdrop {
                                 palette: None,

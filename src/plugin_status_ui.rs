@@ -196,17 +196,12 @@ pub(crate) fn status_scroll_area(
 pub(crate) fn draw_status_page(
     c: &Card,
     id: &str,
-    status: Option<&PluginStatus>,
-    health: StatusHealth,
+    status: &PluginStatus,
     layout: Option<&StatusLayout>,
     backdrop: StatusBackdrop,
     privacy_blocked: bool,
     paint_canvas: Option<&mut CanvasPaint<'_>>,
 ) {
-    let Some(status) = status.filter(|_| health == StatusHealth::Ready) else {
-        draw_unavailable(c, health);
-        return;
-    };
     let privacy = SensitiveValues::new(id, privacy_blocked);
     if layout.is_none_or(canvas_only) && status.canvas.is_some() {
         draw_full_canvas(c, status, layout, backdrop, paint_canvas, None);
@@ -966,17 +961,11 @@ fn draw_lines(c: &Card, text: &str, x: f32, y: f32, width: f32, color: Color32) 
     }
 }
 
-fn draw_unavailable(c: &Card, health: StatusHealth) {
+pub(crate) fn draw_unavailable(c: &Card, health: StatusHealth, source_hint: Option<&str>) {
     let (name, hint, color) = match health {
         StatusHealth::Waiting | StatusHealth::Ready => (crate::tr!("等待数据", "Waiting for data"), None, theme::DIM),
-        StatusHealth::Unconfigured => {
-            (crate::tr!("等待数据源授权", "Waiting for source authorization"), Some(crate::tr!("可在插件设置中授权读取", "Grant read access in plugin settings")), theme::DIM)
-        }
-        StatusHealth::Offline => (
-            crate::tr!("数据源失联", "Data source unreachable"),
-            Some(crate::tr!("检查已授权的文件或本机接口", "Check the authorized file or local endpoint")),
-            theme::ORANGE,
-        ),
+        StatusHealth::Unconfigured => (crate::tr!("等待数据源授权", "Waiting for source authorization"), source_hint, theme::DIM),
+        StatusHealth::Offline => (crate::tr!("数据源失联", "Data source unreachable"), source_hint, theme::ORANGE),
         StatusHealth::Stale => (crate::tr!("状态已过期", "Status expired"), None, theme::ORANGE),
         StatusHealth::Invalid => (crate::tr!("状态数据格式无效", "Invalid status data"), None, theme::ORANGE),
         StatusHealth::CanvasInvalid => (crate::tr!("插件画面有误", "Plugin display error"), None, theme::ORANGE),
