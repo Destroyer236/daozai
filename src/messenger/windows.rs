@@ -126,17 +126,48 @@ pub(crate) unsafe fn foreground_main_pid(source:Messenger,paths:&[String])->Opti
 }
 
 unsafe fn main_pid_at_window(hwnd:HWND,source:Messenger,paths:&[String])->Option<u32>{
-    if IsIconic(hwnd).as_bool() || !visible_main_frame(hwnd,source) || !matches(hwnd,paths){return None;}
-    if Messenger::OFFICE.contains(&source) && !super::desktop::main_window(hwnd,source){return None;}
-    let pid=window_pid(hwnd);
+    if IsIconic(hwnd).as_bool(){return None;}
+    let pid=if visible_main_frame(hwnd,source){
+        if !matches(hwnd,paths) || Messenger::OFFICE.contains(&source) && !super::desktop::main_window(hwnd,source){return None;}
+        window_pid(hwnd)
+    }else{
+        hosted_chat_pid(hwnd,source,paths)?
+    };
     Some(if source==Messenger::Wechat{crate::wechat::account_pid(pid,paths)}else{pid})
+}
+
+// 窗口管理器会去掉主窗边框。只认已验证客户端的唯一可见主窗，绝不按宿主进程清除未读。
+unsafe fn hosted_chat_pid(host:HWND,source:Messenger,paths:&[String])->Option<u32>{
+    use windows::Win32::Foundation::{BOOL,RECT};
+    if !matches!(source,Messenger::Qq|Messenger::Wechat) || class_name(host)!="FocusWindow.Host"
+        || !IsWindowVisible(host).as_bool(){return None;}
+    struct Find<'a>{host_pid:u32,source:Messenger,paths:&'a [String],pid:Option<u32>}
+    unsafe extern "system" fn visit(child:HWND,data:LPARAM)->BOOL{
+        let find=&mut *(data.0 as *mut Find);
+        if !IsWindowVisible(child).as_bool() || GetParent(child).map(window_pid).ok()!=Some(find.host_pid)
+            || GetWindowLongW(child,GWL_STYLE) as u32 & WS_CHILD.0==0
+            || GetWindowLongW(child,GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE).0!=0{return true.into();}
+        let class=class_name(child);
+        let main=if find.source==Messenger::Qq{super::qq::main_class(&class)}else{crate::wechat::main_class(&class)};
+        let mut r=RECT::default();
+        if main && GetWindowRect(child,&mut r).is_ok() && r.right-r.left>=300 && r.bottom-r.top>=300 && matches(child,find.paths){
+            if find.pid.is_some(){find.pid=None;return false.into();}
+            find.pid=Some(window_pid(child));
+        }
+        true.into()
+    }
+    let mut find=Find{host_pid:window_pid(host),source,paths,pid:None};
+    let _=EnumChildWindows(host,Some(visit),LPARAM((&mut find as *mut Find) as isize));
+    find.pid.filter(|pid|*pid!=0)
 }
 
 pub(crate) unsafe fn visible_main_frame(hwnd:HWND,source:Messenger)->bool{
     if !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd,GW_OWNER).is_ok(){return false;}
+    let style=GetWindowLongW(hwnd,GWL_STYLE) as u32;
+    if style & WS_CHILD.0!=0{return false;}
     let mut class=[0u16;128];
     let n=GetClassNameW(hwnd,&mut class).max(0) as usize;
-    client_main_frame(source,&String::from_utf16_lossy(&class[..n]),GetWindowLongW(hwnd,GWL_STYLE) as u32,GetWindowLongW(hwnd,GWL_EXSTYLE) as u32)
+    client_main_frame(source,&String::from_utf16_lossy(&class[..n]),style,GetWindowLongW(hwnd,GWL_EXSTYLE) as u32)
 }
 
 pub(crate) unsafe fn usable_main_frame(hwnd:HWND,source:Messenger)->bool{
@@ -209,7 +240,18 @@ pub(crate) unsafe fn visible_main_window_of(pid:u32,source:Messenger,paths:&[Str
     }
     let mut find=Find{pid,source,paths,best:None};
     let _=EnumWindows(Some(visit),LPARAM((&mut find as *mut Find) as isize));
-    find.best.map(|(_,hwnd)|hwnd)
+    if let Some((_,window))=find.best{return Some(window);}
+    if pid==0 || !matches!(source,Messenger::Qq|Messenger::Wechat){return None;}
+    let mut after=HWND::default();
+    let mut target=None;
+    while let Ok(host)=FindWindowExW(HWND::default(),after,w!("FocusWindow.Host"),PCWSTR::null()){
+        after=host;
+        if hosted_chat_pid(host,source,paths)==Some(pid) {
+            if target.is_some(){return None;}
+            target=Some(host);
+        }
+    }
+    target
 }
 
 pub(crate) fn process_started(process:windows::Win32::Foundation::HANDLE)->Option<u64>{
@@ -664,6 +706,37 @@ mod tests {
         assert_eq!(runtime.targets.get(&replacement.unread),Some(&replacement));
         DestroyWindow(window).unwrap();
     }}
+    #[test]
+    fn hosted_chat_only_confirms_one_visible_verified_account(){unsafe{
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        unsafe extern "system" fn proc(h:HWND,m:u32,w:WPARAM,l:LPARAM)->LRESULT{DefWindowProcW(h,m,w,l)}
+        let instance=GetModuleHandleW(None).unwrap().into();
+        let pid=std::process::id();
+        let paths=[normalized(&std::env::current_exe().unwrap().to_string_lossy())];
+        let class=w!("FocusWindow.Host");
+        RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:class,..Default::default()});
+        for (source,client) in [(Messenger::Qq,w!("Chrome_WidgetWin_1")),(Messenger::Wechat,w!("WeChatMainWndForPC"))] {
+            RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:client,..Default::default()});
+            let host=CreateWindowExW(WINDOW_EX_STYLE(0),class,w!(""),WS_OVERLAPPEDWINDOW,-10000,-10000,800,600,None,None,instance,None).unwrap();
+            let _=ShowWindow(host,SW_SHOWNOACTIVATE);
+            let child=||CreateWindowExW(WINDOW_EX_STYLE(0),client,w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,host,None,instance,None).unwrap();
+            let first=child();
+            let foreground=main_pid_at_window(host,source,&paths);
+            let target=visible_main_window_of(pid,source,&paths);
+            let untrusted=main_pid_at_window(host,source,&[]);
+            let wrong=visible_main_window_of(pid+1,source,&paths);
+            let second=child();
+            let ambiguous=main_pid_at_window(host,source,&paths);
+            let _=ShowWindow(second,SW_HIDE);
+            let _=ShowWindow(first,SW_HIDE);
+            let hidden=main_pid_at_window(host,source,&paths);
+            DestroyWindow(host).unwrap();
+            assert_eq!(foreground,Some(pid));
+            assert_eq!(target,Some(host));
+            assert_eq!((untrusted,wrong,ambiguous,hidden),(None,None,None,None));
+        }
+    }}
+
     #[test]
     fn manual_foreground_accepts_only_the_original_office_accounts_rebuilt_main_window(){unsafe{
         use windows::Win32::System::{LibraryLoader::GetModuleHandleW,Threading::GetCurrentProcess};

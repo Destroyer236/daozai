@@ -14,8 +14,11 @@ pub(crate) const ADAPTER:NativeAdapter=NativeAdapter{
     paths:installed_paths,main_frame:wechat_main_frame,accounts:None,ready:|_|true,strict_window:false,
     open:|target,paths,allow_tray|open_wechat(target.unread,paths,allow_tray,None).map(|_|target),taskbar:Some(start_taskbar),
 };
+pub(crate) fn main_class(class:&str)->bool{
+    class=="WeChatMainWndForPC" || class.starts_with("Qt") && class.ends_with("QWindowIcon")
+}
 fn wechat_main_frame(class:&str,style:u32,extended:u32)->bool{
-    (class=="WeChatMainWndForPC" || class.starts_with("Qt") && class.ends_with("QWindowIcon")) && frame_style(class,style,extended)
+    main_class(class) && frame_style(class,style,extended)
 }
 fn start_taskbar(ctx:eframe::egui::Context)->Result<Box<dyn TaskbarSource>,String>{Ok(Box::new(Listener::new(ctx)?))}
 impl TaskbarSource for Listener {
@@ -39,7 +42,7 @@ unsafe fn hidden_notified_main(unread:Unread,paths:&[String])->Option<HWND>{
     use windows::Win32::Graphics::Gdi::{MonitorFromWindow,MONITOR_DEFAULTTONULL};
     let window=HWND(unread.window as *mut _);
     if unread.source!=crate::app::Messenger::Wechat || unread.pid==0 || !IsWindow(window).as_bool() || IsWindowVisible(window).as_bool()
-        || GetWindow(window,GW_OWNER).is_ok() || !matches(window,paths)
+        || GetWindowLongW(window,GWL_STYLE) as u32 & WS_CHILD.0!=0 || GetWindow(window,GW_OWNER).is_ok() || !matches(window,paths)
         || account_pid(window_pid(window),paths)!=unread.pid {return None;}
     let rect=window_rect(window);
     if rect.right-rect.left<300 || rect.bottom-rect.top<300 || MonitorFromWindow(window,MONITOR_DEFAULTTONULL).0.is_null(){return None;}

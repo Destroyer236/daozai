@@ -47,7 +47,8 @@ pub(super) fn choose(owner:HWND,choices:&[Target])->Result<Option<Target>,OpenEr
     Ok(selected.checked_sub(1).and_then(|index|choices.get(index as usize)).copied())
 }}
 
-fn main_frame(class:&str,style:u32,extended:u32)->bool{matches!(class,"Chrome_WidgetWin_1"|"TXGuiFoundation") && frame_style(class,style,extended)}
+pub(super) fn main_class(class:&str)->bool{matches!(class,"Chrome_WidgetWin_1"|"TXGuiFoundation")}
+fn main_frame(class:&str,style:u32,extended:u32)->bool{main_class(class) && frame_style(class,style,extended)}
 fn open(unread:Unread,paths:&[String],_:bool)->Result<(),OpenError>{unsafe{
     let window=HWND(unread.window as *mut _);
     if unread.window==0 || !IsWindow(window).as_bool() || window_pid(window)!=unread.pid{wake_step("提醒窗口已不属于该账号");return Err(OpenError::Unavailable);}
