@@ -352,6 +352,12 @@ impl Backdrop {
     fn apply_sample(&mut self, geometry: Geometry, now: Instant, raw: Option<Vec<u8>>) {
         let rect = geometry.screen;
         if let Some(raw) = raw {
+            // 桌面其他位置变化也会送来帧。裁剪区未变时沿用原纹理，恢复和重新定位仍走完整检查。
+            if self.waiting_since.is_none() && self.retry_delay.is_zero()
+                && self.plate.as_ref().is_some_and(|plate| plate.geometry == geometry && plate.bgra == raw)
+            {
+                return;
+            }
             let island = geometry.island_bounds();
             let (inner, outer) = split_luma(&raw, rect, island);
             // 排除属性生效前可能有黑岛残留，均匀的深色桌面仍然可以作为底片。
@@ -862,6 +868,41 @@ mod tests {
         let before = geometry.theme_bounds();
         geometry.body[3] *= 3.0;
         assert_eq!(before, geometry.theme_bounds());
+    }
+
+    #[test]
+    fn identical_desktop_samples_reuse_the_uploaded_plate_and_detect_one_changed_pixel() {
+        let mut backdrop = Backdrop::default();
+        let g = geometry();
+        let mut pixels = plate(g).bgra;
+        let start = Instant::now();
+        backdrop.apply_sample(g, start, Some(pixels.clone()));
+        let first = backdrop.current(g).unwrap().revision;
+        for tick in 1..=60 {
+            backdrop.apply_sample(g, start + Duration::from_millis(tick * 16), Some(pixels.clone()));
+        }
+        assert_eq!(backdrop.current(g).unwrap().revision, first);
+        let edge = pixels.len() - 4;
+        pixels[edge] += 1;
+        backdrop.apply_sample(g, start + Duration::from_secs(1), Some(pixels));
+        assert_ne!(backdrop.current(g).unwrap().revision, first);
+        assert_eq!(backdrop.current(g).unwrap().bgra[edge], 78);
+    }
+
+    #[test]
+    fn repeated_pixels_do_not_skip_recovery_or_geometry_changes() {
+        let mut backdrop = Backdrop::default();
+        let mut g = geometry();
+        let start = Instant::now();
+        let pixels = plate(g).bgra;
+        backdrop.apply_sample(g, start, Some(pixels.clone()));
+        backdrop.waiting_since = Some(start);
+        backdrop.saw_rejected_frame = true;
+        backdrop.apply_sample(g, start + Duration::from_secs(3), Some(pixels.clone()));
+        assert!(backdrop.waiting_since.is_none() && !backdrop.saw_rejected_frame);
+        g.body[2] -= 3.0;
+        backdrop.apply_sample(g, start + Duration::from_secs(4), Some(pixels));
+        assert_eq!(backdrop.current(g).unwrap().geometry, g);
     }
 
     #[test]
