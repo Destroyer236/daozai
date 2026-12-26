@@ -1100,6 +1100,56 @@ fn only_display_transitions_invalidate_the_present_surface() {
     }
 }
 
+#[test]
+fn remote_frame_wait_yields_only_after_a_stall() {
+    let mut waits = Vec::new();
+    let timeout = |ms| {
+        waits.push(ms);
+        Foundation::WAIT_TIMEOUT
+    };
+    assert_eq!(frame_wait(1000, timeout, || true), Foundation::WAIT_TIMEOUT);
+    assert_eq!(waits, [100]);
+    waits.clear();
+    let wait = |ms| {
+        waits.push(ms);
+        if ms == 100 {
+            Foundation::WAIT_TIMEOUT
+        } else {
+            Foundation::WAIT_OBJECT_0
+        }
+    };
+    assert_eq!(frame_wait(1000, wait, || false), Foundation::WAIT_OBJECT_0);
+    assert_eq!(waits, [100, 900]);
+    for ms in [0, 30, 100, Threading::INFINITE] {
+        let wait = |t| {
+            assert_eq!(t, ms);
+            Foundation::WAIT_TIMEOUT
+        };
+        assert_eq!(frame_wait(ms, wait, || unreachable!()), Foundation::WAIT_TIMEOUT);
+    }
+    for result in [Foundation::WAIT_OBJECT_0, Foundation::WAIT_FAILED, Foundation::WAIT_ABANDONED] {
+        assert_eq!(frame_wait(1000, |_| result, || unreachable!()), result);
+    }
+}
+
+fn frame_wait(
+    ms: u32,
+    mut wait: impl FnMut(u32) -> Foundation::WAIT_EVENT,
+    remote: impl FnOnce() -> bool,
+) -> Foundation::WAIT_EVENT {
+    // 远程显示切换时，交换链可能一直不就绪。只在实际阻塞后查询会话，
+    // 让远程窗口及时处理输入，本地和显式无限等待保留调用方的等待预算。
+    const REMOTE_LIMIT: u32 = 100;
+    if ms <= REMOTE_LIMIT || ms == Threading::INFINITE {
+        return wait(ms);
+    }
+    let first = wait(REMOTE_LIMIT);
+    if first == Foundation::WAIT_TIMEOUT && !remote() {
+        return wait(ms - REMOTE_LIMIT);
+    }
+    first
+}
+
 impl SwapChain {
     unsafe fn release_resources(mut self) -> Dxgi::IDXGISwapChain3 {
         unsafe { Foundation::HANDLE::free(&mut self.waitable) };
@@ -1114,7 +1164,12 @@ impl SwapChain {
             Some(duration) => duration.as_millis() as u32,
             None => Threading::INFINITE,
         };
-        match unsafe { Threading::WaitForSingleObject(self.waitable, timeout_ms) } {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        match frame_wait(
+            timeout_ms,
+            |ms| unsafe { Threading::WaitForSingleObject(self.waitable, ms) },
+            || unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 },
+        ) {
             Foundation::WAIT_ABANDONED | Foundation::WAIT_FAILED => Err(crate::SurfaceError::Lost),
             Foundation::WAIT_OBJECT_0 => Ok(true),
             Foundation::WAIT_TIMEOUT => Ok(false),

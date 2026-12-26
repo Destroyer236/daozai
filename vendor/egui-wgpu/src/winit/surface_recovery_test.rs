@@ -95,10 +95,19 @@ pub fn verify_dx12_surface_recovery() {
     for count in [1, 2, 0, 1] {
         painter.surface_error_for_test = Some(wgpu::SurfaceError::Timeout);
         draw(&mut painter, texture.id(), false);
-        assert_eq!(painter.surfaces[&ViewportId::ROOT].timeouts.0, count);
+        assert_eq!(painter.surfaces[&ViewportId::ROOT].timeouts.count, count);
     }
+    let timeouts = &mut painter.surfaces.get_mut(&ViewportId::ROOT).unwrap().timeouts;
+    assert!(timeouts.retry_at.is_some());
+    timeouts.retry_at = Some(web_time::Instant::now());
+    for _ in 0..2 {
+        painter.surface_error_for_test = Some(wgpu::SurfaceError::Timeout);
+        draw(&mut painter, texture.id(), false);
+    }
+    assert_eq!(painter.surfaces[&ViewportId::ROOT].timeouts.count, 0);
+    assert!(painter.surfaces[&ViewportId::ROOT].timeouts.retry_at.unwrap() > web_time::Instant::now());
     draw(&mut painter, texture.id(), false);
-    assert_eq!(painter.surfaces[&ViewportId::ROOT].timeouts.0, 0);
+    assert!(painter.surfaces[&ViewportId::ROOT].timeouts.retry_at.is_none());
     state.device.poll(wgpu::Maintain::Wait);
     let baseline = buffer_count();
     assert!(baseline > 0, "回归测试需要启用 DX12 缓冲计数");

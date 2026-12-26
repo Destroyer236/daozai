@@ -31,14 +31,25 @@ pub fn take_surface_failures() -> ([usize; 5], usize) {
 
 /// 每个窗口独立统计连续超时，成功取帧或遇到其他错误后重新计数。
 #[derive(Default)]
-pub struct SurfaceTimeouts(u8);
+pub struct SurfaceTimeouts {
+    count: u8,
+    retry_at: Option<web_time::Instant>,
+}
 
 impl SurfaceTimeouts {
     /// 单次阻塞仍跳帧，持续阻塞时才重建交换链。
     pub fn recover(&mut self, timeout: bool) -> bool {
-        self.0 = if timeout { self.0 + 1 } else { 0 };
-        if self.0 < 3 { return false; }
-        self.0 = 0;
+        if !timeout {
+            *self = Self::default();
+            return false;
+        }
+        self.count += 1;
+        if self.count < 3 { return false; }
+        self.count = 0;
+        // 快速超时期间仍允许窗口处理消息，限制交换链重配频率。
+        let now = web_time::Instant::now();
+        if self.retry_at.is_some_and(|retry| now < retry) { return false; }
+        self.retry_at = Some(now + std::time::Duration::from_secs(2));
         true
     }
 }

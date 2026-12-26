@@ -242,11 +242,14 @@ mod tests {
         let mut window=eframe::egui_wgpu::winit::SurfaceTimeouts::default();
         assert!(!window.recover(true));
         assert!(!window.recover(false));
-        for _ in 0..2 {
-            assert!(!window.recover(true));
-            assert!(!window.recover(true));
-            assert!(window.recover(true));
-        }
+        assert!(!window.recover(true));
+        assert!(!window.recover(true));
+        assert!(window.recover(true));
+        for _ in 0..9 { assert!(!window.recover(true),"连续快速超时不应反复重配交换链"); }
+        assert!(!window.recover(false));
+        assert!(!window.recover(true));
+        assert!(!window.recover(true));
+        assert!(window.recover(true),"取帧恢复后再次中断应重新计数");
     }
 
     #[test]
