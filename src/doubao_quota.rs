@@ -46,7 +46,13 @@ fn window(limit: &Value) -> Option<Window> {
     let reset = seconds.and_then(|_| integer(&limit["end_time"])).filter(|time| *time > 0)
         .map(|time| if time >= 100_000_000_000 { time / 1000 } else { time });
     let label = match seconds { Some(18000) => "5 小时", Some(604800) => "本周", _ => "其他额度" };
-    Some(Window { label: label.into(), seconds, remaining: (100.0 - used).clamp(0.0, 100.0) as f32, reset, amount: None })
+    // 接口可能同时返回不同口径的百分比和点数。只展示能对上的点数，允许整数百分比舍入。
+    let amount = amount(&limit["total_amount"]).zip(amount(&limit["used_amount"]))
+        .filter(|&(total, spent)| (0.01..=9_007_199_254_740_991.0).contains(&total)
+            && (total == spent || total - spent >= 0.005) && (used < 100.0 || spent == total)
+            && (spent / total * 100.0 - used).abs() <= 0.5)
+        .map(|(total, spent)| super::Amount::new(total - spent, total));
+    Some(Window { label: label.into(), seconds, remaining: (100.0 - used).clamp(0.0, 100.0) as f32, reset, amount })
 }
 
 pub fn parse(value: &Value) -> Result<Snapshot, String> {
@@ -67,7 +73,9 @@ pub fn parse(value: &Value) -> Result<Snapshot, String> {
                     window.label = if window.seconds.is_some() { format!("活动 · {}", window.label) } else { "活动额度".into() };
                 }
                 if let Some(name) = group["feature_group_name"].as_str().map(str::trim).filter(|name| !name.is_empty()) {
-                    window.label = format!("{name} · {}", window.label);
+                    window.label = if window.label == "活动额度" && name.ends_with("额度") {
+                        name.to_owned()
+                    } else { format!("{name} · {}", window.label) };
                 }
                 if section == "incentive_quota_section" || integer(&limit["window_type"]) == Some(3) {
                     extra.push(window);

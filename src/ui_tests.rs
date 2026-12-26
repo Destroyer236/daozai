@@ -14213,6 +14213,30 @@ fn quota_acceptance_relay_subscription_exhausted_week_is_visible() {
 }
 
 #[test]
+fn sub2api_period_only_key_uses_rings_and_keeps_all_periods_in_details() {
+    use crate::quota::{Provider,Account,relay};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
+    let first=chrono::Local::now()+chrono::Duration::days(400);
+    let second=first+chrono::Duration::days(1);
+    let snapshot=relay::parse_sub2api(&serde_json::json!({"mode":"quota_limited","isValid":true,"rate_limits":[
+        {"window":"7d","limit":20,"used":12,"remaining":8,"reset_at":second.to_rfc3339()},
+        {"window":"1d","limit":10,"used":1,"remaining":9},
+        {"window":"5h","limit":5,"used":1,"remaining":4,"reset_at":first.to_rfc3339()}
+    ]})).unwrap();
+    h.app.quota.config.accounts=vec![Account{id:"relay".into(),provider:Provider::Sub2Api,alias:"中转站".into(),source:"https://relay.example".into(),slot:None,enabled:true,pinned:true}];
+    h.app.quota.config.selected="relay".into();h.app.quota.rows.insert("relay".into(),Ok(snapshot));
+    h.app.show_page(6);h.hover(H::local(230.0,65.0),1.0);
+    assert!(h.app.quota_balance_layout(&h.ctx).is_empty(),"周期限额不占用余额文字槽");
+    let has=|h:&H,label:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(label)));
+    for label in ["5 小时","每周","80%","40%"] {assert!(has(&h,label),"{label}");}
+    for at in [first,second] {assert!(has(&h,&at.format("%Y/%-m/%-d").to_string()));}
+    assert!(!has(&h,"余额暂不可查询"));
+    h.click(H::local(331.0,66.0));
+    assert!(h.app.settings_open);
+    assert_eq!(h.app.quota.detail_account.as_deref(),Some("relay"));
+}
+
+#[test]
 fn quota_acceptance_relay_key_only_response_shows_balance_unavailable(){
     use crate::quota::{Provider,Account,relay};
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();

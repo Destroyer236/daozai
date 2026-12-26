@@ -195,6 +195,13 @@ pub fn parse_one_api(subscription:&Value,usage:&Value)->Result<Snapshot,String> 
     Ok(snapshot(Kind::OneApi,vec![amount(GENERIC_BILLING_LABEL,"站点单位",remaining,if ambiguous{None}else{Some(limit)},Some(used),false,Scope::Billing)],expiry(&subscription["access_until"]),windows))
 }
 
+impl Snapshot {
+    pub(crate) fn sub2api_periods(&self)->bool {
+        self.relay.as_ref().is_some_and(|q|q.source==Kind::Sub2Api.name() && q.primary().is_none()
+            && q.amounts.iter().any(|a|matches!(a.scope,Scope::Key))) && self.windows.iter().any(|w|w.seconds.is_some())
+    }
+}
+
 pub fn parse_sub2api(v:&Value)->Result<Snapshot,String> {
     if v["isValid"]==false||(!v["isValid"].is_null()&&!v["isValid"].is_boolean())||v["success"]==false||!v["error"].is_null() { return Err("站点未返回有效的 Sub2API 额度".into()); }
     if v["mode"].is_null(){

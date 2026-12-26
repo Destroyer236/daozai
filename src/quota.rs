@@ -419,6 +419,11 @@ impl Snapshot {
     }
     pub fn rings(&self)->Vec<&Window>{
         if self.antigravity.is_some(){return self.antigravity_windows().into_iter().take(2).collect();}
+        if self.sub2api_periods(){
+            // 双环优先显示 5 小时和每周，只有一个周期时总额不占另一环。
+            return [18000,604800,86400].into_iter().filter_map(|seconds|
+                self.windows.iter().find(|w|w.seconds==Some(seconds))).take(2).collect();
+        }
         let mut all:Vec<_>=self.windows.iter().collect();all.sort_by_key(|w|w.seconds.unwrap_or(i64::MAX));all.truncate(2);all
     }
 }
