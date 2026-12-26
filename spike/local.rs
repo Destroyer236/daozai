@@ -1458,6 +1458,9 @@ impl Package {
         logs: &mut Vec<String>,
     ) -> Result<(Output, String)> {
         let mut input = json!({"settings":values,"storage":storage,"today":today});
+        if self.manifest.has_capability("action") && self.manifest.is_status_page() {
+            input["multiline_max_chars"] = json!(crate::plugin_status::MULTILINE_MAX_CHARS);
+        }
         if self.manifest.has_capability("notice") && self.manifest.is_status_page() {
             input["supports_notice_open_page"] = Value::Bool(true);
         }

@@ -602,7 +602,7 @@ function refresh({settings}) {
 
 #### 状态页交互、宿主事件和提醒
 
-在清单中同时声明 `action` 和 `status.page`。`status.actions` 最多 3 个按钮，每个按钮填写 `{id, label}`，标签 1 至 6 字。`status.fields` 最多 3 个输入框，每个填写 `{key, label, value?, max, multiline?}`，标签 1 至 28 字，`max` 为 1 至 200 的整数，`value` 是可选初始值。每组的 ID 或键须唯一，由小写英文字母开头，最多 40 个字符，可用小写英文字母、数字、下划线和连字符。自定义布局用 `actions`、`fields` 选择控件位置，默认布局将控件放在读数下方。
+在清单中同时声明 `action` 和 `status.page`。`status.actions` 最多 3 个按钮，每个按钮填写 `{id, label}`，标签 1 至 6 字。`status.fields` 最多 3 个输入框，每个填写 `{key, label, value?, max, multiline?}`，标签 1 至 28 字，`value` 是可选初始值。单行 `max` 为 1 至 200 的整数，多行（`multiline: true`）上限由宿主通过 `input.multiline_max_chars` 提供，当前为 1000，旧宿主未提供时按 200 处理。每组的 ID 或键须唯一，由小写英文字母开头，最多 40 个字符，可用小写英文字母、数字、下划线和连字符。自定义布局用 `actions`、`fields` 选择控件位置，默认布局将控件放在读数下方。
 
 状态页字段默认单行。`multiline: true` 允许 Enter 换行，最多显示 6 行，超出可滚动。Ctrl+Enter 触发第一个交由脚本处理的 `status.actions` 按钮，表单会保留换行。
 

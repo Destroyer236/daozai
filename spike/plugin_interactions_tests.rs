@@ -295,6 +295,29 @@ fn canvas_action_dispatch_discards_the_previous_revision() -> Result<()> {
 }
 
 #[test]
+fn multiline_capacity_is_available_on_refresh_and_submit() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("main.js"), r#"
+function refresh(input) {
+    return {status:{state:"idle",label:"便签",
+        fields:[{key:"note",label:"正文",max:input.multiline_max_chars || 200,multiline:true}],
+        actions:[{id:"save",label:"保存"}]}};
+}
+function action(input) {
+    return {storage:{note:input.action.form.note,limit:input.multiline_max_chars},status:{state:"idle",label:"已保存"}};
+}"#)?;
+    let mut host = fixture.host()?;
+    let text = "一行🧷\n".repeat(250);
+    let rev = revision(&host);
+    host.interactions.forms.insert(ID.to_owned(), FormDraft { revision: rev, values: Values::from([("note".into(), text.clone())]) });
+    assert!(host.submit_action(&egui::Context::default(), ID, rev, ClickTarget::Button(0)));
+    settle(&mut host);
+    assert_eq!(host.records[ID].storage["note"], text);
+    assert_eq!(host.records[ID].storage["limit"], 1000);
+    Ok(())
+}
+
+#[test]
 fn timer_refresh_keeps_the_edited_field_and_accepts_other_new_defaults() -> Result<()> {
     let fixture = Fixture::new()?;
     fs::write(fixture.root.join("main.js"), r#"

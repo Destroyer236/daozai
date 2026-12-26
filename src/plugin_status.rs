@@ -7,6 +7,7 @@ mod realtime;
 pub(crate) use realtime::{CountdownFormat, StatusClock, StatusCountdown, StatusCounter};
 
 pub(super) const MAX_ITEMS: usize = 8;
+pub(crate) const MULTILINE_MAX_CHARS: usize = 1000;
 const MAX_REALTIME: usize = 4;
 const MAX_COMPONENTS: usize = 10;
 const MAX_TIMESTAMP: i64 = 253_402_300_799;
@@ -400,8 +401,9 @@ impl PluginStatus {
                 return Err(format!("status.fields[{i}].key 格式无效或重复"));
             }
             validate_text(format_args!("status.fields[{i}].label"), &field.label, 28)?;
-            if !(1..=200).contains(&field.max) {
-                return Err(format!("status.fields[{i}].max 为 {}，需在 1 至 200 之间", field.max));
+            let max = if field.multiline { MULTILINE_MAX_CHARS } else { 200 };
+            if !(1..=max).contains(&field.max) {
+                return Err(format!("status.fields[{i}].max 为 {}，需在 1 至 {max} 之间", field.max));
             }
             if let Some(value) = field.value.as_ref().filter(|value| !field.accepts(value)) {
                 return Err(format!("status.fields[{i}].value 共 {} 字，最多 {} 字，请检查换行和控制字符", value.chars().count(), field.max));
@@ -525,6 +527,22 @@ mod tests {
         let idle: PluginStatus =
             serde_json::from_value(json!({"state":"idle","label":"就绪"})).unwrap();
         assert!(idle.valid() && idle.fresh_at(MAX_TIMESTAMP));
+    }
+
+    #[test]
+    fn multiline_limits_count_unicode_without_relaxing_single_line_fields() {
+        let valid = |multiline, max, value: &str| {
+            serde_json::from_value::<PluginStatus>(json!({"state":"idle","label":"便签",
+                "fields":[{"key":"note","label":"正文","multiline":multiline,"max":max,"value":value}]
+            })).unwrap().valid()
+        };
+        let text = "🧷中\n文".repeat(250);
+        assert!(valid(true, 1000, &text));
+        assert!(!valid(true, 999, &text));
+        assert!(!valid(true, 1001, ""));
+        assert!(!valid(true, 1000, "内容\0"));
+        assert!(!valid(false, 201, "正文"));
+        assert!(!valid(false, 200, "正文\n"));
     }
 
     #[test]
