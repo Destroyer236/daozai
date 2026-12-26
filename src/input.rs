@@ -149,8 +149,22 @@ struct SwitchKeys {
     pending:Option<((usize,usize),Instant)>,
 }
 impl SwitchKeys {
+    fn modifier(vk:u32)->u8 {
+        match vk {0x10|0xa0|0xa1=>1,0x11|0xa2|0xa3=>2,0x12|0xa4|0xa5=>4,0x5b|0x5c=>8,_=>0}
+    }
+    fn record(keys:&std::sync::Mutex<Self>,vk:u32,down:bool,context:impl FnOnce()->(usize,usize),now:Instant)->Option<bool>{
+        // 普通键只需取消候选组合。查询前台窗口时不持有和主线程共享的锁。
+        let context=if Self::modifier(vk)!=0 {context()} else {
+            if !down{return None;}
+            if vk==0x20&&keys.try_lock().ok()?.held==8 {context()} else {(0,0)}
+        };
+        let mut keys=keys.try_lock().ok()?;
+        let before=keys.pending;
+        keys.key(vk,down,context,now);
+        (before!=keys.pending).then_some(keys.pending.is_some())
+    }
     fn key(&mut self,vk:u32,down:bool,context:(usize,usize),now:Instant){
-        let bit=match vk {0x10|0xa0|0xa1=>1,0x11|0xa2|0xa3=>2,0x12|0xa4|0xa5=>4,0x5b|0x5c=>8,_=>0};
+        let bit=Self::modifier(vk);
         if bit==0 {
             if down {
                 self.pending=if vk==0x20&&self.held==8{Some((context,now))}else{None};
@@ -218,13 +232,18 @@ mod shortcuts {
             if !event.flags.contains(LLKHF_INJECTED){
                 let down=matches!(wp.0 as u32,WM_KEYDOWN|WM_SYSKEYDOWN);
                 crate::native::post_click_through_key(event.vkCode, down);
-                let foreground=GetForegroundWindow();
-                let thread=GetWindowThreadProcessId(foreground,None);
-                let mut info=GUITHREADINFO{cbSize:std::mem::size_of::<GUITHREADINFO>()as u32,..Default::default()};
-                let focus=if GetGUIThreadInfo(thread,&mut info).is_ok()&&!info.hwndFocus.0.is_null(){info.hwndFocus}else{foreground};
+                let context=||{
+                    let foreground=GetForegroundWindow();
+                    let thread=GetWindowThreadProcessId(foreground,None);
+                    let mut info=GUITHREADINFO{cbSize:std::mem::size_of::<GUITHREADINFO>()as u32,..Default::default()};
+                    let focus=if GetGUIThreadInfo(thread,&mut info).is_ok()&&!info.hwndFocus.0.is_null(){info.hwndFocus}else{foreground};
+                    (foreground.0 as usize,focus.0 as usize)
+                };
                 KEYS.with(|keys|{
-                    let Ok(mut keys)=keys.try_lock() else{return;};keys.key(event.vkCode,down,(foreground.0 as usize,focus.0 as usize),Instant::now());
-                    if keys.pending.is_some(){SWITCH_AT.store(windows::Win32::System::SystemInformation::GetTickCount64(),std::sync::atomic::Ordering::Relaxed);}
+                    if let Some(pending)=SwitchKeys::record(keys,event.vkCode,down,context,Instant::now()){
+                        let at=if pending{windows::Win32::System::SystemInformation::GetTickCount64()}else{0};
+                        SWITCH_AT.store(at,std::sync::atomic::Ordering::Relaxed);
+                    }
                 });
             }
         }
@@ -341,6 +360,21 @@ mod tests {
         let window=State{context:(2,22),..chinese(Some(true))};
         for _ in 0..20{assert_eq!(monitor.observe(Some(window),false),None);}
         assert_eq!(monitor.observe(Some(State{profile:Some((3,4)),..window}),false),None);
+    }
+    #[test]
+    fn normal_typing_skips_foreground_queries_and_cancels_shift(){
+        let keys=std::sync::Mutex::new(SwitchKeys::default());
+        let context=||{assert!(keys.try_lock().is_ok());(1,11)};
+        let press=|vk,down|SwitchKeys::record(&keys,vk,down,||panic!("普通输入不应查询前台和焦点窗口"),Instant::now());
+        assert_eq!(SwitchKeys::record(&keys,0xa0,true,context,Instant::now()),Some(true));
+        assert_eq!(press(0x41,true),Some(false));
+        for vk in [0x41,0x20,0x31,0x0d,0x70] {
+            for down in [true,false] {assert_eq!(press(vk,down),None);}
+        }
+        assert_eq!(SwitchKeys::record(&keys,0xa0,false,context,Instant::now()),None);
+        SwitchKeys::record(&keys,0x5b,true,context,Instant::now());
+        assert_eq!(SwitchKeys::record(&keys,0x20,true,context,Instant::now()),Some(true));
+        assert!(keys.lock().unwrap().allows((1,11),Instant::now()));
     }
     #[test]
     fn actual_switch_keys_require_a_matching_state_change_and_are_used_once(){
