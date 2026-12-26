@@ -2152,18 +2152,25 @@ impl App {
     /// v0.5.4：把系统音量与蓝牙设备状态同步进界面；只在连接/断开时提示一次。
     fn sync_device(&mut self, env: &Env) {
         if !(self.open&&self.page==BLUETOOTH_PAGE) {self.wireless_enter_at=None;}
-        let mut devices=env.bt.clone();
-        if self.module_on(BLUETOOTH_PAGE) {
-            devices.extend(env.receivers.iter().cloned());
+        let wireless=self.module_on(BLUETOOTH_PAGE);
+        let receivers=if wireless {env.receivers.as_slice()}else{&[]};
+        let native=env.bt.iter().chain(receivers);
+        #[cfg(all(windows,feature="sdk-js"))]
+        let plugins=wireless&&self.plugins.wireless_sources().next().is_some();
+        #[cfg(not(all(windows,feature="sdk-js")))]
+        let plugins=false;
+        // 插件读数按时间合并。纯系统列表只在扫描结果变化时重建，过期仍在绘制时判断。
+        if plugins||self.wireless_devices.iter().ne(native.clone()) {
+            let mut devices:Vec<_>=native.cloned().collect();
             #[cfg(all(windows,feature="sdk-js"))]
-            if self.plugins.wireless_sources().next().is_some() {
+            if plugins {
                 let now=std::time::Instant::now();
                 let instances=self.plugins.wireless_store().usb_instances_at(now);
                 crate::bt::plugin::merge(&mut devices,self.plugins.wireless_sources(),&instances,chrono::Utc::now(),now);
             }
+            self.track_wireless_changes(&devices);
+            self.wireless_devices=devices;
         }
-        self.track_wireless_changes(&devices);
-        self.wireless_devices=devices;
         if self.wireless_focus.as_ref().is_some_and(|id|!self.wireless_devices.iter().any(|d|&d.id==id)) {
             self.wireless_focus=None;
         }
@@ -2194,6 +2201,7 @@ impl App {
             self.bt_shown = env.bt.iter().filter(|d|d.connected).cloned().collect();
             return;
         }
+        if self.bt_shown.iter().eq(env.bt.iter().filter(|d|d.connected)){return;}
         let connected: Vec<_> = env.bt.iter().filter(|d| d.connected && !self.bt_shown.iter().any(|old| old.id == d.id)).cloned().collect();
         let disconnected: Vec<_> = self.bt_shown.iter().filter(|d| !env.bt.iter().any(|new| new.connected && new.id == d.id)).cloned().collect();
         for device in &connected { self.bluetooth_alert(device, true); }
@@ -3438,10 +3446,9 @@ impl App {
         }
         if let Some(extra)=self.weather_pill_extra(&ctx){ layout.widen(bar::WEATHER,extra); }
         if resident_day.is_none() && !self.settings.show_clock {layout.hide_clock();}
-        let wireless=self.wireless_resident();
         // 选中的无线设备参与透明窗口宽度计算。
         let wireless_w=self.wireless_bar_width();
-        if !wireless.is_empty(){
+        if wireless_w>0.0 {
             layout.append_bluetooth(wireless_w);
             let needed=(layout.width+32.0+self.unread_stack_len(true))
                 .min(self.screen.map_or(f32::INFINITY,|screen|screen.width().max(1.0)));

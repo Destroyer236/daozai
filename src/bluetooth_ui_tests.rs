@@ -22,6 +22,38 @@ fn texts(h:&H)->Vec<String> {h.shapes.iter().filter_map(|s|if let egui::Shape::T
 fn open_page(h:&mut H) {h.app.show_page(BLUETOOTH_PAGE);h.hover(H::local(200.0,100.0),1.0);}
 fn set_level(d:&mut Device,level:u8) {d.battery=Some(level);d.reading.as_mut().unwrap().percent=level;}
 
+#[test]
+fn wireless_unchanged_frame_reuses_device_data_and_refreshes_same_id_changes(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
+    h.app.settings.bluetooth_notifications=true;
+    h.bt=fixture();h.receivers=vec![powered_receiver_fixture()];h.frame(vec![]);
+    let bt=h.app.bt_shown[0].id.as_ptr();
+    let receiver=h.app.wireless_devices.last().unwrap().id.as_ptr();
+    h.frame(vec![]);
+    assert_eq!(h.app.wireless_devices.last().unwrap().id.as_ptr(),receiver);
+    assert_eq!(h.app.bt_shown[0].id.as_ptr(),bt);
+    h.bt[0].name="新名称".into();
+    set_level(&mut h.receivers[0],11);h.frame(vec![]);
+    assert_eq!(h.app.bt_shown[0].name,"新名称");
+    assert_eq!(h.app.wireless_devices.last().unwrap().battery,Some(11));
+    h.receivers.clear();h.frame(vec![]);
+    assert_eq!(h.app.wireless_devices,h.bt);
+}
+
+#[test]
+fn wireless_resident_retains_order_on_ties_and_skips_disconnected_devices() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
+    let mut devices=fixture();
+    for d in &mut devices[..3]{set_level(d,23);}
+    devices[3].connected=false;
+    devices[3].battery=Some(1);
+    h.app.settings.show_bluetooth=true;
+    h.app.wireless_devices=devices;
+    assert_eq!(h.app.wireless_resident().iter().map(|d|d.id.as_str()).collect::<Vec<_>>(),["device-0","device-1"]);
+    set_level(&mut h.app.wireless_devices[2],5);
+    assert_eq!(h.app.wireless_resident().iter().map(|d|d.id.as_str()).collect::<Vec<_>>(),["device-2","device-0"]);
+}
+
 #[cfg(all(windows,feature="sdk-js"))]
 fn plugin_fixture(h:&mut H,cached:bool) {
     let now=chrono::Utc::now().to_rfc3339();
@@ -436,7 +468,7 @@ fn wireless_powered_receiver_can_pin_and_recovers_after_reconnect() {
     let unknown=receiver_fixture();
     h.receivers=vec![powered.clone(),unknown.clone()];
     open_page(&mut h);
-    let resident_ids=|h:&H| h.app.wireless_resident().into_iter().map(|d|d.id).collect::<Vec<_>>();
+    let resident_ids=|h:&H| h.app.wireless_resident().iter().map(|d|d.id.clone()).collect::<Vec<_>>();
     assert_eq!(resident_ids(&h),[powered.id.clone()],"自动常驻纳入有效的 0% 读数");
     let tile=h.ctx.read_response(egui::Id::new(("card",true,("wireless-device",powered.id.as_str())))).unwrap();
     h.click(tile.rect.center());

@@ -655,9 +655,9 @@ impl Shell {
             },
             media: self.media.lock().map(|m| m.clone()).unwrap_or_default(),
             volume: self.system_state.volume,
-            bt: self.bt.clone(),
+            bt: std::mem::take(&mut self.bt),
             bt_ready: self.bt_ready,
-            receivers: self.receivers.clone(),
+            receivers: std::mem::take(&mut self.receivers),
             screen,
             backdrop,
             glass_blur,
@@ -724,8 +724,9 @@ impl eframe::App for Shell {
         self.app.poll_plugin_notices();
         daozai::resources::FRAMES.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
         let frame_start=Instant::now();
-        let mut marks:Vec<(&str,Duration)>=Vec::with_capacity(10);
-        macro_rules! mark {($name:expr)=>{marks.push(($name,frame_start.elapsed()));}}
+        let trace=std::env::var_os("DAOZAI_FRAME_TRACE").is_some();
+        let mut marks=Vec::new();
+        macro_rules! mark {($name:expr)=>{if trace {marks.push(($name,frame_start.elapsed()));}}}
         if self.resource_at.ready(Duration::from_secs(30)){
             let (count,bytes)={let textures=ctx.tex_manager();let textures=textures.read();(textures.num_allocated(),textures.allocated().map(|(_,info)|info.bytes_used()).sum())};
             daozai::resources::TEXTURES.store(count,std::sync::atomic::Ordering::Relaxed);
@@ -1111,7 +1112,6 @@ impl eframe::App for Shell {
         mark!("邮件日程额度");
         let mut out = None;
         let pre_cost=frame_start.elapsed();
-        let pre_parts={let mut last=Duration::ZERO;marks.iter().filter_map(|(name,at)|{let part=at.saturating_sub(last);last=*at;(part>=Duration::from_micros(500)).then(||format!("{name} {:.1}",part.as_secs_f64()*1000.0))}).collect::<Vec<_>>().join("、")};
         #[cfg(all(windows, feature = "sdk-material"))]
         if !env.material_active {
             if let Some(material) = &mut self.material { material.suspend(); }
@@ -1140,6 +1140,9 @@ impl eframe::App for Shell {
                 }
                 out = Some(draw());
             });
+        // 帧环境借用最近一次扫描的列表，绘制结束后归还，避免逐帧复制设备和名称。
+        self.bt=env.bt;
+        self.receivers=env.receivers;
         let Some(out) = out else { return };
         #[cfg(windows)]
         self.mcp.poll(&mut self.app, ctx, env.screen_locked);
@@ -1613,10 +1616,11 @@ impl eframe::App for Shell {
         let parts=PREVIOUS_PARTS.replace([pre_cost,settings_cost,elapsed.saturating_sub(pre_cost+draw_cost+native_cost+settings_cost),update_start.elapsed().saturating_sub(elapsed)]);
         // 动画帧会请求很快的下一帧；闲置和定时刷新不计。
         let animating=out.repaint_after<=Duration::from_millis(34)
-            || ctx.requested_repaint_last_pass() && std::env::var_os("DAOZAI_FRAME_TRACE").is_some();
+            || ctx.requested_repaint_last_pass() && trace;
         if let Some((start,logic,previous_update))=PREVIOUS_FRAME.get().filter(|_|animating) {
             let interval=frame_start.duration_since(start);
-            if std::env::var_os("DAOZAI_FRAME_TRACE").is_some() {
+            if trace {
+                let pre_parts={let mut last=Duration::ZERO;marks.iter().filter_map(|(name,at)|{let part=at.saturating_sub(last);last=*at;(part>=Duration::from_micros(500)).then(||format!("{name} {:.1}",part.as_secs_f64()*1000.0))}).collect::<Vec<_>>().join("、")};
                 let (page,open)=self.app.debug_state();
                 daozai::resources::append_log(&daozai::model::config_dir().join("diagnostics"),"frames",
                     &format!("间隔 {:.0} ms｜页面 {}｜展开 {}｜上帧逻辑 {:.1}（前置 {:.1}、设置窗口 {:.1}、其余 {:.1}、材质与提醒 {:.1}）｜逻辑之外 {:.1}｜本帧岛体 {:.1}（插件 {:.1}）｜窗口 {:.1}｜本帧前置：{}｜过渡 {} 交互起点 {} 兼容 {}｜读回 {}×{}｜分层呈现 {} {:.2} ms｜屏幕目标 {:.2} ms｜更新间隔 {:.2} ms｜设置 {}",
