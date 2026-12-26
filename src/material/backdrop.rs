@@ -72,6 +72,15 @@ impl ScreenRect {
         })
     }
 
+    fn clipped_to(self, monitor: Self) -> Option<Self> {
+        Self::from_edges(
+            self.x.max(monitor.x),
+            self.y.max(monitor.y),
+            (self.x + self.width).min(monitor.x + monitor.width),
+            (self.y + self.height).min(monitor.y + monitor.height),
+        )
+    }
+
     fn row_bytes(self) -> usize {
         self.width as usize * 4
     }
@@ -92,7 +101,7 @@ impl Geometry {
         body: Rect,
         capture: Rect,
         ppp: f32,
-    ) -> Result<Option<(Self, Rect)>, String> {
+    ) -> Result<Option<(Self, Rect, ScreenRect)>, String> {
         use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
         let mut client = RECT::default();
@@ -109,19 +118,23 @@ impl Geometry {
         let Some(monitor) = Monitor::for_rect(body_geometry.screen) else {
             return Err("无法定位岛体所在显示器".into());
         };
-        let bounds = monitor.bounds;
+        let Some(canvas) = ScreenRect::from_edges(
+            at.x + client.left, at.y + client.top, at.x + client.right, at.y + client.bottom,
+        ).and_then(|rect| rect.clipped_to(monitor.bounds)) else {
+            return Ok(None);
+        };
         let clip = Rect::from_min_max(
             eframe::egui::pos2(
-                (bounds.x - at.x).max(client.left) as f32 / ppp,
-                (bounds.y - at.y).max(client.top) as f32 / ppp,
+                (canvas.x - at.x) as f32 / ppp,
+                (canvas.y - at.y) as f32 / ppp,
             ),
             eframe::egui::pos2(
-                (bounds.x + bounds.width - at.x).min(client.right) as f32 / ppp,
-                (bounds.y + bounds.height - at.y).min(client.bottom) as f32 / ppp,
+                (canvas.x + canvas.width - at.x) as f32 / ppp,
+                (canvas.y + canvas.height - at.y) as f32 / ppp,
             ),
         );
         let clipped = capture.intersect(clip);
-        Ok(Self::from_rects(body, clipped, origin, ppp).map(|geometry| (geometry, clipped)))
+        Ok(Self::from_rects(body, clipped, origin, ppp).map(|geometry| (geometry, clipped, canvas)))
     }
 
     /// `capture` 是已裁剪到窗口和当前显示器交集的外扩矩形，`origin` 是客户区的屏幕物理坐标。
@@ -210,9 +223,9 @@ impl Backdrop {
 
     /// 原生窗口确认截图排除后，返回与当前几何对齐的底片。
     /// 已经正常采样过的会话在切换桌面后重试，首次初始化失败仍交由宿主提示。
-    pub(super) fn capture(&mut self, geometry: Geometry) -> Result<Option<&CleanPlate>, &str> {
+    pub(super) fn capture(&mut self, geometry: Geometry, canvas: ScreenRect) -> Result<Option<&CleanPlate>, &str> {
         if self.failed.is_none() {
-            if let Err(error) = self.capture_frame(geometry) {
+            if let Err(error) = self.capture_frame(geometry, canvas) {
                 self.fail(error);
             }
         }
@@ -237,7 +250,7 @@ impl Backdrop {
         }
     }
 
-    fn capture_frame(&mut self, geometry: Geometry) -> Result<(), String> {
+    fn capture_frame(&mut self, geometry: Geometry, canvas: ScreenRect) -> Result<(), String> {
         if self
             .plate
             .as_ref()
@@ -314,7 +327,7 @@ impl Backdrop {
             self.saw_rejected_frame = false;
         }
         let source = self.source.as_mut().unwrap();
-        let raw = match source.read(rect, &source_box, self.plate.is_none()) {
+        let raw = match source.read(rect, &source_box, self.plate.is_none(), canvas) {
             Ok(raw) => raw,
             Err(error) if matches!(source, Source::Dxgi(_)) => {
                 self.source = None;
@@ -519,9 +532,10 @@ impl Source {
         rect: ScreenRect,
         src_box: &D3D11_BOX,
         recrop: bool,
+        canvas: ScreenRect,
     ) -> windows::core::Result<Option<Vec<u8>>> {
         match self {
-            Self::Dxgi(source) => source.read(rect, src_box, recrop),
+            Self::Dxgi(source) => source.read(rect, canvas, recrop),
             Self::Wgc(source) => source.read(rect, src_box, recrop),
         }
     }
@@ -916,7 +930,7 @@ mod tests {
         backdrop.settle_until = backdrop.next_topology_check;
         geometry.screen.width += 1;
         assert!(backdrop
-            .capture(geometry)
+            .capture(geometry, geometry.screen)
             .unwrap()
             .is_none());
     }
@@ -1015,7 +1029,7 @@ mod tests {
         assert!(backdrop.plate.is_none());
         assert!(backdrop.source.is_none());
         assert!(matches!(
-            backdrop.capture(geometry),
+            backdrop.capture(geometry, geometry.screen),
             Err("测试抓屏失败")
         ));
     }

@@ -403,7 +403,7 @@ impl Runtime {
         }
         self.capture_ready = needs_backdrop;
         let ppp = ctx.pixels_per_point();
-        let Some((geometry, viewport)) =
+        let Some((geometry, viewport, canvas)) =
             Geometry::for_window(hwnd, layer.body, layer.capture, ppp)?
         else {
             self.ready = false;
@@ -460,7 +460,7 @@ impl Runtime {
         } else if sample_due {
             self.cadence.last_sample = Some(started);
             self.screen = Some(geometry.screen);
-            backdrop.capture(geometry).map_err(str::to_owned)?
+            backdrop.capture(geometry, canvas).map_err(str::to_owned)?
         } else {
             backdrop.current(geometry)
         };
