@@ -1,41 +1,43 @@
 <div align="center">
 
-<img src="assets/daozai-logo.png" width="112" alt="岛仔" />
+<img src="assets/daozai-logo.png" width="88" alt="岛仔" />
 
 # 岛仔 · Daozai
 
 **一座小岛，装下桌面日常。**
 
-Windows 桌面信息岛，抬眼就能看消息、歌词、日程、天气、系统性能、蓝牙电量和 AI 额度。
+免费开源的 Windows 桌面灵动岛。收起时看歌词和未读提醒，鼠标靠近就能切歌、复制邮件验证码、安排今天的事。
 
 [![最新版本](https://img.shields.io/github/v/release/Renly1994/xiaotang-daozai?color=7955b8&label=最新版本)](https://github.com/Renly1994/xiaotang-daozai/releases/latest)
-[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4)](#下载安装)
+[![Windows 10 / 11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4)](#下载安装)
 [![开源许可](https://img.shields.io/badge/License-MIT-3cbf91)](LICENSE)
 [![Rust 与 egui](https://img.shields.io/badge/Rust-egui-8b6ca8)](#从源码构建与参与开发)
 
-**[下载 Windows 版](https://github.com/Renly1994/xiaotang-daozai/releases/latest)** · [使用指南](docs/USAGE.md) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/Renly1994/xiaotang-daozai/issues)
+**[下载 Windows 版](https://github.com/Renly1994/xiaotang-daozai/releases/latest)** · [Gitee 镜像](https://gitee.com/xiaotangtoken/xiaotang-daozai/releases) · [夸克网盘](https://pan.quark.cn/s/0a39b4e1f332)
+
+首次安装选 `Daozai-Setup`，免安装选 ZIP。
+
+[安装步骤](#下载安装) · [使用指南](docs/USAGE.md) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/Renly1994/xiaotang-daozai/issues)
 
 </div>
 
-岛仔是一款开源的 Windows 桌面小工具。平时收起在屏幕边缘，鼠标靠近就展开；切歌、看日程、复制验证码、记一条待办，都能顺手完成。小岛里的伙伴会眨眼、打盹、喝水，也会跟着音乐唱歌。
+![收起时看微信和 QQ 未读提醒，展开后点击对应账号打开窗口](docs/images/readme/notifications.webp)
 
-你可以选刘海或胶囊，放在屏幕顶部、底部、左侧或右侧，只保留自己需要的功能。岛仔使用 Rust 和 egui 构建，不依赖 Electron。
+## 第一次打开，先试试这三件事
 
-## 星标增长曲线
+1. **放一首歌。** 鼠标移到屏幕顶部的小岛上，切到音乐页，试试切歌和拖动进度条。开启「岛上歌词」后，收起时也能看一行歌词。
+2. **把文件拖到岛上。** 在置物架里暂存几份文件，切到聊天窗口，勾选文件后一起拖出去。移除置物架记录会保留原文件。
+3. **安排今天的事。** 在「设置 → 通用」开启工作台，按 `Ctrl + Shift + 空格` 唤起，把待办拖到时间轴上设置提醒。
 
-横轴是日期，纵轴是 GitHub 累计星标数。点击图表可以打开 Star History 查看。
+从系统托盘打开设置，在「页面管理」里只留下常用页。想少点几次鼠标，可以在「通用」开启 **悬停切换页面**。指针在常驻功能或快捷入口上停留约 200 毫秒就能切页。这个选项默认关闭。
 
-<a href="https://www.star-history.com/?repos=Renly1994%2Fxiaotang-daozai&amp;type=date">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=Renly1994/xiaotang-daozai&amp;type=date&amp;theme=dark" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=Renly1994/xiaotang-daozai&amp;type=date" />
-    <img alt="岛仔 GitHub 星标增长曲线" src="https://api.star-history.com/chart?repos=Renly1994/xiaotang-daozai&amp;type=date" />
-  </picture>
-</a>
+## 工作台与会议提醒
+
+工作台把日程、待办、消息、置物架和剪贴板放在同一页。把消息拖到时间轴上可以生成待办，收到带入会链接的会议提醒时，点一下就能在浏览器中打开链接。
+
+共享屏幕前可开启 **演示保护**。岛仔会收起私信提醒，把新消息留到会后回顾，会议提醒照常出现。演示保护只影响岛仔里的显示，其他应用的弹窗需要单独管理。
 
 ## 微信里有新消息，看一眼岛边
-
-![微信和 QQ 未读：收起时显示图标，展开后点击切换对应窗口](docs/images/readme/notifications.webp)
 
 - **微信、QQ 未读提醒**：收起时亮起图标和红点，展开后在面板旁查看，点击切换到对应窗口。
 - **微信多开分开看**：不同账号分别显示，点击对应账号的未读图标即可切换。
@@ -49,10 +51,9 @@ Windows 桌面信息岛，抬眼就能看消息、歌词、日程、天气、系
 
 ![五款皮肤：经典黑、奶油、毛玻璃浅色、毛玻璃深色、悬浮云；刘海和胶囊两种形态](docs/images/readme/appearance.webp)
 
-**五款皮肤 × 两种形态，自由搭配。** 经典黑、奶油、毛玻璃·浅、毛玻璃·深和「悬浮云」，都能搭配刘海或胶囊。毛玻璃透出身后的桌面；悬浮云随专辑封面换色，光晕跟着鼠标移动。
+上图是五种搭配示例。可以选刘海或胶囊，试试随专辑封面换色的「悬浮云」，也可以换上落雪、细雨等动态皮肤。岛上的小伙伴会眨眼、打盹、喝水，还会跟着音乐唱歌。
 
-![顶部、左侧和右侧停靠，以及侧边收起与展开状态](docs/images/readme/docking.webp)
-
+- **把小岛放进任务栏**。按住展开面板里的日期时间，拖到底部横向任务栏的空位。空间不足或任务栏自动隐藏时，小岛会退回底部停靠。
 - **四边停靠**：顶部和底部横向排列，底部向上展开，会跟随自动隐藏的任务栏。左右侧边收起为竖向胶囊，鼠标靠近后从屏幕边缘展开。
 - **大小与位置可调**：岛体大小支持 80%–300%，展开面板放不下时会自动缩小。上下停靠可左右移动，侧边可上下调整。展开后按住日期时间，可以切换停靠边或把小岛拖到另一块屏幕。
 - **OLED 像素偏移**（默认关闭）：收起静止时沿停靠边缓慢移动几个像素，帮助减轻 OLED 静态显示留下的痕迹。
@@ -65,11 +66,11 @@ Windows 桌面信息岛，抬眼就能看消息、歌词、日程、天气、系
 
 ## 插件集市
 
-官方和社区一起为小岛扩展功能。插件可以更换外观材质、增加功能页，也可以扩展页面切换和无线设备兼容。
+打开 **设置 → 插件 → 集市**，点进插件详情查看功能和所需权限。安装后，在「已安装」里可以更新、停用插件，也可以点设置路径跳到对应选项。
 
 ![岛仔插件集市，展示液态玻璃、我的日子和现货金价](docs/images/readme/plugin-market.webp)
 
-集市里有**液态玻璃、我的日子、现货金价、实时工资、便签本、世界时钟、页面快捷切换和无线设备兼容包**等插件。
+可以用 **便签本** 随手记下想法，用 **冲泡计时** 记录每一泡茶的时间，或加上 **世界时钟** 看异地时间。集市里还有外观材质、页面快捷切换和无线设备兼容包。
 
 [浏览岛仔插件仓](https://github.com/Renly1994/xiaotang-daozai-plugins)
 
@@ -174,7 +175,7 @@ Windows 桌面信息岛，抬眼就能看消息、歌词、日程、天气、系
 
 ## 下载安装
 
-前往 **[最新正式版](https://github.com/Renly1994/xiaotang-daozai/releases/latest)**，按使用习惯选择：
+前往 **[最新正式版](https://github.com/Renly1994/xiaotang-daozai/releases/latest)**，展开 **Assets**，从下面两种程序包中选一个。`Source code` 是供开发者编译的源码。
 
 | 下载文件 | 使用方式 |
 | --- | --- |
@@ -184,9 +185,9 @@ Windows 桌面信息岛，抬眼就能看消息、歌词、日程、天气、系
 
 首次安装默认创建桌面快捷方式、不开机自启。安装后从小岛或托盘打开设置，选择需要的功能和连接。
 
-**更新**：设置 → 关于 → 检查更新。支持应用内下载、校验后重启更新，也可从发布页下载覆盖安装；升级保留原设置和数据，卸载同样保留用户数据。下载窗口提供夸克网盘备用入口。
+已有用户在 **设置 → 关于** 检查更新。应用会下载并校验程序包，重启完成升级。也可以下载新版覆盖安装，原设置和数据会保留。
 
-自动更新提示集中在启动时，稍晚查到的版本可在「关于」查看。需要反馈问题时，可以从设置、开始菜单或免安装包使用「收集岛仔诊断」，直接生成 ZIP 文件。
+遇到卡顿或异常时，请在 [问题反馈](https://github.com/Renly1994/xiaotang-daozai/issues) 里写清版本、发生时间和复现步骤。需要日志时，打开「设置 → 关于 → 收集诊断」生成 ZIP。分享前请检查附件，遮住截图里的账号、验证码和私人消息。
 
 **系统**：Windows 10／11 x64。默认使用 OpenGL，初始化失败时自动尝试 Direct3D 12。Windows 11 已进行本机实测，Windows 10、不同显卡及多屏组合仍需更多反馈。暂不提供 macOS、Linux 或 ARM64 成品包。
 
@@ -225,18 +226,18 @@ QQ 收信、邮件日程和飞书个人日历已进行真实账号测试。其�
 <details>
 <summary id="从源码构建与参与开发"><b>从源码构建与参与开发</b></summary>
 
-需要 Rust stable、MSVC C++ 构建工具和 Windows SDK。
+岛仔使用 Rust 和 egui 构建，不依赖 Electron。需要 Rust stable、MSVC C++ 构建工具和 Windows SDK。以下命令包含正式版的脚本和材质插件支持。
 
 ```powershell
 rustup default stable-x86_64-pc-windows-msvc
-cargo build --locked --release --bin daozai
+cargo build --locked --release --bin daozai --features sdk-js,sdk-material
 .\target\release\daozai.exe
 ```
 
 运行测试及打包：
 
 ```powershell
-cargo test --locked --all-targets --features record -- --test-threads=1
+cargo test --locked --all-targets --features record,sdk-js,sdk-material -- --test-threads=1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package.ps1
 ```
 
@@ -259,3 +260,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package.ps1
 喜欢岛仔的话，欢迎点一个 **Star**，也可以在 **设置 → 关于 → 支持作者** 请小唐喝杯咖啡。
 
 小唐的几款软件共用这面感谢墙，按累计支持排序。在 **设置 → 关于 → 支持作者 → 查看感谢墙** 也能看到最新名单。
+
+<details>
+<summary>星标增长曲线</summary>
+
+<a href="https://www.star-history.com/?repos=Renly1994%2Fxiaotang-daozai&amp;type=date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=Renly1994/xiaotang-daozai&amp;type=date&amp;theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=Renly1994/xiaotang-daozai&amp;type=date" />
+    <img alt="岛仔 GitHub 星标增长曲线" src="https://api.star-history.com/chart?repos=Renly1994/xiaotang-daozai&amp;type=date" />
+  </picture>
+</a>
+
+</details>
