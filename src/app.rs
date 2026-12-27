@@ -968,6 +968,7 @@ pub struct App {
     strip_width: f32,
     pub opts: Options,
     pub settings: model::Settings,
+    pub(crate) settings_snapshot: Option<Box<model::Settings>>,
     /// 由主程序应用原生截图保护后再保存。
     pub capture_exclusion_request: Option<bool>,
     /// 截图和录屏隐藏未能生效时，在设置中显示原因。
@@ -1330,6 +1331,7 @@ impl App {
             opts,
             render_compat_running: settings.render_compat,
             settings,
+            settings_snapshot: None,
             capture_exclusion_request: None,
             capture_exclusion_error: None,
             #[cfg(all(windows, feature = "sdk-material"))]

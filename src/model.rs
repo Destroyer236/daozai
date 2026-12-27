@@ -390,7 +390,7 @@ impl From<bool> for AutostartState {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub display_id: String,
     pub language: Language,

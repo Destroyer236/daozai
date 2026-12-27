@@ -452,6 +452,27 @@ fn settings_sidebar_keeps_icons_separated_when_resized() {
     }
 }
 
+#[test]
+fn settings_redraw_reuses_unchanged_lists_without_saving_external_updates() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ui = SettingsSearchUi::new(crate::locale::Language::Chinese);
+    ui.h.app.settings.save();
+    let original = crate::model::Settings::load().ignored_mail_events;
+    ui.h.app.settings.ignored_mail_events = (0..128).map(|i| format!("测试日程-{i}")).collect();
+    ui.frame(vec![]);
+    let first = ui.h.app.settings_snapshot.as_deref().unwrap().ignored_mail_events.as_ptr();
+    for _ in 0..8 {
+        ui.frame(vec![]);
+        let snapshot = ui.h.app.settings_snapshot.as_deref().unwrap();
+        assert_eq!(snapshot.ignored_mail_events.as_ptr(), first);
+        assert_eq!(snapshot.ignored_mail_events, ui.h.app.settings.ignored_mail_events);
+    }
+    assert_eq!(crate::model::Settings::load().ignored_mail_events, original);
+    ui.h.app.settings_open = false;
+    ui.frame(vec![]);
+    assert!(ui.h.app.settings_snapshot.is_none());
+}
+
 struct SettingsSearchUi {
     h: H,
     size: [u32; 2],

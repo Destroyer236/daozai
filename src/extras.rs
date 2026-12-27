@@ -1495,10 +1495,17 @@ fn stepper(c:&Card,right:f32,y:f32,value:egui::DragValue<'_>,id:&str)->(i32,egui
     (delta,field)
 }
 impl App {
+    // 绘制前同步外部改动，只保存本次界面操作产生的变化。静置时复用上一次的设置。
+    fn sync_settings_snapshot(&mut self) -> bool {
+        if self.settings_snapshot.as_deref() == Some(&self.settings) {return false;}
+        self.settings_snapshot = Some(Box::new(self.settings.clone()));
+        true
+    }
+
     pub(crate) fn page_settings(&mut self,c:&Card) {
         let help=match self.settings_category{0=>crate::tr!("外观与系统", "Appearance and system"),1=>crate::tr!("调整喝水、久坐与提醒时段", "Hydration, stand-up alerts, and alert hours"),2=>crate::tr!("点击分钟数可直接输入，也可用加减微调", "Click a duration to type, or use + and −."),_=>crate::tr!("通知", "Notifications")};
         if self.settings_category!=1{c.text(44.0,44.0,help,10.5,W::Regular,theme::GRAY,H::Left);}
-        let before=format!("{:?}",self.settings);
+        self.sync_settings_snapshot();
         self.settings_editing=false;
         match self.settings_category {
             0=>{
@@ -1576,7 +1583,7 @@ impl App {
                 let status=c.fit(&self.listener_status,10.5,W::Regular,170.0);c.text(210.0,97.0,&status,10.5,W::Regular,theme::GRAY,H::Left);
             }
         }
-        if before!=format!("{:?}",self.settings){self.settings.save();}
+        if self.sync_settings_snapshot(){self.settings.save();}
     }
 }
 
@@ -3288,6 +3295,7 @@ impl App {
     }
 
     fn close_settings_layout(&mut self,ctx:&egui::Context) {
+        if !self.open {self.settings_snapshot = None;}
         if !self.window_layout().close() {return;}
         release_support_images(ctx);
         #[cfg(feature="sdk-js")]
@@ -3342,7 +3350,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             if ctx.input(|i|i.viewport().close_requested()){self.settings_open=false;self.settings_search_focus=None;self.quota_close_connection();self.calendar.form.dismiss_add_dialog();self.close_task_calendar_form();}
-            let before=format!("{:?}",self.settings);
+            self.sync_settings_snapshot();
             #[cfg(all(windows, feature="sdk-js"))]
             ctx.request_repaint_after(self.plugins.poll_market_listings());
             #[cfg(feature="sdk-js")]
@@ -4835,7 +4843,7 @@ impl App {
                 self.music_picker.dialog_for(ctx,&mut self.settings,Some(&mut self.music_launcher));
             } else { self.music_picker.open=false; }
             self.avoidance.dialog(ctx,&mut self.settings);
-            if before!=format!("{:?}",self.settings){self.settings.save();}
+            if self.sync_settings_snapshot(){self.settings.save();}
             ctx.set_style(original_style);
         });
         if !self.settings_open {self.close_settings_layout(ctx);}
