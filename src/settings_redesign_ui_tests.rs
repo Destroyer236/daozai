@@ -2310,3 +2310,35 @@ fn settings_search_only_shows_visible_standalone_plugin_names() {
         assert!(ui.text("未找到匹配的设置", true).is_some(), "不应搜到 {query}");
     }
 }
+
+#[test]
+fn hover_switch_general_settings_toggle() {
+    use crate::locale::Language::{Chinese,English};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (language,suffix) in [(Chinese,"zh"),(English,"en")] {
+        let mut ui=SettingsSearchUi::new(language);
+        let label=crate::tr!("悬停切换页面","Switch pages on hover");
+        ui.type_query(label);
+        ui.click_result(label);
+        for _ in 0..3 {ui.frame(vec![]);}
+        assert_eq!(ui.h.app.settings_tab,0,"应位于通用设置");
+        let row_y=ui.text(label,false).expect("通用设置应显示悬停开关").y;
+        ui.capture(&format!("hover-switch-{suffix}-off.png"));
+        let switches:Vec<_>=ui.h.shapes.iter().filter_map(|shape|match &shape.shape {
+            egui::Shape::Rect(r) if (r.rect.size()-Vec2::new(34.,20.)).length()<0.1
+                && shape.clip_rect.contains_rect(r.rect) && r.rect.center().x>400.
+                =>Some(r.rect.center()),_=>None,
+        }).collect();
+        let switch=*switches.iter().filter(|p|p.y>=row_y-4. && p.y-row_y<55.)
+            .min_by(|a,b|(a.y-row_y).abs().total_cmp(&(b.y-row_y).abs()))
+            .unwrap_or_else(||panic!("应绘制悬停切换开关：标题 y={row_y}, 开关={switches:?}"));
+        assert!(!ui.h.app.settings.hover_switch_pages);
+        ui.click_at(switch);
+        assert!(ui.h.app.settings.hover_switch_pages);
+        assert!(crate::model::Settings::load().hover_switch_pages);
+        for _ in 0..15 {ui.frame(vec![]);}
+        ui.capture(&format!("hover-switch-{suffix}-on.png"));
+        ui.click_at(switch);
+        assert!(!ui.h.app.settings.hover_switch_pages);
+    }
+}

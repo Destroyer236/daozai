@@ -361,6 +361,13 @@ impl PinnedDisplay {
         self.canvas_for_dock(vertical).map_or(crate::plugin_canvas::PINNED_DEFAULT_HEIGHT, |slide| slide.canvas.height)
     }
 
+    pub(crate) fn page_hover_rect(&self, card: &crate::paint::Card, x: f32, y: f32, width: f32, vertical: bool) -> Option<eframe::egui::Rect> {
+        if !card.live || self.preview || self.masked || width<=0.0 {return None;}
+        let height=if vertical {crate::side_dock::PINNED_HEIGHT}else{self.content_height(false)};
+        let rect=card.rect(x-width/2.0,y-height/2.0,width,height).intersect(card.painter.clip_rect());
+        rect.is_positive().then_some(rect)
+    }
+
     pub(crate) fn entry_rect(&self, card: &crate::paint::Card, x: f32, y: f32, width: f32, vertical: bool) -> Option<eframe::egui::Rect> {
         if !card.live || self.preview || self.masked || width <= 0.0 { return None; }
         if let Some(press) = self.active_press(card.ui.ctx()) {

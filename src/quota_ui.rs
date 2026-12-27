@@ -16,6 +16,7 @@ pub(crate) struct State {
     pub config:Config,pub rows:HashMap<String,Result<Snapshot,String>>,pub busy:HashSet<String>,
     #[cfg(feature = "sdk-js")]
     selected_plugin: Option<(String, String)>,
+    pub(crate) hover_account:Option<String>,
     pub provider:Provider,pub alias:String,pub source:String,pub note:String,
     pub relay_manual:bool,
     pub relay_user_token:bool,pub relay_user_id:String,
@@ -605,7 +606,11 @@ impl App {
                         c.ui.ctx().request_repaint_after(std::time::Duration::from_millis(160));
                     }
                 }
-                if c.hit(x-(27.0+extra)/2.0,1.0,27.0+extra,28.0,("quota-pin",&a.id)).clicked(){chosen=Some(a.id.clone());}continue;
+                let hit=c.hit(x-(27.0+extra)/2.0,1.0,27.0+extra,28.0,("quota-pin",&a.id));
+                if self.settings.hover_switch_pages && !self.open && c.live && hit.interact_rect.is_positive() {
+                    self.hover_page_rects.push((self.settings.dock,false,hit.interact_rect,crate::hover_navigation::HoverTarget::Quota(a.id.clone())));
+                }
+                if hit.clicked(){chosen=Some(a.id.clone());}continue;
             }
             // 有具体点数的额度（如 Kiro）在环右侧跟一段剩余点数，与余额类的排布一致。
             let extra=(layout.widths[crate::bar_layout::quota_slot(position)]-27.0).max(0.0);
@@ -615,9 +620,14 @@ impl App {
             let mut same=self.quota.config.accounts.iter().filter(|other|other.provider==a.provider && other.enabled);
             if same.clone().count()>1{let n=same.position(|other|other.id==a.id).unwrap_or(0)+1;c.circle(x+10.0,24.0,4.5,Color32::from_gray(225));c.text(x+10.0,26.8,&n.to_string(),6.5,W::Bold,Color32::BLACK,H::Center);}
             let summary=self.quota_ring_summary(a,snapshot);
-            if bar_tooltip(c.hit(x-14.0,1.0,28.0+extra,28.0,("quota-pin",&a.id)),format!("{} · {}\n{}",a.provider.display_name(),a.alias,summary)).clicked(){chosen=Some(a.id.clone());}
+            let hit=bar_tooltip(c.hit(x-14.0,1.0,28.0+extra,28.0,("quota-pin",&a.id)),format!("{} · {}\n{}",a.provider.display_name(),a.alias,summary));
+            if self.settings.hover_switch_pages && !self.open && c.live && hit.interact_rect.is_positive() {
+                self.hover_page_rects.push((self.settings.dock,false,hit.interact_rect,crate::hover_navigation::HoverTarget::Quota(a.id.clone())));
+            }
+            if hit.clicked(){chosen=Some(a.id.clone());}
         }
         if let Some(id)=chosen{
+            self.quota.hover_account=None;
             #[cfg(feature = "sdk-js")]
             {self.quota.selected_plugin=None;}
             self.quota.config.selected=id;self.quota.config.save();self.show_page(6);
@@ -639,7 +649,10 @@ impl App {
         let sources:Vec<_>=self.quota.config.ordered_indices(false).into_iter().map(Source::Account).collect();
         #[cfg(feature = "sdk-js")]
         let plugin_sources:Vec<_>=self.plugins.quota_sources().collect();
-        let selected_account=self.quota.config.selected_index();
+        // 预览只影响当前页面，保留已选的内置账号或插件。
+        let preview=self.quota.hover_account.as_ref().and_then(|id|
+            self.quota.config.accounts.iter().position(|a|a.enabled && a.id==*id));
+        let selected_account=preview.or_else(||self.quota.config.selected_index());
         let builtin_position=selected_account.and_then(|selected|sources.iter().position(|source|matches!(source,Source::Account(index) if *index==selected)));
         #[cfg(feature = "sdk-js")]
         let (sources,position)={
@@ -652,7 +665,7 @@ impl App {
             let mut sources=sources;
             let plugin_start=sources.len();
             sources.extend((0..plugin_sources.len()).map(Source::Plugin));
-            let position=selected.map(|index|plugin_start+index).or(builtin_position);
+            let position=selected.filter(|_|preview.is_none()).map(|index|plugin_start+index).or(builtin_position);
             (sources,position)
         };
         #[cfg(not(feature = "sdk-js"))]
@@ -687,6 +700,7 @@ impl App {
             if r.on_hover_text(tip).clicked(){picked=Some(start+column);}
         }
         if let Some(index)=picked{
+            self.quota.hover_account=None;
             match sources[index]{
                 Source::Account(i)=>{
                     #[cfg(feature = "sdk-js")]
@@ -1606,7 +1620,11 @@ impl App {
             summary=self.quota_ring_summary(&a,snapshot.as_ref());
         }
         let hit=c.hit(cx-17.0,mid-height/2.0,34.0,height,("quota-side",&a.id));
+        if self.settings.hover_switch_pages && !self.open && c.live && hit.interact_rect.is_positive() {
+            self.hover_page_rects.push((self.settings.dock,false,hit.interact_rect,crate::hover_navigation::HoverTarget::Quota(a.id.clone())));
+        }
         if bar_tooltip(hit,format!("{} · {}\n{}",a.provider.display_name(),a.alias,summary)).clicked(){
+            self.quota.hover_account=None;
             #[cfg(feature = "sdk-js")]
             {self.quota.selected_plugin=None;}
             self.quota.config.selected=a.id.clone();self.quota.config.save();self.show_page(6);

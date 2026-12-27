@@ -408,6 +408,7 @@ impl App {
     /// 常驻条：静止的小环和读数，不走流光、不呼吸。
     pub(crate) fn draw_wireless_bar(&mut self,c:&Card,cx:f32,layout:&bar_layout::Layout) {
         let Some(x)=layout.x[bar_layout::BLUETOOTH] else{return;};
+        let mut hover_rects=std::mem::take(&mut self.hover_page_rects);
         let devices=self.wireless_resident();let total=self.resident_width(&devices).min(layout.widths[bar_layout::BLUETOOTH]+0.5);
         let mut left=cx+x-total/2.0;
         let mut focus=None;
@@ -420,10 +421,14 @@ impl App {
             if c.live {
                 let tip=format!("{} · {}",device.name,battery_label(device));
                 let hit=c.hit(left-2.0,2.0,w+4.0,26.0,("wireless-resident",&device.id));
+                if self.settings.hover_switch_pages && !self.open && hit.interact_rect.is_positive() {
+                    hover_rects.push((self.settings.dock,false,hit.interact_rect,crate::hover_navigation::HoverTarget::Wireless(device.id.clone())));
+                }
                 if crate::quota_ui::bar_tooltip(hit,tip).clicked(){focus=Some(device.id.clone());}
             }
             left+=w+8.0;
         }
+        self.hover_page_rects=hover_rects;
         if let Some(id)=focus {self.wireless_focus=Some(id);self.show_page(BLUETOOTH_PAGE);}
     }
     pub(crate) fn draw_wireless_side(&mut self,c:&Card,cx:f32,y:f32) {
@@ -440,7 +445,11 @@ impl App {
         } else {
             device.name.clone()
         };
+        let rect=hit.interact_rect;
         if crate::quota_ui::bar_tooltip(hit,tip).clicked(){self.wireless_focus=Some(device.id.clone());self.show_page(BLUETOOTH_PAGE);}
+        else if self.settings.hover_switch_pages && c.live && !self.open && rect.is_positive() {
+            self.hover_page_rects.push((self.settings.dock,false,rect,crate::hover_navigation::HoverTarget::Wireless(device.id.clone())));
+        }
     }
 
     pub(crate) fn page_wireless(&mut self,c:&Card,env:&Env) {

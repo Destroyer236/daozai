@@ -17,6 +17,7 @@ mod christmas_ui;
 use crate::paint::{self, Card, H};
 use crate::resident_date::ResidentDay;
 use crate::shape;
+use crate::hover_navigation::{HoverNavigation, HoverTarget};
 use crate::smtc::{NowPlaying, Transport};
 use crate::theme::{self, size, W};
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
@@ -956,6 +957,8 @@ pub struct App {
     #[cfg(feature="sdk-js")]
     pub(crate) pinned_entry_rects: Vec<(model::Dock, Rect)>,
     pub(crate) lyric_control_rects: Vec<(model::Dock, Rect)>,
+    pub(crate) hover_page_rects: Vec<(model::Dock, bool, Rect, HoverTarget)>,
+    hover_navigation: HoverNavigation,
     #[cfg(feature="sdk-js")]
     pinned_return_page: Option<usize>,
     #[cfg(feature="sdk-js")]
@@ -1320,6 +1323,8 @@ impl App {
             #[cfg(feature="sdk-js")]
             pinned_entry_rects: Vec::new(),
             lyric_control_rects: Vec::new(),
+            hover_page_rects: Vec::new(),
+            hover_navigation: HoverNavigation::default(),
             #[cfg(feature="sdk-js")]
             pinned_return_page: None,
             #[cfg(feature="sdk-js")]
@@ -2660,6 +2665,8 @@ impl App {
         // 插件列表变化时，用原插件 ID 找回临时查看前的页码。
         let saved=self.pinned_return_page.map(remap);
         self.status_pages=pages;
+        self.hover_page_rects.clear();
+        self.hover_navigation.reset();
         self.pinned_return_page=saved.map(|page|page.filter(|&page|self.module_on(page))
             .unwrap_or_else(||self.navigation_pages().next().unwrap_or(MUSIC_PAGE)));
         if let Some(page)=current {
@@ -2726,6 +2733,50 @@ impl App {
         self.hover_lock=false;
         self.forced_open_until=0.0;
         self.expand_page();
+    }
+
+    #[cfg(feature="sdk-js")]
+    pub(crate) fn pinned_has_hover_page(&self, id:&str) -> bool {
+        !self.plugins.is_pinned_component(id) && self.status_pages.iter().any(|(source,_)|source==id)
+    }
+
+    pub(crate) fn register_resident_hover_page(&mut self,c:&Card,rect:Rect,target:HoverTarget) {
+        if self.settings.hover_switch_pages && !self.open && c.live && rect.is_positive() {
+            self.hover_page_rects.push((self.dock(),false,rect,target));
+        }
+    }
+
+    /// 只执行页面导航，不调用常驻位的点击动作（复制、链接、插件动作等）。
+    fn hover_to_page(&mut self, target:HoverTarget, was_open:bool) -> bool {
+        let page=match target {
+            HoverTarget::Page(page) => page,
+            HoverTarget::Quota(id) => {
+                if !self.module_on(QUOTA_PAGE) || !self.quota.config.accounts.iter().any(|a|a.id==id && a.enabled) {return false;}
+                self.quota.hover_account=Some(id);
+                QUOTA_PAGE
+            },
+            HoverTarget::Wireless(id) => {
+                if !self.module_on(BLUETOOTH_PAGE) || !self.wireless_devices.iter().any(|device|device.id==id) {return false;}
+                self.wireless_focus=Some(id);
+                BLUETOOTH_PAGE
+            },
+            #[cfg(feature="sdk-js")]
+            HoverTarget::Plugin(id) => {
+                if self.plugins.is_pinned_component(&id) {return false;}
+                let Some(index)=self.status_pages.iter().position(|(source,_)|source==&id) else {return false;};
+                PAGE_NAMES.len()+index
+            },
+        };
+        if !self.module_on(page) {return false;}
+        let page=self.office_route(page);
+        self.go(page, if page>=self.page {1.0}else{-1.0});
+        if !was_open {
+            // 收起时旧页面没有可见内容，不必把旧页淡出到新展开的面板上。
+            self.page_from=self.page;
+            self.page_t0=self.t-PAGE_TURN_DURATION as f64;
+            if page==PERFORMANCE_PAGE {self.performance.view=None;}
+        }
+        true
     }
 
     fn navigate_page(&mut self,next:bool) {
@@ -3600,8 +3651,13 @@ impl App {
         let page_before=self.page;
         let previous_menu=self.shelf_menu_rect.take();
         let over_bridge=self.taskbar_bridge(win,self.last_island).zip(env.cursor).is_some_and(|(r,c)|r.contains(c));
-        let inside = !env.fullscreen_hidden && env.cursor.is_some_and(|c| hit.contains(c) || over_bridge || previous_menu.is_some_and(|r|r.contains(c)));
+        let inside = !env.fullscreen_hidden && !env.screen_locked && env.cursor.is_some_and(|c| hit.contains(c) || over_bridge || previous_menu.is_some_and(|r|r.contains(c)));
         let can_keep_hover = !env.fullscreen_hidden && !env.screen_locked && self.position_drag.is_none();
+        // 翻页和列表滚动会消耗滚轮增量，必须在处理它们之前记录手动输入。
+        let hover_enabled=self.settings.hover_switch_pages && can_keep_hover;
+        let manual=hover_enabled && (env.office_hotkey_pressed || env.island_hotkey_pressed ||
+            ctx.input(|i|i.pointer.any_down() || i.pointer.any_released() || i.raw_scroll_delta!=Vec2::ZERO
+                || i.events.iter().any(|e|matches!(e,egui::Event::Key{pressed:true,..}))));
         // 以静止细线为准，避免收起动画和悬停形变把感应区撑到标签栏以外。
         let strip_hover_area = (can_keep_hover && strip && (self.settings.wide_minimal_hover || self.settings.expand_on_click))
             .then(|| {
@@ -3795,6 +3851,37 @@ impl App {
         #[cfg(feature="sdk-js")]
         self.pinned_entry_rects.clear();
         let was_open = self.open;
+        // 上一帧实际绘制出的导航热区；收起时必须先选页再展开，避免旧页面闪现。
+        let hover_target=if hover_enabled
+            && (was_open || !self.settings.expand_on_click) && !self.follow.minimal()
+            && !self.hover_lock && !self.touch_hover_guard && self.t>=self.touch_recent_until
+            && !editing && !sorting_shelf && !self.drag_hot && !plugin_drop_hovered
+            && !island_prompt_pending && !plugin_notice_detail && !volume_dragging && !time_dragging
+            && self.notice.is_none()
+            && !env.office_hotkey_pressed && !env.island_hotkey_pressed
+        {
+            env.cursor.and_then(|cursor|self.hover_page_rects.iter()
+                .rposition(|(edge,open,rect,_)|*edge==dock && *open==was_open && rect.contains(cursor))
+                .map(|index|(self.hover_page_rects.swap_remove(index).3,[cursor.x,cursor.y])))
+        } else {None};
+        self.hover_page_rects.clear();
+        // 手动操作后等鼠标真正移开，避免底栏动画把页面切回去。
+        let position=env.cursor.map(|p|[p.x,p.y]);
+        let pressed_target=manual && hover_target.is_some();
+        let (hover_ready,hover_wait)=if !hover_enabled {
+            self.hover_navigation.reset();
+            (None,None)
+        } else if manual {
+            self.hover_navigation.manual_input(position);
+            (None,None)
+        } else {
+            self.hover_navigation.observe_position(position);
+            self.hover_navigation.update(hover_target,self.t)
+        };
+        if let Some(wait)=hover_wait {ctx.request_repaint_after(Duration::from_secs_f64(wait));}
+        let hover_opened=hover_ready.is_some_and(|target|self.hover_to_page(target,was_open));
+        // 有明确的常驻功能目标时，在停留时间到达前不展开旧页面。
+        let page_hover=hover_opened || page_hover && (was_open || !pressed_target && hover_wait.is_none());
         let mut hotkey_closed = false;
         if env.office_hotkey_pressed && self.office_on() && can_keep_hover && !island_prompt_pending && !plugin_notice_detail {self.office_quick();}
         if env.island_hotkey_pressed && can_keep_hover && !self.is_editing() && !island_prompt_pending {
@@ -3861,8 +3948,11 @@ impl App {
         let alpha=self.follow.alpha(env.t);
         if alpha<1.0 {ui.multiply_opacity(alpha);}
         let want = want && !hotkey_closed && !self.follow.minimal();
-        let hover_delay=self.settings.expand_speed.hover_delay(self.effective_minimal() && !near_strip);
+        let hover_delay=if hover_opened {0.0} else {self.settings.expand_speed.hover_delay(self.effective_minimal() && !near_strip)};
         self.morph(want, hotkey_closed, hover_delay, env.t, dt, click_strip && near_strip);
+        if !hover_enabled || !self.open || self.page!=QUOTA_PAGE || self.settings_open {
+            self.quota.hover_account=None;
+        }
         #[cfg(feature="sdk-js")]
         if !self.open || env.screen_locked || env.fullscreen_hidden {
             if let Some(saved) = self.pinned_return_page.take() {
@@ -4361,6 +4451,7 @@ impl App {
             else if surface_motion {Duration::from_millis(50)}
             else {Duration::from_secs_f64(if pet_visible{if self.pet.state==PetState::Sleeping{0.1}else{0.05}}else{1.0})};
         let repaint_after=repaint_after
+            .min(hover_wait.map_or(Duration::MAX,Duration::from_secs_f64))
             .min(canvas_repaint.unwrap_or(std::time::Duration::MAX))
             .min(pinned_repaint.unwrap_or(std::time::Duration::MAX));
         let repaint_after=if self.open && self.page==TIME_ISLAND_PAGE {
@@ -5720,6 +5811,11 @@ impl App {
                         if c.live && c.rect(x - width / 2.0, (BAR_H - height) / 2.0, width, height).intersect(c.painter.clip_rect()).is_positive() {
                             self.visible_plugin_pins.push(index);
                         }
+                        if self.settings.hover_switch_pages && !self.open && self.pinned_has_hover_page(&display.plugin) {
+                            if let Some(rect)=display.page_hover_rect(&c,x,15.0,width,false) {
+                                self.hover_page_rects.push((self.dock(),false,rect,HoverTarget::Plugin(display.plugin.clone())));
+                            }
+                        }
                         if let Some(rect) = display.entry_rect(&c, x, 15.0, width, false) {
                             self.pinned_entry_rects.push((self.dock(),rect));
                         }
@@ -6121,6 +6217,7 @@ impl App {
         let shortcut_width = if shortcuts { shortcut_slot * pages.len() as f32 + group_gap } else { 0.0 };
         let mut x = (self.page_width.pos - dots_width - shortcut_width) / 2.0;
         let mut clicked = None;
+        let track_hover=self.settings.hover_switch_pages && c.live;
         if shortcuts {
             let row_width = dots_width + shortcut_width;
             // 只在整行已经露出时显示，避免展开过程点击穿到正文控件。
@@ -6166,6 +6263,9 @@ impl App {
                         icon.seg((center+5.0,dot_y+4.0),(center+5.0,dot_y-1.0),1.7,ink);
                     }
                 }
+                if track_hover && row.live && button.interact_rect.is_positive() {
+                    self.hover_page_rects.push((self.settings.dock,self.open,button.interact_rect,HoverTarget::Page(page)));
+                }
                 if button.clicked() { clicked = Some(page); }
                 x += shortcut_slot;
             }
@@ -6180,6 +6280,9 @@ impl App {
             let extra = gap / 2.0;
             let hr = c.hit(x - extra, dot_y - 6.0, w + gap, 12.0, ("dot", i));
             hr.clone().on_hover_text(self.navigation_page_name(i));
+            if track_hover && hr.interact_rect.is_positive() {
+                self.hover_page_rects.push((self.settings.dock,self.open,hr.interact_rect,HoverTarget::Page(i)));
+            }
             if hr.hovered() && i != self.page {
                 c.fill(x - 1.0, dot_y - dot_size / 2.0 - 1.0, w + 2.0, dot_size + 2.0, 3.0, Color32::from_white_alpha(28));
             }
