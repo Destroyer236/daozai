@@ -57,7 +57,7 @@ fn select_display_adapter(adapters:&[eframe::wgpu::Adapter],surface:Option<&efra
     let usable:Vec<&eframe::wgpu::Adapter>=adapters.iter()
         .filter(|adapter|surface.is_none_or(|surface|adapter.is_surface_supported(surface)))
         .collect();
-    let island=island_monitor(&daozai::model::Settings::load().display_id);
+    let island=island_monitor(&daozai::model::Settings::load().display_id,&daozai::display_layout::connected());
     let fits:Vec<AdapterFit>=usable.iter().map(|adapter|{
         let kind=adapter.get_info().device_type;
         let monitors=adapter_monitors(adapter);
@@ -74,13 +74,12 @@ fn select_display_adapter(adapters:&[eframe::wgpu::Adapter],surface:Option<&efra
 
 /// 岛体所在屏幕的 HMONITOR。未选屏幕或所选屏幕未连接时为主屏，跟随鼠标时为光标所在的屏幕。
 #[cfg(windows)]
-pub(crate) fn island_monitor(display_id:&str)->Option<isize> {
+pub(crate) fn island_monitor(display_id:&str,displays:&[daozai::display_layout::Display])->Option<isize> {
     use windows::Win32::{Foundation::POINT,Graphics::Gdi::{MonitorFromPoint,MONITOR_DEFAULTTOPRIMARY}};
     let (x,y)=if display_id==daozai::follow_display::FOLLOW_CURSOR {
         crate::desktop_cursor().unwrap_or_default()
     } else {
-        let displays=daozai::display_layout::connected();
-        let b=daozai::display_layout::selected(&displays,display_id)?.bounds;
+        let b=daozai::display_layout::selected(displays,display_id)?.bounds;
         (b.left+(b.right-b.left)/2,b.top+(b.bottom-b.top)/2)
     };
     let monitor=unsafe{MonitorFromPoint(POINT{x,y},MONITOR_DEFAULTTOPRIMARY)};

@@ -44,6 +44,8 @@ struct Shell {
     /// 兼容渲染（DX12）的显卡与内存检查：岛换到别的显卡驱动的屏幕、或内存失控时重启岛仔。
     #[cfg(windows)]
     renderer_watch:RendererWatch,
+    #[cfg(windows)]
+    display_refresh:daozai::display_layout::DisplayRefresh,
     media_enabled: smtc::Poller,
     /// 刚点过播放控制或音量时，短时间内按最快频率采样，让按钮状态及时回显。
     media_fast_until: Option<Instant>,
@@ -406,6 +408,13 @@ impl Shell {
         #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
         let material_requested_id = app.material_spec().map(|spec| spec.id.to_owned());
         Self {
+            #[cfg(windows)]
+            renderer_watch:RendererWatch::new(&app.settings.display_id,&app.displays),
+            #[cfg(windows)]
+            display_refresh:daozai::display_layout::DisplayRefresh::start(&app.displays,{
+                let ctx=cc.egui_ctx.clone();
+                move||ctx.request_repaint()
+            }),
             app,
             #[cfg(all(windows, feature = "sdk-js"))]
             desktop_snow: Default::default(),
@@ -431,8 +440,6 @@ impl Shell {
             music_volume_rx:None,
             _resource_monitor:daozai::resources::Monitor::start(daozai::model::config_dir().join("diagnostics")),
             resource_at:PollClock::default(),
-            #[cfg(windows)]
-            renderer_watch:RendererWatch::new(),
             guard_notified:false,
             media_enabled,
             media_fast_until: None,
@@ -746,7 +753,7 @@ impl eframe::App for Shell {
         let guarded=daozai::resources::GUARD.tripped();
         #[cfg(windows)]
         if let Some(state)=_frame.wgpu_render_state() {
-            if let Some(reason)=self.renderer_watch.check(state,guarded,&self.app.settings.display_id) {
+            if let Some(reason)=self.renderer_watch.check(state,guarded,&self.app.settings.display_id,&self.app.displays) {
                 diagnostics::note_renderer_restart(&reason);
                 self.restart_app();
             }
@@ -781,7 +788,6 @@ impl eframe::App for Shell {
         let display_changed=self.native.as_ref().is_some_and(|w|w.take_display_change());
         #[cfg(windows)]
         if display_changed {
-            daozai::display_layout::invalidate_refresh_rates();
             self.placement_at=PollClock::default();
         }
         #[cfg(windows)]
@@ -805,10 +811,9 @@ impl eframe::App for Shell {
         #[cfg(windows)]
         let refresh=self.placement_at.ready(Duration::from_secs(1));
         #[cfg(windows)]
-        if refresh || self.placement_key.0!=placement_key.0 {
-            self.placement_at=PollClock::now();
-            self.app.displays=daozai::display_layout::connected();
-        }
+        if refresh {self.placement_at=PollClock::now();}
+        #[cfg(windows)]
+        let refresh=self.display_refresh.update(&mut self.app.displays,refresh,display_changed) || refresh;
         #[cfg(windows)]
         let display=daozai::display_layout::selected(&self.app.displays,self.app.island_display_id()).cloned();
         #[cfg(windows)]
@@ -2041,8 +2046,8 @@ struct RendererWatch {
 
 #[cfg(windows)]
 impl RendererWatch {
-    fn new()->Self {
-        Self { startup_monitor: graphics::island_monitor(&daozai::model::Settings::load().display_id), ..Self::default() }
+    fn new(display_id:&str,displays:&[daozai::display_layout::Display])->Self {
+        Self { startup_monitor: graphics::island_monitor(display_id,displays), ..Self::default() }
     }
 
     fn monitor_mismatch(&mut self,island:isize,owns_display:bool,other_adapter:bool)->bool {
@@ -2061,7 +2066,7 @@ impl RendererWatch {
     }
 
     /// 返回需要重启的原因。每个进程最多触发一次。`display_id` 是设置里选的屏幕。
-    fn check(&mut self,state:&eframe::egui_wgpu::RenderState,guarded:bool,display_id:&str)->Option<String> {
+    fn check(&mut self,state:&eframe::egui_wgpu::RenderState,guarded:bool,display_id:&str,displays:&[daozai::display_layout::Display])->Option<String> {
         if self.done || !daozai::renderer::compat_dx12() {return None;}
         // 资源保护已熔断且内存严重超标：DX12 在这台电脑上内存失控（#351），下次启动时回退。
         if guarded {
@@ -2078,7 +2083,7 @@ impl RendererWatch {
             self.mismatch=None;
             return None;
         }
-        let Some(island)=graphics::island_monitor(display_id) else {
+        let Some(island)=graphics::island_monitor(display_id,displays) else {
             self.mismatch=None;
             return None;
         };

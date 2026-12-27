@@ -6,7 +6,7 @@ pub const DEFAULT_INTERACTION_INTERVAL:Duration=Duration::from_nanos(16_666_667)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds { pub left:i32, pub top:i32, pub right:i32, pub bottom:i32 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Display { pub id:String, pub label:String, pub bounds:Bounds,
     pub work:Bounds,
     /// 本屏底边注册的自动隐藏栏窗口句柄，0 表示没有。
@@ -187,6 +187,56 @@ pub fn connected()->Vec<Display>{
     let mut displays:Vec<Display>=Vec::new();
     unsafe {let _=EnumDisplayMonitors(None,None,Some(collect),LPARAM(&mut displays as *mut Vec<Display> as isize));}
     displays.sort_by(|a,b|a.label.cmp(&b.label));displays
+}
+
+/// 远程切换显示器时驱动和任务栏查询可能阻塞。首次定位后仅在后台重新枚举。
+#[cfg(windows)]
+pub struct DisplayRefresh {
+    request: std::sync::mpsc::SyncSender<bool>,
+    result: std::sync::mpsc::Receiver<Vec<Display>>,
+    active: bool,
+    invalidate: bool,
+}
+
+#[cfg(windows)]
+impl DisplayRefresh {
+    pub fn start(initial:&[Display], wake:impl Fn()+Send+'static)->Self {
+        let (request,rx)=std::sync::mpsc::sync_channel(1);
+        let (tx,result)=std::sync::mpsc::sync_channel(1);
+        let mut previous=initial.to_vec();
+        std::thread::Builder::new().name("daozai-displays".into()).spawn(move||{
+            while let Ok(invalidate)=rx.recv() {
+                // 刷新率缓存属于执行枚举的线程。
+                if invalidate {invalidate_refresh_rates();}
+                let next=connected();
+                let changed=!next.is_empty() && next!=previous;
+                if changed {previous.clone_from(&next);}
+                if tx.send(next).is_err() {break;}
+                if changed || invalidate {wake();}
+            }
+        }).ok();
+        Self { request, result, active:false, invalidate:false }
+    }
+
+    pub fn update(&mut self, displays:&mut Vec<Display>, due:bool, changed:bool)->bool {
+        self.invalidate|=changed;
+        let mut updated=false;
+        if self.active {
+            if let Ok(next)=self.result.try_recv() {
+                self.active=false;
+                // 枚举期间发生过换屏就丢弃旧结果，连续通知只补查一次。
+                if !self.invalidate && !next.is_empty() && *displays!=next {
+                    *displays=next;
+                    updated=true;
+                }
+            }
+        }
+        if !self.active && (due || self.invalidate) && self.request.try_send(self.invalidate).is_ok() {
+            self.active=true;
+            self.invalidate=false;
+        }
+        updated
+    }
 }
 
 #[cfg(not(windows))]
@@ -567,6 +617,34 @@ mod offset_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn display_refresh_keeps_last_layout_and_coalesces_changes_while_busy() {
+        use std::sync::mpsc::sync_channel;
+        let (request,requests)=sync_channel(1);
+        let (tx,result)=sync_channel(1);
+        let mut refresh=DisplayRefresh{request,result,active:false,invalidate:false};
+        let b=Bounds{left:0,top:0,right:1920,bottom:1080};
+        let first=Display{id:"a".into(),label:"内屏".into(),bounds:b,work:b,auto_bottom:0,primary:true,dpi:96,refresh_millihertz:60_000};
+        let next=Display{dpi:144,refresh_millihertz:144_000,..first.clone()};
+        let mut displays=vec![first.clone()];
+        assert!(!refresh.update(&mut displays,true,false));
+        assert_eq!(requests.try_recv(),Ok(false));
+        for _ in 0..200 {assert!(!refresh.update(&mut displays,true,true));}
+        assert!(requests.try_recv().is_err());
+        tx.try_send(vec![next.clone()]).unwrap();
+        assert!(!refresh.update(&mut displays,false,false));
+        assert_eq!(requests.try_recv(),Ok(true));
+        tx.try_send(Vec::new()).unwrap();
+        assert!(!refresh.update(&mut displays,true,false));
+        assert_eq!(displays,[first]);
+        assert_eq!(requests.try_recv(),Ok(false));
+        tx.try_send(vec![next.clone()]).unwrap();
+        assert!(refresh.update(&mut displays,false,false));
+        assert_eq!(displays,[next]);
+        assert!(requests.try_recv().is_err());
+    }
+
     #[cfg(windows)]
     #[test] fn connected_displays_have_valid_bounds_and_distinct_ids(){
         let displays=connected();
