@@ -4067,8 +4067,9 @@ impl App {
             painter.rect_filled(body, 5.0, paint::alpha(highlight, hover));
         }
         let animated_surface = !self.glassy() && skin.has_animated_surface() && embed < 0.99
-            && !(skin.is_lens() && env.material_active)
             && !minimal_pill && body.width() >= 12.0 && body.height() >= 12.0;
+        #[cfg(all(windows, feature = "sdk-material"))]
+        let animated_surface = animated_surface && !(skin.is_lens() && env.material_active);
         let surface_motion = animated_surface && !env.screen_locked && !env.fullscreen_hidden
             && bar::animations_enabled();
         let _body_slot = (!self.glassy()).then(|| self.paint_body(&body_painter, body, flare, flare_h, radius, feather));
