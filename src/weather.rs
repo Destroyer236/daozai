@@ -227,8 +227,8 @@ fn get_with_proxy(agent: &ureq::Agent, url: &url::Url, service: &str, proxy: Opt
     match request(agent,url,service,"direct") {
         Ok(value)=>Ok(value),
         Err((error,retryable))=>{
-            if retryable {if let Some(proxy)=proxy {
-                return request(&http_agent_for(Some(proxy)),url,service,"proxy")
+            if retryable {if let Some(client)=proxy_agent(proxy) {
+                return request(&client,url,service,"proxy")
                     .map_err(|(last,_)|format!("{service}：直连{error}；代理{last}"));
             }}
             Err(format!("{service}：{error}"))
@@ -269,13 +269,18 @@ fn network_proxy() -> Option<String> {
         .find_map(|key|std::env::var(key).ok().filter(|value|!value.is_empty())).or_else(crate::quota::system_proxy)
 }
 
-fn http_agent_for(proxy: Option<&str>) -> ureq::Agent {
+fn http_agent_for(proxy: Option<ureq::Proxy>) -> ureq::Agent {
     let mut builder=ureq::AgentBuilder::new().try_proxy_from_env(false).timeout_connect(Duration::from_secs(4)).timeout(Duration::from_secs(12));
-    if let Some(proxy)=proxy.and_then(|value|ureq::Proxy::new(value).ok()){builder=builder.proxy(proxy);}
+    if let Some(proxy)=proxy {builder=builder.proxy(proxy);}
     builder.build()
 }
 
 fn http_agent() -> ureq::Agent {http_agent_for(None)}
+
+fn proxy_agent(proxy: Option<&str>) -> Option<ureq::Agent> {
+    // 代理配置无效时不能再用直连重复请求。
+    Some(http_agent_for(Some(ureq::Proxy::new(proxy?).ok()?)))
+}
 
 /// 按网络出口定位；国内常见出口能拿到中文城市名。
 pub fn locate(agent: &ureq::Agent) -> Result<Position, String> {
@@ -287,9 +292,13 @@ fn locate_with_sources(agent: &ureq::Agent, sources: &[(&str,bool)], proxy: Opti
     let mut last_error="自动定位暂不可用，请手动选择城市".to_string();
     // 先尝试两个直连服务，再回退到已配置的代理，避免主服务故障时过早采用代理出口的位置。
     for through_proxy in [false,true] {
-        if through_proxy && (proxy.is_none() || !retry.iter().any(|retry|*retry)) {break;}
         let configured;
-        let client=if through_proxy {configured=http_agent_for(proxy);&configured}else{agent};
+        let client=if through_proxy {
+            if !retry.iter().any(|retry|*retry) {break;}
+            let Some(client)=proxy_agent(proxy) else {break;};
+            configured=client;
+            &configured
+        }else{agent};
         for (index,&(address,backup)) in sources.iter().enumerate() {
             if !retry[index] {continue;}
             let url=url::Url::parse(address).map_err(|_|"定位服务地址无效")?;
@@ -310,10 +319,11 @@ fn parse_location(value: &Value, backup: bool) -> Result<Position,String> {
     let lat = value["latitude"].as_f64().ok_or("定位结果缺少坐标")?;
     let lon = value["longitude"].as_f64().ok_or("定位结果缺少坐标")?;
     let fields=if backup {["cityName","regionName","countryName"]}else{["city","region","country"]};
-    let label = fields.iter().find_map(|key|value[*key].as_str().filter(|s| !s.trim().is_empty()));
+    let name=|key:&str|value[key].as_str().map(str::trim).filter(|s|!s.is_empty() && *s!="-");
+    let label = fields.iter().find_map(|key|name(key));
     if backup && label.is_none() {return Err("定位结果缺少地区".into());}
-    let label=label.unwrap_or("当地").trim().to_string();
-    let region=value[fields[1]].as_str().unwrap_or_default().to_string();
+    let label=label.unwrap_or("当地").to_string();
+    let region=name(fields[1]).unwrap_or_default().to_string();
     let position=Position { lat, lon, label, region };
     if !position.valid() {return Err("定位结果坐标无效".into());}
     Ok(position)
@@ -663,7 +673,7 @@ impl State {
         // 设置页的搜索框是「添加城市」用的草稿，切换城市不改动它。
         self.manual_city=position.is_some();self.active_position=position.clone();
         self.snapshot=self.cached_for(&city,position.as_ref()).cloned();
-        if self.snapshot.as_ref().is_some_and(|s|(0..INTERVAL).contains(&(now-s.at))) {
+        if !self.stale(now) {
             self.last_city=Some(city);self.last_position=position;
         } else if self.last_city.as_deref()==Some(city.as_str()) && self.last_position==position {
             // 切回刚才请求过的城市：清掉记录，让城市变化重新触发刷新。
@@ -725,7 +735,7 @@ impl State {
     fn cached_location(&mut self, city: &str, now: i64, proxy: Option<&str>, manual: bool) -> Option<Position> {
         if self.location_proxy.as_deref()!=proxy || manual && city.is_empty() {self.forget_location();}
         self.location_proxy=proxy.map(str::to_owned);
-        self.located.as_ref().filter(|(p,at)|city.is_empty() && p.valid() && (0..LOCATE_TTL).contains(&(now-at))).map(|(p,_)|p.clone())
+        self.located.as_ref().filter(|(p,at)|city.is_empty() && p.valid() && (0..LOCATE_TTL).contains(&now.saturating_sub(*at))).map(|(p,_)|p.clone())
     }
 
     pub fn refresh(&mut self, city: &str, t: f64) -> bool {
@@ -804,7 +814,9 @@ impl State {
     }
 
     /// 数据是否该刷新了（首次打开也算）。
-    pub fn stale(&self, now: i64) -> bool { self.snapshot.as_ref().map_or(true, |s| now - s.at >= INTERVAL) }
+    pub fn stale(&self, now: i64) -> bool {
+        self.snapshot.as_ref().is_none_or(|s| !(0..INTERVAL).contains(&now.saturating_sub(s.at)))
+    }
 }
 
 fn cache_matches(snapshot: &Snapshot, city: &str, position: Option<&Position>) -> bool {
@@ -915,6 +927,19 @@ mod tests {
     }
 
     #[test]
+    fn invalid_proxy_does_not_retry_the_direct_weather_route(){
+        let invalid=Some("invalid://127.0.0.1:1");
+        let (url,attempted)=local_weather_server(503,"{}");
+        let error=get_with_proxy(&http_agent(),&url,"天气预报",invalid).unwrap_err();
+        assert!(attempted());
+        assert_eq!(error,"天气预报：服务返回 503");
+        let (url,attempted)=local_weather_server(503,"{}");
+        let error=locate_with_sources(&http_agent(),&[(url.as_str(),false)],invalid).unwrap_err();
+        assert!(attempted());
+        assert_eq!(error,"自动定位：服务返回 503");
+    }
+
+    #[test]
     fn direct_weather_location_keeps_proxy_fallback_after_both_direct_services_fail(){
         let (primary,first)=local_weather_server(503,"{}");
         let (backup,second)=local_weather_server(503,"{}");
@@ -991,7 +1016,7 @@ mod tests {
             panic!("天气请求未到达指定代理");
         });
         let url=url::Url::parse("http://127.0.0.1:1/weather").unwrap();
-        let result=get(&http_agent_for(Some(&proxy)),&url,"天气预报");
+        let result=get(&proxy_agent(Some(&proxy)).unwrap(),&url,"天气预报");
         let request=worker.join().unwrap();
         assert!(request.starts_with("GET http://127.0.0.1:1/weather "));
         assert_eq!(result.unwrap()["ok"],true);
@@ -1335,6 +1360,19 @@ mod tests {
         state.snapshot = Some(Snapshot { at: 1_000, ..Default::default() });
         assert!(!state.stale(1_000 + INTERVAL - 1));
         assert!(state.stale(1_000 + INTERVAL));
+        assert!(state.stale(999), "校正系统时间后不能长期沿用未来的天气");
+        state.snapshot.as_mut().unwrap().at=i64::MIN;
+        assert!(state.stale(1_000));
+    }
+
+    #[test]
+    fn location_ignores_placeholder_names_and_invalid_country_fallback(){
+        let v=json!({"success":true,"latitude":30.27,"longitude":120.15,
+            "city":" - ","region":" - ","country":" 中国 ","cityName":"-","regionName":" 浙江 "});
+        let primary=parse_location(&v,false).unwrap();
+        assert_eq!((primary.label.as_str(),primary.region.as_str()),("中国",""));
+        assert_eq!(parse_location(&v,true).unwrap().label,"浙江");
+        assert!(parse_location(&json!({"latitude":0,"longitude":0,"cityName":"-","countryName":" - "}),true).is_err());
     }
 
     #[test]
