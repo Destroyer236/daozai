@@ -3348,9 +3348,6 @@ impl App {
     // 每帧入口
     // ---------------------------------------------------------------
     pub fn frame(&mut self, ui: &mut egui::Ui, win: Rect, env: &Env) -> FrameOut {
-        // 这一帧的工作副本：全屏隐藏时若触摸手势把岛仔唤出，本帧剩余逻辑按“未隐藏”继续渲染。
-        let mut env_storage = env.clone();
-        let env = &mut env_storage;
         let ctx = ui.ctx().clone();
         #[cfg(feature="sdk-js")]
         {
@@ -3372,7 +3369,10 @@ impl App {
         self.touch_frame(&ctx,env);
         // 时间区域命中区每帧由顶部常驻栏重新写入；先清掉上一帧的值，避免提醒条或全屏隐藏时残留。
         self.last_time_rect=Rect::NOTHING;
-        if env.fullscreen_hidden && self.touch_revealed() { env.fullscreen_hidden=false; }
+        // 仅在触摸唤出全屏隐藏的岛时覆盖本帧状态，普通重绘直接借用媒体和设备快照。
+        let revealed=(env.fullscreen_hidden && self.touch_revealed())
+            .then(||Env{fullscreen_hidden:false,..env.clone()});
+        let env=revealed.as_ref().unwrap_or(env);
         #[cfg(windows)]
         if let Some(error) = crate::settings_window::HiddenIconsEntry::Island.take_failure(&ctx) {
             use crate::wechat::HiddenIconsError;
