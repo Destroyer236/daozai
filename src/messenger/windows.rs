@@ -414,10 +414,11 @@ impl Runtime {
     }
     fn foreground_at(&self,window:HWND,client:Messenger,paths:&[String])->Option<u32>{
         let pid=unsafe{main_pid_at_window(window,client,paths)}?;
-        let pid=if client==Messenger::Qq{
-            let accounts=(client.adapter().native.accounts?)(paths)?;
-            self.qq_account_pid(pid,&accounts,&parent_processes())?
-        }else{pid};
+        if client==Messenger::Qq{
+            // 在同一次前台判断中复用托盘和进程快照，下次判断仍重新取样。
+            let (accounts,parents)=super::qq::accounts_with_parents(paths)?;
+            return self.qq_account_pid(pid,&accounts,&parents);
+        }
         let mut targets=self.targets.values().copied().filter(|target|target.unread.source==client && target.unread.pid==pid).peekable();
         if client.adapter().keep_unidentified && targets.peek().is_none(){return None;}
         let ready=targets.all(|target|if Messenger::OFFICE.contains(&client){
@@ -429,7 +430,9 @@ impl Runtime {
         let mut pids:Vec<_>=accounts.iter().filter(|target|target.unread.source==Messenger::Qq).map(|target|target.unread.pid).collect();
         pids.sort_unstable();pids.dedup();
         let pid=account_tray_pid(pid,&pids,parents)?;
-        self.targets.values().any(|target|target.unread.source==Messenger::Qq && target.unread.pid==pid).then_some(pid)
+        let mut tracked=self.targets.values().filter(|target|target.unread.source==Messenger::Qq && target.unread.pid==pid);
+        let target=*tracked.next()?;
+        (tracked.next().is_none() && super::qq::ready_in(target,accounts)).then_some(pid)
     }
     pub fn poll_taskbar(&mut self,ctx:&eframe::egui::Context,settings:&Settings)->Vec<TaskbarEvent>{
         let mut events=Vec::new();
@@ -678,6 +681,22 @@ mod tests {
         assert_eq!(runtime.qq_account_pid(10,&accounts,&parents),None,"只有一个账号有岛上提醒时，也必须考虑其他正在运行的账号");runtime.targets=saved;
         runtime.targets.retain(|unread,_|unread.pid!=100);
         assert_eq!(runtime.qq_account_pid(101,&accounts,&parents),None,"原账号退出后不能转绑剩余账号");
+    }
+    #[test]
+    fn qq_foreground_snapshot_requires_one_unchanged_registered_target(){
+        let mut runtime=Runtime::default();
+        let unread=Unread{source:Messenger::Qq,pid:100,window:51};
+        let original=Target{unread,started:7};
+        let replaced=Target{unread:Unread{window:52,..unread},..original};
+        let recycled=Target{started:8,..original};
+        runtime.targets.insert(unread,original);
+        let parents=HashMap::from([(101,100)]);
+        assert_eq!(runtime.qq_account_pid(101,&[original],&parents),Some(100));
+        assert_eq!(runtime.qq_account_pid(101,&[replaced],&parents),None);
+        assert_eq!(runtime.qq_account_pid(101,&[recycled],&parents),None);
+        assert_eq!(runtime.qq_account_pid(101,&[original,replaced],&parents),None);
+        runtime.targets.insert(replaced.unread,replaced);
+        assert_eq!(runtime.qq_account_pid(101,&[original],&parents),None);
     }
     #[test]
     fn confirming_a_view_only_rearms_that_clients_account(){

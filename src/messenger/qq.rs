@@ -107,27 +107,31 @@ fn paths()->Vec<String>{
 
 fn ready(target:Target)->bool{ready_with_paths(target,&client_paths(Messenger::Qq))}
 fn ready_with_paths(target:Target,paths:&[String])->bool{
-    accounts(paths).is_some_and(|accounts|{
-        let mine=accounts.iter().filter(|account|account.unread.pid==target.unread.pid).collect::<Vec<_>>();
-        matches!(mine.as_slice(),[one] if **one==target)
-    })
+    accounts(paths).is_some_and(|accounts|ready_in(target,&accounts))
+}
+pub(super) fn ready_in(target:Target,accounts:&[Target])->bool{
+    let mut mine=accounts.iter().filter(|account|account.unread.pid==target.unread.pid);
+    mine.next()==Some(&target) && mine.next().is_none()
 }
 
-pub(crate) fn accounts(paths:&[String])->Option<Vec<Target>>{unsafe{
+pub(crate) fn accounts(paths:&[String])->Option<Vec<Target>>{
+    accounts_with_parents(paths).map(|(accounts,_)|accounts)
+}
+pub(super) fn accounts_with_parents(paths:&[String])->Option<(Vec<Target>,std::collections::HashMap<u32,u32>)>{unsafe{
     use windows::Win32::Foundation::BOOL;
     struct Search<'a>{paths:&'a [String],hosts:Vec<HWND>,mains:Vec<HWND>}
     unsafe extern "system" fn visit(hwnd:HWND,data:LPARAM)->BOOL{
         let search=&mut *(data.0 as *mut Search);
         let class=class_name(hwnd);
         let tray=class=="Electron_NotifyIconHostWindow";
-        let main=client_main_frame(Messenger::Qq,&class,GetWindowLongW(hwnd,GWL_STYLE)as u32,GetWindowLongW(hwnd,GWL_EXSTYLE)as u32)
+        let main=main_class(&class) && frame_style(&class,GetWindowLongW(hwnd,GWL_STYLE)as u32,GetWindowLongW(hwnd,GWL_EXSTYLE)as u32)
             && GetWindow(hwnd,GW_OWNER).is_err();
         if (tray || main) && matches(hwnd,search.paths){if tray{search.hosts.push(hwnd);}else{search.mains.push(hwnd);}}
         true.into()
     }
     let mut search=Search{paths,hosts:Vec::new(),mains:Vec::new()};
     EnumWindows(Some(visit),LPARAM((&mut search as *mut Search)as isize)).ok()?;
-    if search.hosts.is_empty() && search.mains.is_empty(){return Some(Vec::new());}
+    if search.hosts.is_empty() && search.mains.is_empty(){return Some((Vec::new(),Default::default()));}
     for &host in &search.hosts{if host_icons(&[(window_pid(host),host)],window_pid(host)).len()!=1{return None;}}
     let owners:Vec<_>=search.hosts.iter().map(|&hwnd|window_pid(hwnd)).collect();
     let parents=parent_processes();let mut windows=search.hosts;let mut main_pids=std::collections::HashSet::new();
@@ -141,11 +145,12 @@ pub(crate) fn accounts(paths:&[String])->Option<Vec<Target>>{unsafe{
             if !windows.iter().any(|&hwnd|window_pid(hwnd)==pid){windows.push(main);}
         }
     }
-    windows.into_iter().map(|hwnd|{
+    let accounts=windows.into_iter().map(|hwnd|{
         let pid=window_pid(hwnd);
         let process=windows::core::Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid).ok()?);
         Some(Target{unread:Unread{source:Messenger::Qq,pid,window:hwnd.0 as isize},started:process_started(*process)?})
-    }).collect()
+    }).collect::<Option<_>>()?;
+    Some((accounts,parents))
 }}
 
 #[cfg(test)]
