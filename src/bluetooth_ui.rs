@@ -404,6 +404,7 @@ impl App {
             if c.live {
                 let tip=format!("{} · {}",device.name,battery_label(device));
                 let hit=c.hit(left-2.0,2.0,w+4.0,26.0,("wireless-resident",&device.id));
+                self.register_resident_hover_page(c,hit.interact_rect,crate::hover_navigation::HoverTarget::Wireless(device.id.clone()));
                 if crate::quota_ui::bar_tooltip(hit,tip).clicked(){self.wireless_focus=Some(device.id.clone());self.show_page(BLUETOOTH_PAGE);}
             }
             left+=w+8.0;
@@ -423,6 +424,7 @@ impl App {
         } else {
             device.name.clone()
         };
+        self.register_resident_hover_page(c,hit.interact_rect,crate::hover_navigation::HoverTarget::Wireless(device.id.clone()));
         if crate::quota_ui::bar_tooltip(hit,tip).clicked(){self.wireless_focus=Some(device.id.clone());self.show_page(BLUETOOTH_PAGE);}
     }
 

@@ -909,7 +909,9 @@ impl App {
         let width = layout.widths[crate::bar_layout::WEATHER];
         let tip = crate::tr!("{} · {}\n更新于 {} · {}", "{} · {}\nUpdated {} · {}"; snapshot.place, snapshot.description(), weather::clock(snapshot.at),self.weather_source.displayed.name());
         // 用 bar_tooltip：常驻胶囊上的提示不能用 on_hover_text，悬浮层会盖住指针、抢走点击。
-        if crate::quota_ui::bar_tooltip(c.hit(x - width / 2.0, 1.0, width, 28.0, "weather-pill"), tip).clicked() {
+        let hit=c.hit(x-width/2.0,1.0,width,28.0,"weather-pill");
+        self.register_resident_hover_page(c,hit.interact_rect,crate::hover_navigation::HoverTarget::Page(WEATHER_PAGE));
+        if crate::quota_ui::bar_tooltip(hit, tip).clicked() {
             self.weather.solar_open=false;
             self.show_page(WEATHER_PAGE);
         }
@@ -919,7 +921,9 @@ impl App {
         let Some(snapshot)=self.weather_pill() else{return;};
         self.paint_side_weather(c,cx,cy,snapshot);
         let tip=crate::tr!("{} · {}\n更新于 {} · {}", "{} · {}\nUpdated {} · {}";snapshot.place,snapshot.description(),weather::clock(snapshot.at),self.weather_source.displayed.name());
-        let response=crate::quota_ui::bar_tooltip(c.hit(cx-17.0,cy-19.0,34.0,38.0,"weather-side"),tip);
+        let hit=c.hit(cx-17.0,cy-19.0,34.0,38.0,"weather-side");
+        self.register_resident_hover_page(c,hit.interact_rect,crate::hover_navigation::HoverTarget::Page(WEATHER_PAGE));
+        let response=crate::quota_ui::bar_tooltip(hit,tip);
         if response.clicked(){self.weather.solar_open=false;self.show_page(WEATHER_PAGE);}
     }
 

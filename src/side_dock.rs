@@ -204,6 +204,11 @@ impl App {
                     if c.live && c.rect(cx - width / 2.0, mid - h / 2.0, width, h).intersect(c.painter.clip_rect()).is_positive() {
                         self.visible_plugin_pins.push(index);
                     }
+                    if self.settings.hover_switch_pages && !self.open && self.pinned_has_hover_page(&display.plugin) {
+                        if let Some(rect)=display.page_hover_rect(c,cx,mid,width,true) {
+                            self.hover_page_rects.push((self.dock(),false,rect,crate::hover_navigation::HoverTarget::Plugin(display.plugin.clone())));
+                        }
+                    }
                     if let Some(rect) = display.entry_rect(c, cx, mid, width, true) {
                         self.pinned_entry_rects.push((self.dock(),rect));
                     }

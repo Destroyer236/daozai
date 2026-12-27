@@ -2282,6 +2282,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::CaptureExclusion, ("在截图和录屏中隐藏岛仔", "Hide Daozai from Screen Capture"),
                 ("截图隐藏|录屏隐藏|隐藏截图|隐藏录屏", "Hide from screenshots|Hide from screen recording")),
             (Target::ExpandSpeed, ("展开速度", "Expansion speed"), ("点击展开|悬停展开|细线呼出范围", "Click to expand|Hover|Strip hover area")),
+            (Target::HoverSwitchPages, ("悬停切换页面", "Switch pages on hover"), ("鼠标悬浮|插件切换|悬浮切换", "Mouse hover|Page shortcuts|Plugin navigation")),
             (Target::AutoAvoid, ("自动避让", "Auto-avoid apps"), ("避让应用", "Auto avoid|Auto-avoid")),
         ],
         1 => &[
@@ -3958,6 +3959,10 @@ impl App {
                                 });
                                 settings_hint(ui, crate::tr!("快速档无需悬停等待，收成细线时也生效。", "Fast opens without a hover delay, even when collapsed to a strip."));
                             });
+                            settings_search_focus::row(ui, Target::HoverSwitchPages, |ui| setting_row(ui,
+                                crate::tr!("悬停切换页面", "Switch pages on hover"),
+                                crate::tr!("鼠标停留在常驻功能或页面快捷入口上约 200 毫秒，即切换到对应页面。点击展开模式下收起时仍需点击。", "Hover over a resident function or page shortcut for about 200 ms to switch pages. Click-to-open mode still requires a click while collapsed."),
+                                &mut self.settings.hover_switch_pages));
                         });
                         self.avoidance.settings(ui,&mut self.settings);
                         #[cfg(windows)]
