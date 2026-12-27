@@ -1584,24 +1584,24 @@ impl App {
     }
 
     pub(crate) fn draw_quota_side(&mut self,c:&Card,cx:f32,mid:f32,height:f32,i:usize){
-        let Some(a)=self.quota.config.accounts.get(i).cloned() else{return};
-        let snapshot=self.quota.rows.get(&a.id).and_then(|r|r.as_ref().ok()).cloned();
+        let Some(a)=self.quota.config.accounts.get(i) else{return};
+        let snapshot=self.quota.rows.get(&a.id).and_then(|r|r.as_ref().ok());
         let summary;
-        if self.quota.shows_balance(&a){
+        if self.quota.shows_balance(a){
             let icon_y=mid-7.0;
-            if a.provider!=Provider::DeepSeek{account_logo(c,a.provider,self.quota.config.relay_icon(&a),cx,icon_y,20.0);}else{deepseek_badge(c,self.quota_badge_skin(),cx,icon_y,22.0);}
+            if a.provider!=Provider::DeepSeek{account_logo(c,a.provider,self.quota.config.relay_icon(a),cx,icon_y,20.0);}else{deepseek_badge(c,self.quota_badge_skin(),cx,icon_y,22.0);}
             let loading=self.quota.balance_loading(&a.id);let stale=self.quota.stale.contains_key(&a.id);
             if stale||(!loading&&snapshot.is_none()){
                 c.circle(cx+8.0,icon_y+8.0,3.6,Color32::BLACK);
                 c.circle(cx+8.0,icon_y+8.0,2.4,Color32::from_rgb(240,165,84));
             }
             if let Some(text)=self.quota.balance_text(&a.id){
-                let wallet=snapshot.as_ref().and_then(|s|s.wallet.as_ref());
+                let wallet=snapshot.and_then(|s|s.wallet.as_ref());
                 let color=if stale{theme::GRAY}else if wallet.is_some_and(|w|!w.available||w.primary().total<=0.0){Color32::from_rgb(255,166,77)}else{theme::WHITE};
                 // 竖向胶囊只有 34 点宽：用更短的写法（最多约 4 位有效字符），放不下再缩小字号。
                 let short=if self.quota.config.balance_decimals.is_some() && c.text_w(&text,7.5,W::Bold)<=34.0 {
                     text.clone()
-                }else{snapshot.as_ref().and_then(|s|s.wallet.as_ref().map(|w|side_amount(w.primary().total,w.primary().symbol()))
+                }else{snapshot.and_then(|s|s.wallet.as_ref().map(|w|side_amount(w.primary().total,w.primary().symbol()))
                     .or_else(||s.credits.as_ref().map(|c|side_amount(c.remaining,""))).or_else(||s.relay.as_ref().map(|_|text.split(" · ").next().unwrap_or(crate::tr!("未知", "Unknown")).to_owned()))).unwrap_or_else(||text.clone())};
                 let size=[9.5,8.5,7.5].into_iter().find(|&size|c.text_w(&short,size,W::Bold)<=34.0).unwrap_or(7.5);
                 let shown=c.fit(&short,size,W::Bold,34.0);
@@ -1614,10 +1614,10 @@ impl App {
                 summary=crate::tr!("正在更新", "Updating").into();
             }else{summary=crate::tr!("余额暂不可用", "Balance unavailable").into();}
         }else{
-            ring(c,&a,snapshot.as_ref(),cx,mid,26.0,&self.quota.config);
+            ring(c,a,snapshot,cx,mid,26.0,&self.quota.config);
             let mut same=self.quota.config.accounts.iter().filter(|other|other.provider==a.provider && other.enabled);
             if same.clone().count()>1{let n=same.position(|other|other.id==a.id).unwrap_or(0)+1;c.circle(cx+10.0,mid+9.0,4.5,Color32::from_gray(225));c.text(cx+10.0,mid+11.8,&n.to_string(),6.5,W::Bold,Color32::BLACK,H::Center);}
-            summary=self.quota_ring_summary(&a,snapshot.as_ref());
+            summary=self.quota_ring_summary(a,snapshot);
         }
         let hit=c.hit(cx-17.0,mid-height/2.0,34.0,height,("quota-side",&a.id));
         if self.settings.hover_switch_pages && !self.open && c.live && hit.interact_rect.is_positive() {
