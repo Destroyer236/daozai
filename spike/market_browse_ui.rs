@@ -453,6 +453,10 @@ fn refresh_button(ui: &mut egui::Ui, enabled: bool, spinning: bool, failure: Opt
 const AVATAR_TEXTURES: &str = "plugin-market-avatar-textures";
 type AvatarTextures = std::collections::VecDeque<(egui::Id, Option<egui::TextureHandle>)>;
 
+pub(super) fn release_avatars(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<AvatarTextures>(egui::Id::new(AVATAR_TEXTURES)));
+}
+
 impl LocalPlugins {
     /// 集市页包含目录、搜索、分类与分页。
     pub(super) fn market(&mut self, ui: &mut egui::Ui, view: MarketView) -> MarketNav {
@@ -511,11 +515,6 @@ impl LocalPlugins {
                 .on_hover_text(crate::tr!("排序方式", "Sort by"));
             if refresh_button(ui, !busy && !syncing, syncing, failure.as_deref()).clicked() {
                 forget_covers(ui);
-                if let Some(catalog) = &catalog {
-                    ui.data_mut(|data| {
-                        data.remove::<AvatarTextures>(egui::Id::new((AVATAR_TEXTURES, &catalog.path)));
-                    });
-                }
                 if let Err(error) = self.load_market_view(view, true) {
                     self.notice = error.to_string();
                 }
@@ -873,7 +872,7 @@ impl LocalPlugins {
         }
         let official = catalog.is_official();
         let texture = entry.avatar_name().and_then(|filename| {
-            let cache_id = egui::Id::new((AVATAR_TEXTURES, &catalog.path));
+            let cache_id = egui::Id::new(AVATAR_TEXTURES);
             let key = egui::Id::new((&catalog.path, filename));
             if let Some(texture) = ui.data_mut(|data| {
                 let cache = data.get_temp_mut_or_default::<AvatarTextures>(cache_id);
@@ -1370,6 +1369,36 @@ impl LocalPlugins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn market_avatar_reloads_after_settings_close() -> Result<()> {
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = egui::Context::default();
+        let mut app = crate::app::App::new(&ctx, crate::app::Options { fetch_lyrics: false, pet_idle: 1e9 });
+        let dir = std::env::temp_dir().join(format!("daozai-market-avatar-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples/payday/plugin.json");
+        market::pack(&sample, &dir.join("sample.zip"))?;
+        market::submit(&dir.join("sample.zip"), &dir.join("catalog.json"))?;
+        let mut catalog = market::Catalog::open(&dir.join("catalog.json"))?;
+        fs::write(dir.join("avatar-test.png"), include_bytes!("examples/canvas-demo/cover.png"))?;
+        catalog.entries[0].presentation = Some(market::Presentation {
+            author_avatar: Some("avatar-test.png".into()), ..Default::default()
+        });
+        let catalog = Arc::new(catalog);
+        let count = || ctx.tex_manager().read().allocated().filter(|(_, meta)| meta.name == "插件作者头像").count();
+        for _ in 0..2 {
+            app.window_layout().open();
+            super::super::super::management_test::frame(&ctx, vec![], |ui| {
+                app.plugins.market_avatar(ui, &catalog, &catalog.entries[0], 20.0);
+            });
+            assert_eq!(count(), 1);
+            let _ = ctx.run(Default::default(), |ctx| app.settings_ui(ctx, false));
+            assert_eq!(count(), 0);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn market_download_totals_use_compact_suffixes() {

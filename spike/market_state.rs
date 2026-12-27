@@ -365,6 +365,14 @@ impl LocalPlugins {
         self.market_view_catalog(if official { MarketView::Online } else { MarketView::Local })
     }
 
+    pub(crate) fn release_market_images(&mut self) {
+        self.official_market.images.clear();
+        // 保留在途任务的单线程限流，窗口关掉后不再把返回的图片放回内存。
+        if let Some((key, _)) = &mut self.official_market.image_job {
+            key.clear();
+        }
+    }
+
     pub(super) fn official_cover(
         &mut self,
         catalog: &Arc<market::Catalog>,
@@ -745,11 +753,7 @@ impl OfficialMarket {
             .is_some_and(|(_, job)| job.is_finished())
         {
             let (key, job) = self.image_job.take().unwrap();
-            if self
-                .catalog
-                .as_ref()
-                .is_some_and(|catalog| catalog.has_image(&key))
-            {
+            if !key.is_empty() && self.catalog.as_ref().is_some_and(|catalog| catalog.has_image(&key)) {
                 self.images.insert(key, job.join().unwrap_or(None));
             }
         }
@@ -840,6 +844,46 @@ fn input_status_component_upgrade_keeps_settings_and_enables_the_default_pin() -
     assert!(host.status_pages().next().is_none());
     drop(host);
     fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn closing_settings_releases_market_images_even_if_a_load_finishes_late() -> Result<()> {
+    let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = eframe::egui::Context::default();
+    let mut app = crate::app::App::new(&ctx, crate::app::Options { fetch_lyrics: false, pet_idle: 1e9 });
+    let dir = std::env::temp_dir().join(format!("daozai-market-close-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples/payday/plugin.json");
+    market::pack(&sample, &dir.join("sample.zip"))?;
+    market::submit(&dir.join("sample.zip"), &dir.join("catalog.json"))?;
+    let catalog = market::Catalog::open(&dir.join("catalog.json"))?;
+    let key = catalog.entries[0].sha256.clone();
+    fs::remove_dir_all(dir)?;
+
+    let image = OfficialImage {
+        png: CoverPng::decode(include_bytes!("examples/canvas-demo/cover.png").to_vec())?,
+        is_material: false,
+    };
+    app.window_layout().open();
+    let market = &mut app.plugins.official_market;
+    market.catalog = Some(Arc::new(catalog));
+    market.images.insert("avatar-test.png".into(), Some(image.clone()));
+    let (send, receive) = std::sync::mpsc::channel();
+    market.image_job = Some((key, std::thread::spawn(move || receive.recv().ok())));
+    let _ = ctx.run(Default::default(), |ctx| app.settings_ui(ctx, false));
+    let market = &mut app.plugins.official_market;
+    let retained = market.images.len();
+    send.send(image).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while market.image_job.is_some() {
+        assert!(Instant::now() < deadline);
+        market.poll();
+        std::thread::yield_now();
+    }
+    assert_eq!((retained, market.images.len()), (0, 0));
+    assert!(market.catalog.is_some());
     Ok(())
 }
 

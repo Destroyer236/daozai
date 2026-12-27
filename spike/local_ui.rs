@@ -191,6 +191,8 @@ fn forget_covers(ui: &egui::Ui) {
 
 pub(crate) fn release_settings_covers(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove::<CoverCache>(egui::Id::new(COVERS)));
+    #[cfg(windows)]
+    market_browse_ui::release_avatars(ctx);
 }
 
 #[cfg(test)]
