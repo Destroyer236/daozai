@@ -741,7 +741,7 @@ fn decode_zip(raw: &[u8], allow_material: bool) -> Result<Package> {
     }
     package.canvas_images = super::canvas_images::decode_all(images, |name, remaining| {
         zip_bytes(&mut zip, name, remaining)
-    })?;
+    })?.into();
     if let Some(entry) = package.font_entry() {
         let licenses: Vec<_> = super::font_assets::LICENSES.into_iter()
             .filter(|name| zip.by_name(name).is_ok()).collect();
@@ -1083,7 +1083,7 @@ pub(super) fn pack(manifest_path: &Path, output: &Path) -> Result<()> {
         zip.start_file(name, options)?;
         zip.write_all(text.as_bytes())?;
     }
-    for (name, image) in &package.canvas_images {
+    for (name, image) in package.canvas_images.iter() {
         if name != COVER_FILE {
             zip.start_file(name, options)?;
             zip.write_all(image.bytes())?;

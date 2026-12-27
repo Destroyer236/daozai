@@ -311,7 +311,7 @@ struct Package {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     data: PackageData,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    canvas_images: canvas_images::CanvasImages,
+    canvas_images: Arc<canvas_images::CanvasImages>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     font_assets: font_assets::Bundle,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1117,7 +1117,7 @@ impl Package {
             package.font_assets = font_assets::read_local(entry, &base, package.font_base_size()?)?;
         }
         if package.manifest.supports_canvas_images() {
-            package.canvas_images = canvas_images::read(&base)?;
+            package.canvas_images = Arc::new(canvas_images::read(&base)?);
         }
         Ok(package)
     }
@@ -1131,7 +1131,7 @@ impl Package {
             manifest,
             cover: Some(cover),
             data: BTreeMap::new(),
-            canvas_images: BTreeMap::new(),
+            canvas_images: Arc::default(),
             font_assets: BTreeMap::new(),
             pet_body_images: BTreeMap::new(),
             page_shortcut_colors: OnceLock::new(),

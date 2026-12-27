@@ -264,7 +264,7 @@ impl Pinned {
             plugin: String::new(),
             primary: self.primary.as_ref().filter(|_| !hide).cloned(),
             masked: hide,
-            images: BTreeMap::new(),
+            images: None,
             slide: self.canvas.as_ref().filter(|_| !hide).map(|slides| slides.all()[index].clone()),
             side_slide: self.side_canvas.as_ref().filter(|_| !hide).cloned(),
             slide_width: self.canvas.as_ref().map(|slides| {
@@ -289,7 +289,7 @@ pub(crate) struct PinnedDisplay {
     pub(crate) plugin: String,
     primary: Option<PinnedPrimary>,
     masked: bool,
-    images: super::canvas_images::CanvasImages,
+    images: Option<Arc<super::canvas_images::CanvasImages>>,
     slide: Option<Slide>,
     side_slide: Option<Slide>,
     slide_width: Option<f32>,
@@ -566,7 +566,7 @@ impl PinnedDisplay {
             let area = card.rect(x - canvas_width / 2.0, y - height / 2.0, canvas_width, height);
             let surface = if self.preview { "pinned-preview" } else { "pinned" };
             return plugin_canvas_ui::draw_pinned(&card, &format!("{}:{surface}", self.plugin), &slide.canvas, area, theme, self.elapsed, |name, pixels, fit| {
-                    self.images.get(name)?.texture(card.ui.ctx(), name, pixels, fit)
+                    self.images.as_ref()?.get(name)?.texture(card.ui.ctx(), name, pixels, fit)
                 });
         }
         let icon = self.icon.map(|icon| match icon {
@@ -788,7 +788,8 @@ impl LocalPlugins {
             let Some(package) = self.records.get(&display.plugin).and_then(|record| record.package.as_ref()) else {
                 return false;
             };
-            display.images.clone_from(&package.canvas_images);
+            // 一帧内只共享当前版本的图片索引，更新后旧画面仍使用原来的资源。
+            display.images = Some(Arc::clone(&package.canvas_images));
         }
         true
     }
@@ -1428,6 +1429,8 @@ mod tests {
             assert!(Instant::now() < deadline, "等待常驻画布超时：{:?}", host.errors.get(id));
             std::thread::sleep(Duration::from_millis(2));
         };
+        let package = host.records[id].package.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&package.canvas_images, display.images.as_ref().unwrap()), "常驻画布应复用安装包图片索引");
         for (skin, palette) in [("cream", CREAM), ("glass-dark", GLASS_DARK)] {
             for (dock, w, h) in [("top", 117_u32, 30_u32), ("left", 44, 42), ("right", 44, 42)] {
                 let ctx = egui::Context::default();
