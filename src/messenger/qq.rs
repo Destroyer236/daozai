@@ -4,18 +4,43 @@ use super::windows::*;
 use windows::{core::{w,PCWSTR},Win32::{Foundation::{HWND,LPARAM,WPARAM},System::{Registry::{HKEY_CLASSES_ROOT,HKEY_CURRENT_USER},Threading::{OpenProcess,PROCESS_QUERY_LIMITED_INFORMATION}},UI::WindowsAndMessaging::*}};
 use std::path::PathBuf;
 
-pub(crate) const ADAPTER:NativeAdapter=NativeAdapter{paths,main_frame,accounts:Some(accounts),ready,strict_window:true,
+pub(crate) const ADAPTER:NativeAdapter=NativeAdapter{paths,main_frame,embedded_frame:Some(embedded_frame),accounts:Some(accounts),ready,strict_window:true,
     open:|target,paths,allow_tray|open(target.unread,paths,allow_tray).map(|_|target),taskbar:None};
-fn main_frame(class:&str,style:u32,extended:u32)->bool{matches!(class,"Chrome_WidgetWin_1"|"TXGuiFoundation") && frame_style(class,style,extended)}
+fn qq_main_class(class:&str)->bool{matches!(class,"Chrome_WidgetWin_1"|"TXGuiFoundation")}
+fn main_frame(class:&str,style:u32,extended:u32)->bool{qq_main_class(class) && frame_style(class,style,extended)}
+fn embedded_frame(class:&str,style:u32,extended:u32)->bool{
+    qq_main_class(class) && style&WS_CHILD.0!=0 && extended&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE).0==0
+}
+unsafe fn wake_target(unread:Unread,paths:&[String])->Option<(HWND,bool)>{
+    let window=HWND(unread.window as *mut _);
+    if usable_main_frame(window,unread.source) && matches(window,paths){return Some((window,false));}
+    if let Some(window)=visible_main_window_of(unread.pid,unread.source,paths){return Some((window,false));}
+    // 主窗被 Focus Window 等宿主收成子窗口时，改为激活承载它的顶层宿主窗口。
+    embedded_main_host(unread.source,paths,|pid|pid==unread.pid).map(|host|(host,true))
+}
+/// 宿主窗口在前台时，其中显示的内嵌主窗确实属于提醒对应的 QQ 账号。
+unsafe fn embedded_host_shows_account(host:HWND,unread:Unread,paths:&[String])->bool{
+    let Some(pid)=embedded_main_pid_in_host(host,unread.source,paths) else{return false;};
+    if pid==unread.pid{return true;}
+    let pids:Vec<u32>=accounts(paths).unwrap_or_default().iter().map(|target|target.unread.pid).collect();
+    account_tray_pid(pid,&pids,&parent_processes())==Some(unread.pid)
+}
 fn open(unread:Unread,paths:&[String],_:bool)->Result<(),OpenError>{unsafe{
     let window=HWND(unread.window as *mut _);
     if unread.window==0 || !IsWindow(window).as_bool() || window_pid(window)!=unread.pid{wake_step("提醒窗口已不属于该账号");return Err(OpenError::Unavailable);}
-    let target=if usable_main_frame(window,unread.source) && matches(window,paths){Some(window)}else{visible_main_window_of(unread.pid,unread.source,paths)};
-    if let Some(target)=target{
+    let target=wake_target(unread,paths);
+    if let Some((target,embedded))=target{
         wake_step(format!("切前台 {}",describe_window(target)));
-        if IsIconic(target).as_bool(){let _=ShowWindowAsync(target,SW_RESTORE);}
-        if SetForegroundWindow(target).as_bool(){wake_step("系统已接受");return Ok(());}
-        wake_step("系统拒绝切前台");
+        if embedded {
+            if activate_embedded_host(target,std::time::Duration::from_millis(800)){
+                if embedded_host_shows_account(target,unread,paths){wake_step("系统已接受");return Ok(());}
+                wake_step("宿主前台但不是该 QQ 账号的主窗");
+            }else{wake_step("系统拒绝切前台");}
+        }else{
+            if IsIconic(target).as_bool(){let _=ShowWindowAsync(target,SW_RESTORE);}
+            if SetForegroundWindow(target).as_bool(){wake_step("系统已接受");return Ok(());}
+            wake_step("系统拒绝切前台");
+        }
     }else{wake_step("没有可见的 QQ 主窗口");}
     if class_name(window)=="Electron_NotifyIconHostWindow" && matches(window,paths){
         let icons=host_icons(&[(unread.pid,window)],unread.pid);
@@ -157,6 +182,32 @@ mod tests{
         DestroyWindow(first).unwrap();DestroyWindow(second).unwrap();
         assert_eq!(one.unwrap().len(),1);assert!(before);assert!(!after,"已经绑定的 QQ 目标在出现同进程多主窗口后也不能继续猜测唤起");
         assert!(ambiguous.is_none(),"同进程多个 QQ 主窗口不能随便拿第一个当成唯一账号");
+    }}
+    #[test]
+    fn qq_embedded_main_window_wakes_its_host(){unsafe{
+        use windows::Win32::{Foundation::LRESULT,System::LibraryLoader::GetModuleHandleW};
+        unsafe extern "system" fn proc(h:HWND,m:u32,w:WPARAM,l:LPARAM)->LRESULT{DefWindowProcW(h,m,w,l)}
+        let instance=GetModuleHandleW(None).unwrap().into();
+        for class in [w!("FocusWindow.Host"),w!("Chrome_WidgetWin_1")]{
+            RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:class,..Default::default()});
+        }
+        let paths=[normalized(&std::env::current_exe().unwrap().to_string_lossy())];
+        let pid=std::process::id();
+        let reminder=CreateWindowExW(WINDOW_EX_STYLE(0),w!("STATIC"),w!(""),WS_POPUP,-10000,-10000,10,10,None,None,None,None).unwrap();
+        let unread=Unread{source:Messenger::Qq,pid,window:reminder.0 as isize};
+        let host=CreateWindowExW(WINDOW_EX_STYLE(0),w!("FocusWindow.Host"),w!(""),WS_OVERLAPPEDWINDOW,-10000,-10000,1000,800,None,None,instance,None).unwrap();
+        let child=CreateWindowExW(WINDOW_EX_STYLE(0),w!("Chrome_WidgetWin_1"),w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,host,None,instance,None).unwrap();
+        let target=wake_target(unread,&paths);
+        let _=ShowWindow(host,SW_SHOWNOACTIVATE);
+        let shows_account=embedded_host_shows_account(host,unread,&paths);
+        let wrong_account=embedded_host_shows_account(host,Unread{pid:pid+1,..unread},&paths);
+        DestroyWindow(child).unwrap();DestroyWindow(host).unwrap();
+        let missing=wake_target(unread,&paths);
+        DestroyWindow(reminder).unwrap();
+        assert_eq!(target,Some((host,true)),"QQ 主窗被宿主内嵌时，唤起目标是承载它的顶层宿主窗口");
+        assert!(shows_account,"宿主前台显示该账号主窗时应确认唤起成功");
+        assert!(!wrong_account,"宿主显示的是其他账号或未显示主窗时不能确认成功");
+        assert_eq!(missing,None,"没有主窗与内嵌宿主时不能凭空选择目标");
     }}
     #[test]
     #[ignore="需要本机正在运行 QQ，仅用于现场诊断"]

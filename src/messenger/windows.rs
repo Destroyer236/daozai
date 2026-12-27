@@ -19,6 +19,9 @@ pub(crate) trait TaskbarSource {
 pub(crate) struct NativeAdapter {
     pub paths:fn()->Vec<String>,
     pub main_frame:fn(&str,u32,u32)->bool,
+    /// 主窗被第三方宿主（如 Focus Window）用 SetParent 收成子窗口后，宿主会去掉标题栏等顶层样式，
+    /// 无法再用 `main_frame` 判断；这里只认内嵌主窗的类名与子窗样式。不支持的客户端为 None。
+    pub embedded_frame:Option<fn(&str,u32,u32)->bool>,
     pub accounts:Option<fn(&[String])->Option<Vec<Target>>>,
     pub ready:fn(Target)->bool,
     pub strict_window:bool,
@@ -29,7 +32,9 @@ pub(crate) fn client_paths(source:Messenger)->Vec<String>{(source.adapter().nati
 pub(crate) fn client_main_frame(source:Messenger,class:&str,style:u32,extended:u32)->bool{(source.adapter().native.main_frame)(class,style,extended)}
 pub(crate) fn frame_style(class:&str,style:u32,extended:u32)->bool{
     let frame=(WS_SYSMENU|WS_MINIMIZEBOX).0;let resizable=(WS_CAPTION|WS_THICKFRAME|WS_MINIMIZEBOX).0;
-    (style&frame==frame || (class.starts_with("Qt") || class=="Chrome_WidgetWin_1") && style&resizable==resizable)
+    // 被宿主收成子窗口的主窗不再具备顶层主窗身份，交由内嵌主窗规则识别。
+    style&WS_CHILD.0==0
+        && (style&frame==frame || (class.starts_with("Qt") || class=="Chrome_WidgetWin_1") && style&resizable==resizable)
         && extended&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE).0==0
 }
 pub fn describe_foreground()->String{unsafe{let window=GetForegroundWindow();format!("{:#x} {} 进程 {}",window.0 as usize,class_name(window),window_pid(window))}}
@@ -126,10 +131,97 @@ pub(crate) unsafe fn foreground_main_pid(source:Messenger,paths:&[String])->Opti
 }
 
 unsafe fn main_pid_at_window(hwnd:HWND,source:Messenger,paths:&[String])->Option<u32>{
-    if IsIconic(hwnd).as_bool() || !visible_main_frame(hwnd,source) || !matches(hwnd,paths){return None;}
-    if Messenger::OFFICE.contains(&source) && !super::desktop::main_window(hwnd,source){return None;}
-    let pid=window_pid(hwnd);
+    if IsIconic(hwnd).as_bool(){return None;}
+    if visible_main_frame(hwnd,source) && matches(hwnd,paths){
+        if Messenger::OFFICE.contains(&source) && !super::desktop::main_window(hwnd,source){return None;}
+        let pid=window_pid(hwnd);
+        return Some(if source==Messenger::Wechat{crate::wechat::account_pid(pid,paths)}else{pid});
+    }
+    // 被 Focus Window 等第三方宿主用 SetParent 收成子窗口的客户端主窗：前台顶层窗口是宿主，
+    // 客户端主窗在它的子窗口里；宿主还会去掉标题栏、系统菜单等顶层样式。
+    if Messenger::OFFICE.contains(&source){return None;}
+    let pid=embedded_main_pid_in_host(hwnd,source,paths)?;
     Some(if source==Messenger::Wechat{crate::wechat::account_pid(pid,paths)}else{pid})
+}
+
+/// 主窗被第三方宿主收成子窗口（WS_CHILD）后仍保留的类名与子窗样式。
+pub(crate) unsafe fn embedded_main_frame(hwnd:HWND,source:Messenger)->bool{
+    let Some(check)=source.adapter().native.embedded_frame else{return false;};
+    let style=GetWindowLongW(hwnd,GWL_STYLE) as u32;
+    let extended=GetWindowLongW(hwnd,GWL_EXSTYLE) as u32;
+    check(&class_name(hwnd),style,extended)
+}
+
+unsafe fn embedded_main_sized(hwnd:HWND)->bool{
+    use windows::Win32::Foundation::RECT;
+    let mut rect=RECT::default();
+    GetWindowRect(hwnd,&mut rect).is_ok() && rect.right-rect.left>=300 && rect.bottom-rect.top>=300
+}
+
+/// 前台顶层窗口（如 Focus Window 等宿主）里是否显示了该客户端的内嵌主窗；返回内嵌主窗的进程号。
+/// 同一宿主同时显示多个不同进程的内嵌主窗时视为有歧义，不猜账号。
+pub(crate) unsafe fn embedded_main_pid_in_host(host:HWND,source:Messenger,paths:&[String])->Option<u32>{
+    use windows::Win32::Foundation::BOOL;
+    if host.0.is_null() || IsIconic(host).as_bool() || !IsWindowVisible(host).as_bool(){return None;}
+    struct Find<'a>{source:Messenger,paths:&'a [String],found:Vec<u32>}
+    unsafe extern "system" fn visit(hwnd:HWND,data:LPARAM)->BOOL{
+        let find=&mut *(data.0 as *mut Find);
+        if embedded_main_frame(hwnd,find.source) && IsWindowVisible(hwnd).as_bool()
+            && embedded_main_sized(hwnd) && matches(hwnd,find.paths){
+            let pid=window_pid(hwnd);
+            if pid!=0 && !find.found.contains(&pid){find.found.push(pid);}
+        }
+        true.into()
+    }
+    let mut find=Find{source,paths,found:Vec::new()};
+    let _=EnumChildWindows(host,Some(visit),LPARAM((&mut find as *mut Find)as isize));
+    match find.found.as_slice(){[pid]=>Some(*pid),_=>None}
+}
+
+/// 客户端主窗被第三方宿主收成子窗口时，返回承载它的顶层宿主窗口。
+/// `belongs` 判断内嵌主窗是否属于目标账号；优先已显示且未最小化的宿主，其次按内嵌主窗面积取最大。
+pub(crate) unsafe fn embedded_main_host(source:Messenger,paths:&[String],belongs:impl Fn(u32)->bool)->Option<HWND>{
+    use windows::Win32::Foundation::{BOOL,RECT};
+    struct Find<'a>{source:Messenger,paths:&'a [String],belongs:&'a dyn Fn(u32)->bool,host:HWND,best:Option<(i64,HWND)>,chosen:Option<(bool,i64,HWND)>}
+    unsafe extern "system" fn child(hwnd:HWND,data:LPARAM)->BOOL{
+        let find=&mut *(data.0 as *mut Find);
+        if embedded_main_frame(hwnd,find.source) && embedded_main_sized(hwnd) && matches(hwnd,find.paths){
+            let pid=window_pid(hwnd);
+            if pid!=0 && (find.belongs)(pid){
+                let mut rect=RECT::default();
+                let area=if GetWindowRect(hwnd,&mut rect).is_ok(){i64::from(rect.right-rect.left)*i64::from(rect.bottom-rect.top)}else{0};
+                if find.best.is_none_or(|(old,_)|area>old){find.best=Some((area,find.host));}
+            }
+        }
+        true.into()
+    }
+    unsafe extern "system" fn top(hwnd:HWND,data:LPARAM)->BOOL{
+        let find=&mut *(data.0 as *mut Find);
+        find.host=hwnd;find.best=None;
+        let _=EnumChildWindows(hwnd,Some(child),data);
+        if let Some((area,host))=find.best{
+            let shown=IsWindowVisible(host).as_bool() && !IsIconic(host).as_bool();
+            if find.chosen.is_none_or(|(old_shown,old_area,_)|(shown,area)>(old_shown,old_area)){find.chosen=Some((shown,area,host));}
+        }
+        true.into()
+    }
+    let mut find=Find{source,paths,belongs:&belongs,host:HWND::default(),best:None,chosen:None};
+    let _=EnumWindows(Some(top),LPARAM((&mut find as *mut Find)as isize));
+    find.chosen.map(|(_,_,host)|host)
+}
+
+/// 还原并激活承载内嵌主窗的宿主窗口（例如宿主缩在托盘里）。
+pub(crate) unsafe fn activate_embedded_host(host:HWND,timeout:Duration)->bool{
+    if GetForegroundWindow()==host{return true;}
+    if !IsWindowVisible(host).as_bool() || IsIconic(host).as_bool(){let _=ShowWindowAsync(host,SW_RESTORE);}
+    let deadline=Instant::now()+timeout;
+    loop{
+        if GetForegroundWindow()==host{return true;}
+        if IsWindowVisible(host).as_bool() && !IsIconic(host).as_bool(){let _=SetForegroundWindow(host);}
+        if GetForegroundWindow()==host{return true;}
+        if Instant::now()>=deadline{return false;}
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 pub(crate) unsafe fn visible_main_frame(hwnd:HWND,source:Messenger)->bool{
@@ -882,6 +974,82 @@ mod tests {
             assert!(hidden.is_empty(),"缩到托盘时应保留未读");
             assert!(monitor.exited(&[unread]).is_empty(),"窗口关闭、进程仍在时应保留未读");
         }
+    }}
+    #[test]
+    fn embedded_main_windows_inside_a_host_count_as_the_foreground_client(){unsafe{
+        use crate::app::{Messenger,Unread};
+        use windows::Win32::{Foundation::LRESULT,System::LibraryLoader::GetModuleHandleW,UI::Shell::*};
+        unsafe extern "system" fn proc(h:HWND,m:u32,w:WPARAM,l:LPARAM)->LRESULT{DefWindowProcW(h,m,w,l)}
+        let frame=(WS_SYSMENU|WS_MINIMIZEBOX).0;
+        assert!(client_main_frame(Messenger::Qq,"Chrome_WidgetWin_1",frame,0));
+        assert!(!client_main_frame(Messenger::Qq,"Chrome_WidgetWin_1",frame|WS_CHILD.0,0),"子窗口不能按顶层主窗识别");
+        assert!(!client_main_frame(Messenger::Wechat,"WeChatMainWndForPC",frame|WS_CHILD.0,0));
+        let instance=GetModuleHandleW(None).unwrap().into();
+        for class in [w!("FocusWindow.Host"),w!("WeChatMainWndForPC"),w!("Chrome_WidgetWin_1"),w!("Electron_NotifyIconHostWindow")]{
+            RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:class,..Default::default()});
+        }
+        let host=CreateWindowExW(WINDOW_EX_STYLE(0),w!("FocusWindow.Host"),w!(""),WS_OVERLAPPEDWINDOW,-10000,-10000,1000,800,None,None,instance,None).unwrap();
+        let _=ShowWindow(host,SW_SHOWNOACTIVATE);
+        let wechat=CreateWindowExW(WINDOW_EX_STYLE(0),w!("WeChatMainWndForPC"),w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,host,None,instance,None).unwrap();
+        let qq=CreateWindowExW(WINDOW_EX_STYLE(0),w!("Chrome_WidgetWin_1"),w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,host,None,instance,None).unwrap();
+        let tray=CreateWindowExW(WINDOW_EX_STYLE(0),w!("Electron_NotifyIconHostWindow"),w!(""),WS_POPUP,-10000,-10000,0,0,None,None,instance,None).unwrap();
+        let icon=NOTIFYICONDATAW{cbSize:std::mem::size_of::<NOTIFYICONDATAW>() as u32,hWnd:tray,uID:3,uFlags:NIF_ICON|NIF_MESSAGE,hIcon:LoadIconW(None,IDI_APPLICATION).unwrap(),uCallbackMessage:WM_APP+1,..Default::default()};
+        assert!(Shell_NotifyIconW(NIM_ADD,&icon).as_bool());
+        let paths=[normalized(&std::env::current_exe().unwrap().to_string_lossy())];
+        let pid=std::process::id();
+        let accounts=crate::messenger::qq::accounts(&paths).expect("单一 QQ 托盘账号应可识别");
+        assert_eq!(accounts.len(),1);
+        let mut runtime=Runtime::default();
+        let wx=Unread{source:Messenger::Wechat,pid,window:wechat.0 as isize};
+        runtime.targets.insert(wx,Target{unread:wx,started:1});
+        runtime.targets.insert(accounts[0].unread,accounts[0]);
+        let wechat_seen=runtime.foreground_at(host,Messenger::Wechat,&paths);
+        let qq_seen=main_pid_at_window(host,Messenger::Qq,&paths).and_then(|pid|runtime.qq_account_pid(pid,&accounts,&parent_processes()));
+        let _=ShowWindow(wechat,SW_HIDE);
+        let hidden_seen=runtime.foreground_at(host,Messenger::Wechat,&paths);
+        let _=Shell_NotifyIconW(NIM_DELETE,&icon);
+        DestroyWindow(qq).unwrap();DestroyWindow(wechat).unwrap();DestroyWindow(tray).unwrap();DestroyWindow(host).unwrap();
+        assert_eq!(wechat_seen,Some(pid),"宿主前台并显示内嵌微信主窗时应视为同一账号已查看");
+        assert_eq!(qq_seen,Some(pid),"宿主前台并显示内嵌 QQ 主窗时应视为该账号已查看");
+        assert_eq!(hidden_seen,None,"内嵌主窗隐藏时不能算作已查看");
+    }}
+    #[test]
+    fn embedded_main_host_lookup_prefers_visible_host_and_ignores_other_accounts(){unsafe{
+        use crate::app::Messenger;
+        use windows::Win32::{Foundation::LRESULT,System::LibraryLoader::GetModuleHandleW};
+        unsafe extern "system" fn proc(h:HWND,m:u32,w:WPARAM,l:LPARAM)->LRESULT{DefWindowProcW(h,m,w,l)}
+        let instance=GetModuleHandleW(None).unwrap().into();
+        for class in [w!("FocusWindow.Host"),w!("Qt51514QWindowIcon")]{
+            RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:class,..Default::default()});
+        }
+        let paths=[normalized(&std::env::current_exe().unwrap().to_string_lossy())];
+        let pid=std::process::id();
+        let find_host=|belongs:&dyn Fn(u32)->bool|embedded_main_host(Messenger::Wechat,&paths,belongs);
+        let hidden_host=CreateWindowExW(WINDOW_EX_STYLE(0),w!("FocusWindow.Host"),w!(""),WS_OVERLAPPEDWINDOW,-10000,-10000,1200,900,None,None,instance,None).unwrap();
+        let hidden_child=CreateWindowExW(WINDOW_EX_STYLE(0),w!("Qt51514QWindowIcon"),w!(""),WS_CHILD|WS_VISIBLE,0,0,1000,700,hidden_host,None,instance,None).unwrap();
+        let hidden_found=find_host(&|candidate|candidate==pid);
+        let hidden_foreground=embedded_main_pid_in_host(hidden_host,Messenger::Wechat,&paths);
+        let wrong_account=find_host(&|candidate|candidate==pid+1);
+        let small_host=CreateWindowExW(WINDOW_EX_STYLE(0),w!("FocusWindow.Host"),w!(""),WS_OVERLAPPEDWINDOW,-10000,-10000,600,500,None,None,instance,None).unwrap();
+        let _=ShowWindow(small_host,SW_SHOWNOACTIVATE);
+        let small_child=CreateWindowExW(WINDOW_EX_STYLE(0),w!("Qt51514QWindowIcon"),w!(""),WS_CHILD|WS_VISIBLE,0,0,200,200,small_host,None,instance,None).unwrap();
+        let small_foreground=embedded_main_pid_in_host(small_host,Messenger::Wechat,&paths);
+        let visible_host=CreateWindowExW(WINDOW_EX_STYLE(0),w!("FocusWindow.Host"),w!(""),WS_OVERLAPPEDWINDOW,-10000,-10000,900,700,None,None,instance,None).unwrap();
+        let _=ShowWindow(visible_host,SW_SHOWNOACTIVATE);
+        let visible_child=CreateWindowExW(WINDOW_EX_STYLE(0),w!("Qt51514QWindowIcon"),w!(""),WS_CHILD|WS_VISIBLE,0,0,800,600,visible_host,None,instance,None).unwrap();
+        let preferred=find_host(&|candidate|candidate==pid);
+        let _=ShowWindow(hidden_host,SW_SHOWNOACTIVATE);
+        let shown_foreground=embedded_main_pid_in_host(hidden_host,Messenger::Wechat,&paths);
+        DestroyWindow(visible_child).unwrap();DestroyWindow(visible_host).unwrap();
+        DestroyWindow(small_child).unwrap();DestroyWindow(small_host).unwrap();
+        DestroyWindow(hidden_child).unwrap();DestroyWindow(hidden_host).unwrap();
+        assert_eq!(hidden_found,Some(hidden_host),"宿主收进托盘时仍应找到承载内嵌主窗的宿主窗口");
+        assert_eq!(hidden_foreground,None,"隐藏宿主不算前台已查看");
+        assert_eq!(wrong_account,None,"不属于目标账号的宿主不能选用");
+        assert_eq!(small_foreground,None,"过小的内嵌窗口不能当成主窗");
+        assert_eq!(preferred,Some(visible_host),"多个宿主时优先已显示的宿主");
+        assert_eq!(shown_foreground,Some(pid),"宿主显示后应识别出内嵌主窗进程");
+        assert_eq!(find_host(&|candidate|candidate==pid),None,"窗口销毁后不再命中");
     }}
 
 }

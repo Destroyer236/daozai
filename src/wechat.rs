@@ -11,11 +11,15 @@ use crate::messenger::windows::*;
 use crate::model::KeyCombination;
 
 pub(crate) const ADAPTER:NativeAdapter=NativeAdapter{
-    paths:installed_paths,main_frame:wechat_main_frame,accounts:None,ready:|_|true,strict_window:false,
+    paths:installed_paths,main_frame:wechat_main_frame,embedded_frame:Some(wechat_embedded_frame),accounts:None,ready:|_|true,strict_window:false,
     open:|target,paths,allow_tray|open_wechat(target.unread,paths,allow_tray,None).map(|_|target),taskbar:Some(start_taskbar),
 };
-fn wechat_main_frame(class:&str,style:u32,extended:u32)->bool{
-    (class=="WeChatMainWndForPC" || class.starts_with("Qt") && class.ends_with("QWindowIcon")) && frame_style(class,style,extended)
+fn wechat_main_class(class:&str)->bool{
+    class=="WeChatMainWndForPC" || class.starts_with("Qt") && class.ends_with("QWindowIcon")
+}
+fn wechat_main_frame(class:&str,style:u32,extended:u32)->bool{wechat_main_class(class) && frame_style(class,style,extended)}
+fn wechat_embedded_frame(class:&str,style:u32,extended:u32)->bool{
+    wechat_main_class(class) && style&WS_CHILD.0!=0 && extended&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE).0==0
 }
 fn start_taskbar(ctx:eframe::egui::Context)->Result<Box<dyn TaskbarSource>,String>{Ok(Box::new(Listener::new(ctx)?))}
 impl TaskbarSource for Listener {
@@ -32,6 +36,13 @@ unsafe fn visible_wechat_window(unread:Unread,paths:&[String],check_owner:bool)-
         if pid==unread.pid || check_owner && account_pid(pid,paths)==unread.pid{return Some(window);}
     }
     account_main_window(unread.pid,unread.source,paths)
+        .or_else(|| embedded_wechat_host(unread.pid,paths).filter(|host| IsWindowVisible(*host).as_bool()))
+}
+
+/// 微信主窗被 Focus Window 等第三方宿主收成子窗口时，查找承载该账号主窗的顶层宿主窗口。
+unsafe fn embedded_wechat_host(pid:u32,paths:&[String])->Option<HWND>{
+    if pid==0{return None;}
+    embedded_main_host(crate::app::Messenger::Wechat,paths,|owner| owner==pid || account_pid(owner,paths)==pid)
 }
 
 /// 第三方任务栏隐藏了托盘按钮时，只恢复产生本次提醒的微信主窗口。
@@ -60,6 +71,12 @@ pub(crate) fn open_wechat(unread:Unread,paths:&[String],allow_tray:bool,shortcut
             if IsIconic(target).as_bool(){ShowWindowAsync(target,SW_RESTORE).ok().map_err(|_|{wake_step("还原最小化窗口失败");OpenError::Failed("请从任务栏打开微信".into())})?;}
             let requested=SetForegroundWindow(target).as_bool();
             if (requested || IsIconic(target).as_bool()) && wait_for_wechat_foreground(unread,paths,Duration::from_millis(400)){
+                wake_step("目标账号的主窗口已到前台");return Ok(());
+            }
+            wake_step("未确认目标账号到达前台");
+        }else if let Some(host)=embedded_wechat_host(unread.pid,paths).filter(|_|allow_tray){
+            wake_step(format!("切前台宿主 {}",describe_window(host)));
+            if activate_embedded_host(host,Duration::from_millis(800)) && wait_for_wechat_foreground(unread,paths,Duration::from_millis(800)){
                 wake_step("目标账号的主窗口已到前台");return Ok(());
             }
             wake_step("未确认目标账号到达前台");
@@ -1461,4 +1478,25 @@ mod tests {
         assert_eq!(normalized(r"\\?\D:\Apps\Weixin.exe"),normalized("d:/apps/weixin.exe"));
         assert_ne!(normalized(r"D:\Apps\Weixin.exe"),normalized(r"D:\Other\Weixin.exe"));
     }
+    #[test]
+    fn visible_wechat_window_finds_host_of_embedded_main_window(){unsafe{
+        use windows::Win32::{Foundation::LRESULT,System::LibraryLoader::GetModuleHandleW};
+        unsafe extern "system" fn proc(h:HWND,m:u32,w:WPARAM,l:LPARAM)->LRESULT{DefWindowProcW(h,m,w,l)}
+        let instance=GetModuleHandleW(None).unwrap().into();
+        for class in [w!("FocusWindow.Host"),w!("WeChatMainWndForPC")]{
+            RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:class,..Default::default()});
+        }
+        let host=CreateWindowExW(WINDOW_EX_STYLE(0),w!("FocusWindow.Host"),w!(""),WS_OVERLAPPEDWINDOW,-10000,-10000,1000,800,None,None,instance,None).unwrap();
+        let _=ShowWindow(host,SW_SHOWNOACTIVATE);
+        let child=CreateWindowExW(WINDOW_EX_STYLE(0),w!("WeChatMainWndForPC"),w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,host,None,instance,None).unwrap();
+        let paths=[normalized(&std::env::current_exe().unwrap().to_string_lossy())];
+        let pid=std::process::id();
+        let unread=Unread{source:crate::app::Messenger::Wechat,pid,window:0};
+        let visible=visible_wechat_window(unread,&paths,false);
+        let _=ShowWindow(host,SW_HIDE);
+        let hidden=visible_wechat_window(unread,&paths,false);
+        DestroyWindow(child).unwrap();DestroyWindow(host).unwrap();
+        assert_eq!(visible,Some(host),"可见宿主里内嵌的微信主窗应作为切前台目标");
+        assert_eq!(hidden,None,"宿主缩进托盘时交给托盘唤起流程");
+    }}
 }
