@@ -3959,6 +3959,8 @@ impl App {
                                 });
                                 settings_hint(ui, crate::tr!("快速档无需悬停等待，收成细线时也生效。", "Fast opens without a hover delay, even when collapsed to a strip."));
                             });
+                        });
+                        settings_card(ui, |ui| {
                             settings_search_focus::row(ui, Target::HoverSwitchPages, |ui| setting_row(ui,
                                 crate::tr!("悬停切换页面", "Switch pages on hover"),
                                 crate::tr!("鼠标停留在常驻功能或页面快捷入口上约 200 毫秒，即切换到对应页面。点击展开模式下收起时仍需点击。", "Hover over a resident function or page shortcut for about 200 ms to switch pages. Click-to-open mode still requires a click while collapsed."),
