@@ -347,6 +347,7 @@ impl Layered {
             let ex = GetWindowLongPtrW(owner, GWL_EXSTYLE);
             if ex & WS_EX_LAYERED.0 as isize != 0 { SetWindowLongPtrW(owner, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize)); }
             let _ = ShowWindow(self.display, SW_HIDE);
+            self.release_bitmap();
         }
         self.last = None;
     }
@@ -578,6 +579,9 @@ mod tests {
             assert!(!IsWindowVisible(layered.display()).as_bool(), "岛仔窗口隐藏时显示窗口一起隐藏");
             layered.detach(owner);
             assert!(GetWindowLongPtrW(owner, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize == 0);
+            assert!(layered.bitmap.is_invalid() && layered.bits.is_null(), "撤下过渡层时释放旧位图");
+            assert!(layered.present(owner, [4, 2], &px).unwrap(), "相同画面再次交接时重建位图");
+            layered.detach(owner);
             let _ = DestroyWindow(owner);
         }
     }

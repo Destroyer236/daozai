@@ -41,11 +41,11 @@ pub(crate) fn read_front(gl: &glow::Context, hw: i32, hh: i32, raw: &mut Vec<u8>
             return false;
         }
 
-        if raw.try_reserve_exact(len.saturating_sub(raw.len())).is_err() {
+        raw.clear();
+        if raw.try_reserve_exact(len).is_err() {
             return false;
         }
         raw.resize(len, 0);
-        raw.fill(0);
         gl.read_buffer(glow::FRONT);
         if gl.get_error() != glow::NO_ERROR {
             return false;

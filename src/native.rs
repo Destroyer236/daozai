@@ -920,7 +920,6 @@ struct Crop {
     canvas_changed: bool,
     gl: Option<Arc<eframe::glow::Context>>,
     front_ready: bool,
-    front_pixels: Vec<u8>,
     bridge: Option<crate::layered::Layered>,
     bridge_visible: bool,
     growing_since: Option<Instant>,
@@ -1356,12 +1355,14 @@ impl Window {
             return false;
         }
         let start=Instant::now();
-        let read=self.crop.gl.as_ref().is_some_and(|gl|read_front(gl,w,h,&mut self.crop.front_pixels));
+        // 仅收紧外框交接时需要前缓冲，分层窗口接手后无需常驻整张画布。
+        let mut pixels=Vec::new();
+        let read=self.crop.gl.as_ref().is_some_and(|gl|read_front(gl,w,h,&mut pixels));
         timings.gl_readback=start.elapsed();
         if !read {return false;}
         let overlay_start=Instant::now();
         let (l,t,r,b)=self.region;
-        if !mask_outside_rect(&mut self.crop.front_pixels,w,h,RECT{left:l,top:t,right:r,bottom:b}) {
+        if !mask_outside_rect(&mut pixels,w,h,RECT{left:l,top:t,right:r,bottom:b}) {
             timings.crop_overlay=overlay_start.elapsed();
             return false;
         }
@@ -1377,9 +1378,8 @@ impl Window {
             timings.crop_overlay=overlay_start.elapsed();
             return false;
         };
-        let pixels = &self.crop.front_pixels;
         let shown = matches!(self.capture_exclusion.render(targets, None, || {
-            layer.cover(hwnd, [w as usize, h as usize], pixels)
+            layer.cover(hwnd, [w as usize, h as usize], &pixels)
         }), Ok(true));
         timings.crop_overlay=overlay_start.elapsed();
         let ready=shown && {
