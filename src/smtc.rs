@@ -136,6 +136,28 @@ struct SystemSample {
 
 #[cfg(windows)]
 impl SystemSample {
+    fn restore_any_listen_track(&mut self,previous:&Self)->bool {
+        let (m,p)=(&mut self.media,&previous.media);
+        if m.source!=p.source || m.album!=p.album || m.playback_type==MediaKind::Video || p.playback_type==MediaKind::Video
+            || (m.duration>0.0 && p.duration>0.0 && (m.duration-p.duration).abs()>1.0) {return false;}
+        // Any Listen 开启媒体会话歌词后，标题逐行变化，曲目和歌手移到艺术家字段。
+        let joined=|a:&str,b:&str|m.artist.strip_prefix(a).and_then(|s|s.strip_prefix(" - "))==Some(b);
+        if !p.artist.is_empty() && (joined(&p.title,&p.artist) || joined(&p.artist,&p.title)) {
+            m.title.clone_from(&p.title);
+            m.artist.clone_from(&p.artist);
+            return true;
+        }
+        // 中途接入时，仅在同一条有效时间线内观察到换行后识别默认的“曲目 - 歌手”格式。
+        if !m.playing || !p.playing || m.title==p.title || m.artist!=p.artist || m.duration<=0.0 || m.duration!=p.duration
+            || m.event_time_ms.is_none() || m.event_time_ms!=p.event_time_ms
+            || !self.raw_position.is_some_and(|s|(0.0..=m.duration).contains(&s)) || self.raw_position!=previous.raw_position {return false;}
+        let Some((title,artist))=m.artist.split_once(" - ") else{return false;};
+        if title.trim().is_empty() || artist.trim().is_empty() || artist.contains(" - "){return false;}
+        m.title=title.to_owned();
+        m.artist=artist.to_owned();
+        true
+    }
+
     fn continue_timeline(&mut self,previous:&Self) {
         let (m,p)=(&mut self.media,&previous.media);
         let (Some(raw),Some(old),Some(now),Some(at))=(self.raw_position,previous.raw_position,m.sampled_at,p.sampled_at) else{return;};
@@ -146,6 +168,11 @@ impl SystemSample {
         m.position=if raw!=old {raw} else if p.playing {p.position+now.saturating_duration_since(at).as_secs_f64()} else {p.position};
         if m.duration>0.0 {m.position=m.position.min(m.duration);}
     }
+}
+
+#[cfg(windows)]
+fn is_any_listen(source:&str)->bool {
+    ["cn.toside.anylisten.desktop","any-listen.exe","any-listen","Any Listen"].iter().any(|id|source.eq_ignore_ascii_case(id))
 }
 
 #[derive(Default)]
@@ -173,6 +200,17 @@ struct ArtworkCache {
 }
 
 impl ArtworkCache {
+    #[cfg(windows)]
+    fn prepare_track(&mut self,sample:&mut SystemSample)->(String,Option<String>) {
+        let any_artist=is_any_listen(&sample.media.source).then(||sample.media.artist.clone());
+        let same=any_artist.is_some() && self.system.as_ref().is_some_and(|(previous,_)|sample.restore_any_listen_track(previous));
+        let m=&sample.media;
+        let key=format!("{}|{}|{}|{}",m.source,m.title,m.artist,m.album);
+        // 中途识别出曲名时沿用已加载的同曲封面，旧键下尚未完成的请求仍会被丢弃。
+        if same && self.key!=key {self.key.clone_from(&key);}
+        (key,any_artist)
+    }
+
     fn clear(&mut self,keep_manager:bool){
         let worker=self.worker.take();let pending=self.pending;
         #[cfg(windows)] let (manager,events)=if keep_manager{(self.manager.take(),self.events.take())}else{(None,None)};
@@ -529,12 +567,15 @@ fn query_system(artwork:&mut ArtworkCache) -> Result<Option<SystemSample>,()> {
     music_log::player(&media.source);
     // 当前播放器正在重载时，不把暂停中的另一客户端当成用户切换了播放源。
     if session_rank(media,browser_audio)>0 && unreadable_previous{return Err(());}
-    let key=format!("{}|{}|{}|{}",media.source,media.title,media.artist,media.album);
-    let session=session.clone();
+    // 异步读取仍要核对系统原文，尤其不能在两首歌都显示省略号时串用封面。
     let title=media.title.clone();
-    media.artwork=artwork.poll(key,move ||{
+    let (key,any_artist)=artwork.prepare_track(&mut sample);
+    let session=session.clone();
+    sample.media.artwork=artwork.poll(key,move ||{
         let props=artwork_result(||session.TryGetMediaPropertiesAsync())?;
-        if media_text(props.Title())?!=title{return None;}read_artwork(&props)
+        if media_text(props.Title())?!=title{return None;}
+        if let Some(artist)=any_artist {if media_text(props.Artist())?!=artist{return None;}}
+        read_artwork(&props)
     });
     Ok(Some(sample))
 }
@@ -1224,6 +1265,83 @@ pub fn spawn_poller(state: Shared,ctx:eframe::egui::Context)->Poller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    fn any_listen_sample(title:&str,artist:&str)->SystemSample {
+        SystemSample{media:NowPlaying{source:"cn.toside.anylisten.desktop".into(),title:title.into(),
+            artist:artist.into(),album:"测试专辑".into(),playing:true,duration:180.0,
+            playback_type:MediaKind::Music,position:30.0,event_time_ms:Some(100),..Default::default()},raw_position:Some(30.0)}
+    }
+
+    #[cfg(windows)]
+    fn observe_track(cache:&mut ArtworkCache,mut sample:SystemSample,data:Option<Vec<u8>>)->NowPlaying {
+        let (key,_)=cache.prepare_track(&mut sample);
+        sample.media.artwork=cache.get(key,||data);
+        cache.system_result(Ok(Some(sample)),std::time::Instant::now()).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn any_listen_line_changes_keep_the_track_and_loaded_cover(){
+        for first in [any_listen_sample("测试曲目","测试歌手"),any_listen_sample("测试行零","测试曲目 - 测试歌手")] {
+            let mut cache=ArtworkCache::default();
+            let cover=observe_track(&mut cache,first,Some(cover_bytes(eframe::egui::Color32::RED))).artwork.unwrap();
+            for title in ["...","测试行一","测试行二"] {
+                let current=observe_track(&mut cache,any_listen_sample(title,"测试曲目 - 测试歌手"),None);
+                assert!(current.artwork.is_some_and(|image|Arc::ptr_eq(&image,&cover)));
+                assert_eq!((&*current.title,&*current.artist),("测试曲目","测试歌手"));
+            }
+            let next=observe_track(&mut cache,any_listen_sample("...","另一首 - 测试歌手"),None);
+            assert!(next.artwork.is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_any_listen_can_recover_a_confirmed_artist_and_title(){
+        for (source,expected) in [("ANY-LISTEN.EXE",true),("Any Listen",true),("any-listen",true),
+            ("chrome.exe",false),("other.any-listen.exe",false),("QQMusic.exe",false)] {
+            let mut previous=any_listen_sample("套曲 - 片段","演奏者");
+            let mut current=any_listen_sample("测试行","演奏者 - 套曲 - 片段");
+            previous.media.source=source.into();
+            current.media.source=source.into();
+            let mut cache=ArtworkCache::default();
+            observe_track(&mut cache,previous,None);
+            let current=observe_track(&mut cache,current,None);
+            assert_eq!(current.title,if expected {"套曲 - 片段"} else {"测试行"},"{source}");
+        }
+        for artist in ["普通歌手","甲 - 乙 - 丙"," - 歌手","曲目 - "] {
+            let previous=any_listen_sample("标题一",artist);
+            let mut current=any_listen_sample("标题二",artist);
+            current.restore_any_listen_track(&previous);
+            assert_eq!(current.media.title,"标题二","{artist}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn any_listen_mid_song_requires_a_continuous_timeline(){
+        let previous=any_listen_sample("测试行一","测试曲目 - 测试歌手");
+        let mut current=any_listen_sample("测试行二","测试曲目 - 测试歌手");
+        current.restore_any_listen_track(&previous);
+        assert_eq!((&*current.media.title,&*current.media.artist),("测试曲目","测试歌手"));
+        for case in 0..9 {
+            let mut line=any_listen_sample("另一个标题","测试曲目 - 测试歌手");
+            match case {
+                0=>line.media.event_time_ms=Some(200),
+                1=>line.raw_position=Some(0.0),
+                2=>line.media.duration=210.0,
+                3=>line.media.album.clear(),
+                4=>line.media.playing=false,
+                5=>line.media.event_time_ms=None,
+                6=>line.media.source="other".into(),
+                7=>line.raw_position=None,
+                _=>line.media.playback_type=MediaKind::Video,
+            }
+            line.restore_any_listen_track(&previous);
+            assert_eq!(line.media.title,"另一个标题");
+        }
+    }
+
     #[test]
     fn qqmusic_is_recognised_by_old_and_new_session_names(){
         for source in ["QQMusic.exe","qqmusic","Tencent.QQMusic"] {
