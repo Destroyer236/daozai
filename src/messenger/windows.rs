@@ -136,27 +136,41 @@ unsafe fn main_pid_at_window(hwnd:HWND,source:Messenger,paths:&[String])->Option
     Some(if source==Messenger::Wechat{crate::wechat::account_pid(pid,paths)}else{pid})
 }
 
+// 后台账号的容器可能仍有可见样式。用宿主坐标判断实际露出的容器。
+unsafe fn active_pane(host:HWND,pane:HWND)->bool{
+    use windows::Win32::{Foundation::{POINT,RECT},Graphics::Gdi::{ClientToScreen,ScreenToClient}};
+    if class_name(pane)!="FocusWindow.Pane" || GetParent(pane).ok()!=Some(host){return false;}
+    let mut r=RECT::default();
+    if GetClientRect(pane,&mut r).is_err() || r.right<=2 || r.bottom<=2{return false;}
+    let mut center=POINT{x:r.right/2,y:r.bottom/2};
+    ClientToScreen(pane,&mut center).as_bool() && ScreenToClient(host,&mut center).as_bool()
+        && ChildWindowFromPointEx(host,center,CWP_SKIPINVISIBLE)==pane
+}
+
 // 窗口管理器会去掉主窗边框。只认已验证客户端的唯一可见主窗，绝不按宿主进程清除未读。
 unsafe fn hosted_chat_pid(host:HWND,source:Messenger,paths:&[String])->Option<u32>{
     use windows::Win32::Foundation::{BOOL,RECT};
     if !matches!(source,Messenger::Qq|Messenger::Wechat) || class_name(host)!="FocusWindow.Host"
         || !IsWindowVisible(host).as_bool(){return None;}
-    struct Find<'a>{host_pid:u32,source:Messenger,paths:&'a [String],pid:Option<u32>}
+    struct Find<'a>{host:HWND,host_pid:u32,source:Messenger,paths:&'a [String],pid:Option<u32>}
     unsafe extern "system" fn visit(child:HWND,data:LPARAM)->BOOL{
         let find=&mut *(data.0 as *mut Find);
-        if !IsWindowVisible(child).as_bool() || GetParent(child).map(window_pid).ok()!=Some(find.host_pid)
+        if !IsWindowVisible(child).as_bool()
             || GetWindowLongW(child,GWL_STYLE) as u32 & WS_CHILD.0==0
             || GetWindowLongW(child,GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE).0!=0{return true.into();}
         let class=class_name(child);
         let main=if find.source==Messenger::Qq{super::qq::main_class(&class)}else{crate::wechat::main_class(&class)};
         let mut r=RECT::default();
-        if main && GetWindowRect(child,&mut r).is_ok() && r.right-r.left>=300 && r.bottom-r.top>=300 && matches(child,find.paths){
+        if !main || IsHungAppWindow(child).as_bool(){return true.into();}
+        let Ok(parent)=GetParent(child) else{return true.into()};
+        if parent!=find.host && (window_pid(parent)!=find.host_pid || !active_pane(find.host,parent)){return true.into();}
+        if GetWindowRect(child,&mut r).is_ok() && r.right-r.left>=300 && r.bottom-r.top>=300 && matches(child,find.paths){
             if find.pid.is_some(){find.pid=None;return false.into();}
             find.pid=Some(window_pid(child));
         }
         true.into()
     }
-    let mut find=Find{host_pid:window_pid(host),source,paths,pid:None};
+    let mut find=Find{host,host_pid:window_pid(host),source,paths,pid:None};
     let _=EnumChildWindows(host,Some(visit),LPARAM((&mut find as *mut Find) as isize));
     find.pid.filter(|pid|*pid!=0)
 }
@@ -715,6 +729,8 @@ mod tests {
         let paths=[normalized(&std::env::current_exe().unwrap().to_string_lossy())];
         let class=w!("FocusWindow.Host");
         RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:class,..Default::default()});
+        let pane=w!("FocusWindow.Pane");
+        RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:pane,..Default::default()});
         for (source,client) in [(Messenger::Qq,w!("Chrome_WidgetWin_1")),(Messenger::Wechat,w!("WeChatMainWndForPC"))] {
             RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:client,..Default::default()});
             let host=CreateWindowExW(WINDOW_EX_STYLE(0),class,w!(""),WS_OVERLAPPEDWINDOW,-10000,-10000,800,600,None,None,instance,None).unwrap();
@@ -730,10 +746,26 @@ mod tests {
             let _=ShowWindow(second,SW_HIDE);
             let _=ShowWindow(first,SW_HIDE);
             let hidden=main_pid_at_window(host,source,&paths);
+            let panel=|class|CreateWindowExW(WINDOW_EX_STYLE(0),class,w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,host,None,instance,None).unwrap();
+            let embed=|parent|CreateWindowExW(WINDOW_EX_STYLE(0),client,w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,parent,None,instance,None).unwrap();
+            let active=panel(pane);
+            embed(active);
+            let showing=main_pid_at_window(host,source,&paths);
+            let other=panel(pane);
+            SetWindowPos(other,HWND_TOP,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE).unwrap();
+            let covered=main_pid_at_window(host,source,&paths);
+            let blocked=visible_main_window_of(pid,source,&paths);
+            embed(other);
+            let top=main_pid_at_window(host,source,&paths);
+            let _=ShowWindow(other,SW_HIDE);
+            let _=ShowWindow(active,SW_HIDE);
+            embed(panel(w!("STATIC")));
+            let unrelated=main_pid_at_window(host,source,&paths);
             DestroyWindow(host).unwrap();
             assert_eq!(foreground,Some(pid));
             assert_eq!(target,Some(host));
             assert_eq!((untrusted,wrong,ambiguous,hidden),(None,None,None,None));
+            assert_eq!((showing,covered,blocked,top,unrelated),(Some(pid),None,None,Some(pid),None));
         }
     }}
 
