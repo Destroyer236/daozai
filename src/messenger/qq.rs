@@ -49,15 +49,20 @@ pub(super) fn choose(owner:HWND,choices:&[Target])->Result<Option<Target>,OpenEr
 
 pub(super) fn main_class(class:&str)->bool{matches!(class,"Chrome_WidgetWin_1"|"TXGuiFoundation")}
 fn main_frame(class:&str,style:u32,extended:u32)->bool{main_class(class) && frame_style(class,style,extended)}
-fn open(unread:Unread,paths:&[String],_:bool)->Result<(),OpenError>{unsafe{
+fn open(unread:Unread,paths:&[String],allow_tray:bool)->Result<(),OpenError>{unsafe{
     let window=HWND(unread.window as *mut _);
     if unread.window==0 || !IsWindow(window).as_bool() || window_pid(window)!=unread.pid{wake_step("提醒窗口已不属于该账号");return Err(OpenError::Unavailable);}
     let target=if usable_main_frame(window,unread.source) && matches(window,paths){Some(window)}else{visible_main_window_of(unread.pid,unread.source,paths)};
-    if let Some(target)=target{
+    if let Some(target)=target.or_else(||hidden_chat_host(unread,paths,allow_tray)){
         wake_step(format!("切前台 {}",describe_window(target)));
-        if IsIconic(target).as_bool(){let _=ShowWindowAsync(target,SW_RESTORE);}
-        if SetForegroundWindow(target).as_bool(){wake_step("系统已接受");return Ok(());}
-        wake_step("系统拒绝切前台");
+        if class_name(target)=="FocusWindow.Host"{
+            if activate_embedded_host(target,unread,paths,allow_tray){wake_step("目标账号的主窗口已到前台");return Ok(());}
+            wake_step("未确认宿主显示目标 QQ 账号");
+        }else{
+            if IsIconic(target).as_bool(){let _=ShowWindowAsync(target,SW_RESTORE);}
+            if SetForegroundWindow(target).as_bool(){wake_step("系统已接受");return Ok(());}
+            wake_step("系统拒绝切前台");
+        }
     }else{wake_step("没有可见的 QQ 主窗口");}
     if class_name(window)=="Electron_NotifyIconHostWindow" && matches(window,paths){
         let icons=host_icons(&[(unread.pid,window)],unread.pid);

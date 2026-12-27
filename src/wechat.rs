@@ -58,13 +58,17 @@ unsafe fn restore_notified_main(unread:Unread,paths:&[String])->bool{
 
 pub(crate) fn open_wechat(unread:Unread,paths:&[String],allow_tray:bool,shortcut:Option<KeyCombination>)->Result<(),OpenError>{
     unsafe{
-        if let Some(target)=visible_wechat_window(unread,paths,shortcut.is_some()){
+        let target=visible_wechat_window(unread,paths,shortcut.is_some()).or_else(||hidden_chat_host(unread,paths,allow_tray));
+        if let Some(target)=target{
             wake_step(format!("切前台 {}",describe_window(target)));
-            if IsIconic(target).as_bool(){ShowWindowAsync(target,SW_RESTORE).ok().map_err(|_|{wake_step("还原最小化窗口失败");OpenError::Failed("请从任务栏打开微信".into())})?;}
-            let requested=SetForegroundWindow(target).as_bool();
-            if (requested || IsIconic(target).as_bool()) && wait_for_wechat_foreground(unread,paths,Duration::from_millis(400)){
-                wake_step("目标账号的主窗口已到前台");return Ok(());
-            }
+            let confirmed=if class_name(target)=="FocusWindow.Host"{
+                activate_embedded_host(target,unread,paths,allow_tray)
+            }else{
+                if IsIconic(target).as_bool(){ShowWindowAsync(target,SW_RESTORE).ok().map_err(|_|{wake_step("还原最小化窗口失败");OpenError::Failed("请从任务栏打开微信".into())})?;}
+                let requested=SetForegroundWindow(target).as_bool();
+                (requested || IsIconic(target).as_bool()) && wait_for_wechat_foreground(unread,paths,Duration::from_millis(400))
+            };
+            if confirmed{wake_step("目标账号的主窗口已到前台");return Ok(());}
             wake_step("未确认目标账号到达前台");
         }else{wake_step("没有该账号可见的微信主窗口");}
     }
