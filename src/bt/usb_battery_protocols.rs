@@ -58,6 +58,7 @@ fn read_battery(instance: &str, protocol: BatteryProtocol) -> Option<(u8, Option
         }
         BatteryProtocol::CompXKeyboard => compx_keyboard::read(instance),
         BatteryProtocol::VgnV98Pro => read_v98_pro(instance),
+        BatteryProtocol::BeitongKp40e => read_kp40e(instance),
         BatteryProtocol::InphicIn10 => inphic::read_in10(instance),
         BatteryProtocol::InphicOm6239 | BatteryProtocol::LogitechHidpp20 => None,
         BatteryProtocol::EndgameXm2we => xm2we::read(instance),
@@ -119,6 +120,37 @@ fn parse_v98_pro(report: &[u8], seq: [u8; 2]) -> Option<(u8, Option<bool>)> {
         return None;
     }
     Some((report[8], Some(report[9] != 0)))
+}
+
+// 北通鲲鹏 40 精英版。只向实测接收器的厂商集合发送电量查询，跳过 02 21 / 02 25 状态帧。
+// https://github.com/HeyOkay/HaloBattery/issues/945
+fn read_kp40e(instance: &str) -> Option<(u8, Option<bool>)> {
+    if !instance.starts_with(r"usb:USB\VID_20BC&PID_5195\") { return None; }
+    let mut controls = usb_hid::collections(instance).into_iter().filter(|c| {
+        (c.interface, c.usage_page, c.usage) == (Some(1), 0xff00, 3)
+    });
+    let control = controls.next()?;
+    if controls.next().is_some() || control.input_len != 64 || control.output_len != 64
+        || !control.supports_report(2, false) || !control.supports_report(2, true) {
+        return None;
+    }
+    let mut handle = control.open()?;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    if !handle.write(&[2, 0x15], deadline) { return None; }
+    while Instant::now() < deadline {
+        if let Some(reading) = parse_kp40e(&handle.read(deadline)?) {
+            return Some(reading);
+        }
+    }
+    None
+}
+
+fn parse_kp40e(frame: &[u8]) -> Option<(u8, Option<bool>)> {
+    if frame.len() != 64 || !frame.starts_with(&[2, 0x15]) || frame[2] > 100
+        || !matches!(frame[4], 0x50 | 0x51) {
+        return None;
+    }
+    Some((frame[2], Some(frame[4] == 0x51)))
 }
 
 pub(super) fn haute_4ds_present(instance: &str) -> bool {
@@ -347,6 +379,21 @@ fn read_hidpp(handle: &mut Handle, identify: bool) -> NativeRead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kp40e_skips_status_frames_and_rejects_invalid_battery_data() {
+        let mut report=[0;64];
+        report[..9].copy_from_slice(&[2,0x15,0x4c,0,0x50,1,0,0xf0,0x0f]);
+        assert_eq!(parse_kp40e(&report),Some((76,Some(false))));
+        report[4]=0x51;
+        assert_eq!(parse_kp40e(&report),Some((76,Some(true))));
+        assert_eq!(parse_kp40e(&report[..63]),None);
+        for (index,value) in [(0,1),(1,0x21),(1,0x25),(2,101),(4,0)] {
+            let mut invalid=report;
+            invalid[index]=value;
+            assert_eq!(parse_kp40e(&invalid),None);
+        }
+    }
 
     #[test]
     fn v98_pro_accepts_only_matching_battery_replies() {

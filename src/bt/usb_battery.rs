@@ -13,6 +13,8 @@ use std::{
 
 const MAX_READS: usize = 4;
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
+// CompX 的 0x4A 会重置键盘的休眠计时。即使鼠标一直在动，也留足两分钟休眠的余量。
+const COMPX_KEYBOARD_INTERVAL: Duration = Duration::from_secs(150);
 const RETRY_INTERVAL: Duration = Duration::from_secs(20);
 
 type Read = fn(&str, BatteryProtocol, bool) -> usb_battery_protocols::NativeRead;
@@ -63,7 +65,7 @@ fn native_icon_kind(protocol: BatteryProtocol, id: &str) -> Option<DeviceKind> {
     use BatteryProtocol::*;
     match protocol {
         CompXKeyboard | VgnV98Pro => Some(DeviceKind::Keyboard),
-        Haute4ds => Some(DeviceKind::Gamepad),
+        Haute4ds | BeitongKp40e => Some(DeviceKind::Gamepad),
         InphicIn10 | InphicOm6239 | EndgameXm2we | MouseFeature83 | Vaxee4k | MchoseM7Ultra | MchoseA5ProMax
         | AlienwareAw610m => {
             Some(DeviceKind::Mouse)
@@ -110,6 +112,14 @@ impl Target {
             });
     }
 
+    fn defer_idle_keyboard(&mut self, now: Instant, idle_seconds: fn() -> f64) -> bool {
+        if self.protocol != BatteryProtocol::CompXKeyboard || self.match_started.is_some() || idle_seconds() < 30.0 {
+            return false;
+        }
+        self.next_read = now + RETRY_INTERVAL;
+        true
+    }
+
     fn collect(&mut self, now: Instant) {
         let Some(task) = &self.task else { return };
         let result = match task.try_recv() {
@@ -123,7 +133,11 @@ impl Target {
         });
         if fresh {
             self.match_started = None;
-            self.next_read = now + POLL_INTERVAL;
+            self.next_read = now + if self.protocol == BatteryProtocol::CompXKeyboard {
+                COMPX_KEYBOARD_INTERVAL
+            } else {
+                POLL_INTERVAL
+            };
         } else {
             self.retry(now);
         }
@@ -170,6 +184,8 @@ impl Poller {
             let protocol = if hardware == "VID_054C&PID_0CE6" {
                 // 枚举已校验过该物理实例是 Haute 4DS，原装有线手柄不会进入此处。
                 Some(BatteryProtocol::Haute4ds)
+            } else if hardware == "VID_20BC&PID_5195" {
+                Some(BatteryProtocol::BeitongKp40e)
             } else if hardware == "VID_320F&PID_5088" && device.name == super::receivers::V98_PRO_RECEIVER {
                 Some(BatteryProtocol::VgnV98Pro)
             } else {
@@ -244,6 +260,9 @@ impl Poller {
                     .receiver_icon_kind
                     .or_else(|| native_icon_kind(target.protocol, &device.id));
                 if target.task.is_none() && now >= target.next_read && !blocked(&device.id) {
+                    if target.defer_idle_keyboard(now, crate::system::idle_seconds) {
+                        continue;
+                    }
                     let Some(slot) = ReadSlot::acquire(&device.id) else {
                         continue;
                     };
@@ -405,6 +424,42 @@ mod tests {
     }
 
     #[test]
+    fn compx_keyboard_poll_leaves_room_for_sleep_even_with_mouse_activity() {
+        let now = Instant::now();
+        let mut target = Target::new(BatteryProtocol::CompXKeyboard, now);
+        let (tx, rx) = mpsc::channel();
+        target.task = Some(rx);
+        tx.send(TargetUpdate {
+            reading: Some(BatteryReading::new(68, BatterySource::UsbReceiver, now, Some(false))),
+            ..Default::default()
+        }).unwrap();
+        target.collect(now);
+        assert!(target.next_read > now + Duration::from_secs(130));
+        assert!(target.next_read < now + FRESH_FOR);
+        let due = target.next_read;
+        assert!(target.defer_idle_keyboard(due, || 30.0));
+        assert_eq!(target.next_read, due + RETRY_INTERVAL);
+        assert!(!target.defer_idle_keyboard(target.next_read, || 0.5));
+        target.match_started = Some(due);
+        assert!(!target.defer_idle_keyboard(due, || 45.0));
+        assert!(!Target::new(BatteryProtocol::CompX, now).defer_idle_keyboard(due, || 60.0));
+        assert_eq!(target.reading.unwrap().observed, now);
+    }
+
+    #[test]
+    fn kp40e_only_routes_the_confirmed_receiver_to_native_battery() {
+        let devices = ["5195", "5194", "5195&MI_01"].map(|pid| Device {
+            id: format!(r"usb:USB\VID_20BC&PID_{pid}\TEST"), ..Default::default()
+        });
+        let mut poller = Poller::new();
+        poller.sync(&devices, None, Instant::now(), true);
+        assert_eq!(poller.target_ids().collect::<Vec<_>>(), [devices[0].id.as_str()]);
+        let protocol = poller.protocol(&devices[0].id).unwrap();
+        assert_eq!(native_icon_kind(protocol, &devices[0].id), Some(DeviceKind::Gamepad));
+        assert!(builtin_receivers().receiver_name("VID_20BC&PID_5195").is_some());
+    }
+
+    #[test]
     fn smart_match_retries_every_native_protocol_until_a_fresh_level() {
         use BatteryProtocol::*;
         let start = Instant::now();
@@ -414,7 +469,7 @@ mod tests {
         for protocol in [CompX, CompXKeyboard, VgnV98Pro, InphicIn10, InphicOm6239,
             LogitechHidpp20, EndgameXm2we, HyperXCloudIiCore, HyperXCloudIiiS,
             HyperXCloudAlpha2, SteelSeriesNova7, SteelSeriesNovaElite, MouseFeature83,
-            Vaxee4k, MchoseM7Ultra, MchoseA5ProMax, Haute4ds, AlienwareAw610m] {
+            Vaxee4k, MchoseM7Ultra, MchoseA5ProMax, Haute4ds, BeitongKp40e, AlienwareAw610m] {
             poller.targets.insert(format!("{protocol:?}"), Target::new(protocol, start));
         }
         let complete = |target: &mut Target, now, reading| {
@@ -432,7 +487,8 @@ mod tests {
             assert!(target.next_read < end);
             let fresh = BatteryReading::new(0, BatterySource::UsbReceiver, retry, None);
             complete(target, retry, Some(fresh));
-            assert_eq!(target.next_read, retry + POLL_INTERVAL);
+            let interval = if target.protocol == CompXKeyboard { COMPX_KEYBOARD_INTERVAL } else { POLL_INTERVAL };
+            assert_eq!(target.next_read, retry + interval);
         }
         poller.refresh(retry);
         poller.invalidate("CompXKeyboard");

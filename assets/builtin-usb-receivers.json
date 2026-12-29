@@ -133,6 +133,7 @@
   { "vid": "1532", "pid": "057A", "name": "雷蛇 BlackShark V3 2.4G 接收器" },
   { "vid": "374A", "pid": "A329", "name": "瓦尔基里 VK M5 PRO 2.4G 接收器" },
   { "vid": "3537", "pid": "1098", "name": "盖世小鸡 启明星2 2.4G 接收器" },
+  { "vid": "20BC", "pid": "5195", "name": "北通鲲鹏 40 精英版 2.4G 手柄接收器" },
   { "vid": "1D57", "pid": "FA60", "name": "1D57:FA60 2.4G 鼠标接收器", "battery_protocol": "inphic-in10" },
   { "vid": "3837", "pid": "600A", "name": "迈从 V9 Turbo+ 2.4G 耳机" },
   { "vid": "388D", "pid": "0001", "name": "洛斐小顺 Flow 2 2.4G 接收器" },
