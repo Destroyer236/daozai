@@ -637,6 +637,35 @@ fn kugou_track_change_rejects_the_previous_timeline_and_accepts_a_new_position()
     assert!(clock.begin("第二首","歌手",Some(20),Some(1.0),220.0,now));
 }
 
+#[cfg(any(windows,test))]
+pub(crate) fn timeline_duration(source:&str,ticks:i64,raw:Option<f64>)->f64 {
+    const SECOND:i64=10_000_000;
+    const WRAP:i64=1<<32;
+    let reported=ticks as f64/SECOND as f64;
+    if !is_qqmusic(source) {return reported;}
+    // #662：QQ 音乐把整秒曲长转成 100ns 后只保留了低 32 位。
+    // 仅在补回一次回绕恰好得到整秒时还原，普通毫秒时长保持原值。
+    let duration=if (1..WRAP).contains(&ticks) && (ticks+WRAP)%SECOND==0 {
+        ((ticks+WRAP)/SECOND) as f64
+    }else{reported};
+    // 只相信播放器原始位置，事件时间外推和曲尾舍入不应导致重新取词。
+    if raw.is_some_and(|p|p>duration+1.0) {0.0}else{duration}
+}
+
+#[test]
+fn qq_wrapped_end_time_recovers_long_track_without_changing_other_sessions(){
+    let end=1_835_032_704;
+    for source in ["QQMusic.exe","Tencent.QQMusic"] {
+        assert_eq!(timeline_duration(source,end,Some(1.0)),613.0);
+        assert_eq!(timeline_duration(source,end,Some(227.0)),613.0);
+        assert_eq!(timeline_duration(source,1_835_000_000,Some(183.8)),183.5);
+        assert_eq!(timeline_duration(source,1_835_000_000,Some(227.0)),0.0);
+        assert_eq!(timeline_duration(source,6_130_000_000,Some(227.0)),613.0);
+        assert_eq!(timeline_duration(source,0,Some(0.0)),0.0);
+    }
+    assert_eq!(timeline_duration("Other.exe",end,Some(227.0)),183.5032704);
+}
+
 #[cfg(windows)]
 fn read_session(session:&windows::Media::Control::GlobalSystemMediaTransportControlsSession,artwork:&mut ArtworkCache)->Option<SystemSample>{
     let source=media_text(session.SourceAppUserModelId())?;
@@ -680,7 +709,7 @@ fn read_session(session:&windows::Media::Control::GlobalSystemMediaTransportCont
             }
         }
         if let Ok(e) = tl.EndTime() {
-            duration = e.Duration as f64 / 10_000_000.0;
+            duration = timeline_duration(&source,e.Duration,raw_position);
         }
     }
     let mut has_position=position>0.0 || duration>0.0 || event_time_ms.is_some();
@@ -839,7 +868,8 @@ pub fn seek(seconds:f64,source:&str)->bool {
     let native=is_qqmusic(source);
     let timeline=||->Option<(f64,f64)>{
         let tl=session.as_ref()?.GetTimelineProperties().ok()?;
-        Some((tl.Position().ok()?.Duration as f64/10_000_000.0,tl.EndTime().ok()?.Duration as f64/10_000_000.0))
+        let pos=tl.Position().ok()?.Duration as f64/10_000_000.0;
+        Some((pos,timeline_duration(source,tl.EndTime().ok()?.Duration,Some(pos))))
     };
     let duration=timeline().map(|(_,duration)|duration).unwrap_or(0.0);
     let target=if duration>0.0{seconds.min(duration)}else{seconds};

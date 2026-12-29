@@ -1024,6 +1024,18 @@ mod tests {
     }
 
     #[test]
+    fn qq_long_track_uses_the_recovered_duration_to_match_the_right_version() {
+        let track="Example (10 Minute Version|Explicit)";
+        let candidates=serde_json::json!([
+            {"songmid":"short","songname":track,"singer":[{"name":"Artist"}],"interval":184},
+            {"songmid":"long","songname":track,"singer":[{"name":"Artist"}],"interval":613},
+            {"songmid":"other","songname":track,"singer":[{"name":"Other"}],"interval":613}
+        ]);
+        let duration=crate::smtc::timeline_duration("QQMusic.exe",1_835_032_704,Some(1.0));
+        assert_eq!(qq_candidates(candidates.as_array().unwrap(),track,"Artist",duration),["long"]);
+    }
+
+    #[test]
     fn qq_matching_rejects_wrong_artist_version_duration_and_invalid_id() {
         let items=serde_json::json!([
             {"songmid":"wrongartist","songname":"Track","singer":[{"name":"Cover"}],"interval":215},
