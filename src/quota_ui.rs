@@ -1521,7 +1521,7 @@ mod tests {
                 remaining_pct: None, remaining_amount: amount, disabled });
         }
         snapshot.antigravity.as_mut().unwrap().groups = vec![UsageGroup { id: None, name: None, windows }];
-        assert_eq!(snapshot.rings().iter().map(|row|row.label.as_str()).collect::<Vec<_>>(),["Argon · 每周","Gemini · 每周"]);
+        assert_eq!(snapshot.rings().iter().map(|row|row.label.as_str()).collect::<Vec<_>>(),["Gemini · 5 小时","Gemini · 每周"]);
         let details=snapshot_details(&snapshot);
         for row in ["Gemini · 5 小时：剩余 76%","Gemini · 每周：剩余 <1%","Argon · 每周：剩余 0%",
             "Claude / GPT · 5 小时：已停用","Claude / GPT · 每周：不可用","其他额度：剩余 42.5","AI 积分：12.5","重置时间未知"]{

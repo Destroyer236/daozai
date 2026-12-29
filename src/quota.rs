@@ -413,7 +413,14 @@ impl Account {
 impl Snapshot {
     pub(crate) fn antigravity_windows(&self) -> Vec<&Window> {
         let mut all: Vec<_> = self.windows.iter().chain(&self.extra).collect();
-        all.sort_by(|a,b| a.remaining.total_cmp(&b.remaining)
+        // 常驻双环优先保留 Gemini 的两个周期，其他额度仍按紧迫程度排列。
+        let priority=|w:&Window|match (w.label.starts_with("Gemini "),w.seconds) {
+            (true,Some(18000))=>0,
+            (true,Some(604800))=>1,
+            _=>2,
+        };
+        all.sort_by(|a,b| priority(a).cmp(&priority(b))
+            .then_with(|| a.remaining.total_cmp(&b.remaining))
             .then_with(|| a.seconds.unwrap_or(i64::MAX).cmp(&b.seconds.unwrap_or(i64::MAX))));
         all
     }
@@ -933,6 +940,20 @@ fn fetch_subscription_at(agent:&ureq::Agent,account:&Account,url:&str)->Result<S
         assert!(parse(Provider::Kimi,&json!({})).unwrap_err().contains("已登录"));
     }
     #[test] fn claude_null_window_and_kimi_string_numbers(){let c=parse(Provider::Claude,&json!({"five_hour":null,"seven_day":{"utilization":60,"resets_at":"2030-01-01T12:00:00Z"}})).unwrap();assert_eq!(c.rings().len(),1);assert!(c.windows[0].reset.is_some());let k=parse(Provider::Kimi,&json!({"usage":{"limit":"100","remaining":"70"},"limits":[{"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},"detail":{"limit":"20","used":"5"}}]})).unwrap();assert_eq!(k.rings().len(),2);assert_eq!(k.rings()[0].remaining,75.0);}
+    #[test]
+    fn antigravity_rings_prefer_gemini_but_keep_other_pools_available() {
+        let window=|label:&str,seconds,remaining|Window{label:label.into(),seconds:Some(seconds),remaining,reset:None,amount:None};
+        let mut snapshot=Snapshot{
+            windows:vec![window("Claude/GPT 本周",604800,5.0),window("Claude/GPT 5 小时",18000,8.0)],
+            extra:vec![window("Gemini 本周",604800,60.0),window("Gemini 5 小时",18000,95.0)],
+            antigravity:Some(antigravity::Details::default()),..Default::default()
+        };
+        let ring_values=|s:&Snapshot|s.rings().iter().map(|w|w.remaining).collect::<Vec<_>>();
+        assert_eq!(ring_values(&snapshot),[95.0,60.0]);
+        assert_eq!(snapshot.antigravity_windows().len(),4);
+        snapshot.extra.clear();
+        assert_eq!(ring_values(&snapshot),[5.0,8.0]);
+    }
     #[test]
     fn relay_icon_preferences_are_per_account_and_compatible_with_old_config() {
         let legacy=json!({"accounts":[
