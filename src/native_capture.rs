@@ -43,6 +43,8 @@ pub(super) struct Exclusion {
     clear_pending: bool,
     error: Option<String>,
     checked_at: Option<Instant>,
+    #[cfg(feature = "sdk-material")]
+    backdrop_dirty: bool,
 }
 
 fn affinity(target: Target) -> windows::core::Result<u32> {
@@ -113,6 +115,9 @@ impl Exclusion {
                     self.rollback(error, targets.into_iter().flatten(), apply_system);
                     return;
                 }
+                // 原生窗口先于材质更新，保留修复信号，让材质丢弃旧的抓屏帧。
+                #[cfg(feature = "sdk-material")]
+                { self.backdrop_dirty = true; }
             }
         }
     }
@@ -146,11 +151,11 @@ impl Exclusion {
         if let Some(error) = self.take_error() {
             return Err(error);
         }
+        let mut repaired = std::mem::take(&mut self.backdrop_dirty);
         if !self.active {
             self.set_with(true, targets, system_supported, apply);
             return self.take_error().map_or(Ok(true), Err);
         }
-        let mut repaired = false;
         for target in targets.into_iter().flatten() {
             let result = is_applied(target).and_then(|applied| {
                 if !applied {
@@ -339,6 +344,11 @@ mod tests {
             state.recheck(start + Duration::from_secs(3), targets);
             assert_eq!(affinity(layer).unwrap(), WDA_EXCLUDEFROMCAPTURE.0);
             assert!(!IsWindowVisible(hwnd).as_bool());
+            #[cfg(feature = "sdk-material")]
+            {
+                assert_eq!(state.ensure(targets), Ok(true), "材质需要丢弃修复前的背景帧");
+                assert_eq!(state.ensure(targets), Ok(false), "窗口标记稳定后无需重复清空背景");
+            }
             state.set(false, targets);
             state.recheck(start + Duration::from_secs(6), targets);
             assert_eq!(affinity(layer).unwrap(), WDA_NONE.0);
