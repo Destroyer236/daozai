@@ -225,6 +225,7 @@ fn build_fonts_in(dirs: &[PathBuf]) -> FontDefinitions {
     // 藏文：前面几种字体都没有藏文字形（#200）。微软喜马拉雅体的下加字、元音符号本身不占宽度、叠在前一个字上，
     // 不做复杂排版也能拼出常见的叠字；它的字形偏小，放大到与中文大致等高。只有一档字重，三档共用。
     let tibetan = &[("himalaya.ttf", 0), ("NotoSerifTibetan-Regular.ttf", 0), ("NotoSansTibetan-Regular.ttf", 0)];
+    let thai = &[("LeelawUI.ttf", 0), ("tahoma.ttf", 0), ("NotoSansThai-Regular.ttf", 0)];
 
     let mut fonts = FontDefinitions::default();
     let mut cache: Vec<(PathBuf, u32, String)> = Vec::new();
@@ -270,6 +271,9 @@ fn build_fonts_in(dirs: &[PathBuf]) -> FontDefinitions {
             if let Some(data) = fonts.font_data.get_mut(&k) {
                 if data.tweak.scale == 1.0 { Arc::make_mut(data).tweak.scale = TIBETAN_SCALE; }
             }
+            list.push(k);
+        }
+        if let Some(k) = add(&mut fonts, thai, "thai".into(), "ไทยน้ำ") {
             list.push(k);
         }
         list.extend(builtin.iter().cloned());
@@ -323,6 +327,21 @@ mod tests {
                 let font=super::font(14.0,weight);
                 for ch in "눈, 코, 입 향기로운 숨을 담은 너의 코 사랑해 眼鼻嘴 TAEYANG ㄱㄴㅏ".chars().filter(|c|!c.is_whitespace()){
                     assert!(ctx.fonts(|f|f.has_glyph(&font,ch)),"缺少字形：{ch}，字体：{font:?}");
+                }
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn thai_titles_and_lyrics_have_glyphs_in_all_weights() {
+        let ctx = eframe::egui::Context::default();
+        super::load_fonts(&ctx);
+        let _ = ctx.run(Default::default(), |ctx| {
+            for weight in [super::W::Regular, super::W::Semibold, super::W::Bold] {
+                let font = super::font(14.0, weight);
+                for ch in "ภาษาไทยน้ำขึ้นอยู่ที่นี่๑๒๓".chars() {
+                    assert!(ctx.fonts(|f| f.has_glyph(&font, ch)), "{font:?} 缺少 {ch}");
                 }
             }
         });
