@@ -202,7 +202,7 @@ impl Picker {
             if is_music {
                 crate::extras::settings_hint(ui,crate::tr!("选择正在运行的播放器，或点「浏览本机」选择 .exe 主程序或无参数快捷方式（.lnk）。岛仔会自动读取名称和图标，无需选择图片。","Choose a running player, its .exe or a shortcut (.lnk) without arguments. The name and icon are read automatically."));
             } else {
-                ui.label(egui::RichText::new(crate::tr!("选择正在运行的应用，添加后自动记住。", "Choose a running app to remember it.")).size(12.0).weak());
+                ui.label(egui::RichText::new(crate::tr!("选择正在运行的应用，或浏览本机选择程序和无参数快捷方式。", "Choose a running app, a local .exe or a shortcut without arguments.")).size(12.0).weak());
             }
             ui.add_space(12.0);
             ui.add(egui::TextEdit::singleline(&mut self.query).hint_text(crate::tr!("搜索应用或窗口标题", "Search apps or window titles")).desired_width(f32::INFINITY));
@@ -211,9 +211,9 @@ impl Picker {
             if self.rx.is_some(){ui.horizontal(|ui|{ui.spinner();ui.label(crate::tr!("正在读取应用…", "Loading apps…"));});}
             let query=self.query.trim().to_lowercase();
             let entries:Vec<_>=self.entries.iter().filter(|a|a.name.to_lowercase().contains(&query)||a.title.to_lowercase().contains(&query)).cloned().collect();
-            let reserve=if is_music {295.0+if self.error.is_empty(){0.0}else{35.0}}else{250.0};
+            let reserve=(if is_music {295.0}else{250.0})+if self.error.is_empty(){0.0}else{35.0};
             egui::ScrollArea::vertical().id_salt(if is_music{"music-apps"}else{"avoidance-apps"}).max_height((ctx.screen_rect().height()-reserve).clamp(85.0,285.0)).show(ui,|ui|{
-                if entries.is_empty() && self.rx.is_none(){ui.label(crate::tr!("未找到匹配的应用，请先打开应用后刷新。", "No matches. Open the app, then refresh."));}
+                if entries.is_empty() && self.rx.is_none(){ui.label(crate::tr!("没有匹配的应用，可浏览本机选择。", "No matches. Browse for an app on this PC."));}
                 for app in &entries {
                     let reason=reason(app,settings);
                     let (rect,response)=ui.allocate_exact_size(egui::vec2(ui.available_width(),58.0),egui::Sense::click());
@@ -233,11 +233,7 @@ impl Picker {
             });
             ui.add_space(10.0);
             ui.horizontal(|ui|{
-                if is_music {
-                    if ui.add_enabled(self.rx.is_none(),egui::Button::new(crate::tr!("浏览本机…", "Browse…"))).clicked(){browse=true;}
-                } else {
-                    ui.label(egui::RichText::new(crate::tr!("没有找到？先打开应用，再", "Missing an app? Open it, then")).size(11.5).weak());
-                }
+                if ui.add_enabled(self.rx.is_none(),egui::Button::new(crate::tr!("浏览本机…", "Browse…"))).clicked(){browse=true;}
                 if ui.add_enabled(self.rx.is_none(),egui::Button::new(crate::tr!("刷新列表", "Refresh"))).clicked(){self.refresh(ctx);}
             });
             ui.add_space(12.0);
@@ -275,21 +271,22 @@ impl Picker {
                 if ui.add_sized([72.0,30.0],egui::Button::new(crate::tr!("取消", "Cancel"))).clicked(){if self.confirm_all{self.confirm_all=false;}else{close=true;}}
             });
         });
-        if let Some(launcher)=music {
-            if browse {
-                match crate::music_launcher::browse(){
-                    Ok(Some(app))=>{
-                        self.query=app.name.clone();
-                        self.selected=Some(app.path.clone());
-                        self.error=launcher.reason(settings,&app.path).unwrap_or_default().into();
-                        self.entries.retain(|old|!same_app(&old.path,&app.path));
-                        self.entries.insert(0,app);
-                        ctx.request_repaint();
-                    }
-                    Ok(None)=>{}
-                    Err(error)=>{self.error=error.into();self.selected=None;}
+        if browse {
+            self.confirm_all=false;
+            match crate::music_launcher::browse(){
+                Ok(Some(app))=>{
+                    self.query=app.name.clone();
+                    self.selected=Some(app.path.clone());
+                    self.error=reason(&app,settings).unwrap_or_default().into();
+                    self.entries.retain(|old|!same_app(&old.path,&app.path));
+                    self.entries.insert(0,app);
+                    ctx.request_repaint();
                 }
+                Ok(None)=>{}
+                Err(error)=>{self.error=error.into();self.selected=None;}
             }
+        }
+        if let Some(launcher)=music {
             if let Some(app)=chosen {
                 match launcher.add(settings,app) {
                     Ok(())=>close=true,

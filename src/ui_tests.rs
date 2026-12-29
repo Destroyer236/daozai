@@ -11656,6 +11656,7 @@ fn avoidance_picker_add_remove_and_save() {
     let mut out=draw(&mut h,vec![]);raster.update_textures(&out.textures_delta);
     for _ in 0..40 {std::thread::sleep(std::time::Duration::from_millis(10));out=draw(&mut h,vec![]);raster.update_textures(&out.textures_delta);}
     assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="浏览器规则已覆盖")));
+    assert!(point(&out,"浏览本机…").y < 560.0, "未运行的应用也能从本机添加");
     if let Some(dest)=std::env::var_os("DAOZAI_AVOID_PREVIEW_DIR") {
         std::fs::create_dir_all(&dest).unwrap();raster.buf.fill([0.0,0.0,0.0,1.0]);
         raster.draw(&h.ctx.tessellate(out.shapes.clone(),out.pixels_per_point),out.pixels_per_point);

@@ -127,15 +127,16 @@ pub(crate) fn saved_apps(json:&str)->Vec<(String,String)> {
 fn from_file(path:PathBuf)->Result<Candidate,&'static str>{
     let shortcut=path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("lnk"));
     let target=if shortcut {
-        crate::system::shortcut_target(&path).map_err(|_|crate::tr!("请选择指向播放器的无参数快捷方式，或直接选择 .exe 程序。","Choose a shortcut without launch arguments or select the .exe directly."))?
+        crate::system::shortcut_target(&path).map_err(|_|crate::tr!("请选择无参数快捷方式，或直接选择 .exe 程序。","Choose a shortcut without launch arguments or select the .exe directly."))?
     }else{path.clone()};
     if !executable(&target) || !target.is_file(){
-        return Err(crate::tr!("请选择本机播放器的 .exe 程序或桌面快捷方式（.lnk）。","Select a local .exe or its desktop shortcut (.lnk)."));
+        return Err(crate::tr!("请选择本机 .exe 程序或桌面快捷方式（.lnk）。","Select a local .exe or its desktop shortcut (.lnk)."));
     }
+    let browser=target.file_name().and_then(|s|s.to_str()).is_some_and(crate::system::is_browser_process);
     let target=target.to_string_lossy().into_owned();
     let name=if shortcut {None}else{crate::system::executable_description(&target)}
         .unwrap_or_else(||path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
-    Ok(Candidate{path:target.clone(),title:target,name,browser:false})
+    Ok(Candidate{path:target.clone(),title:target,name,browser})
 }
 
 pub(crate) fn browse()->Result<Option<Candidate>,&'static str>{
@@ -344,6 +345,19 @@ fn music_launcher_matches_only_player_ids_and_main_executables() {
     for id in [r"C:\CloudMusic\UnInstall.exe","QQMusicUpdater.exe","Spotify.exe.lnk","fake.kugou"] {
         assert_eq!(player_index(id),None);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn browsed_apps_respect_the_browser_avoidance_rule(){
+    let dir=std::env::temp_dir().join(format!("daozai-browser-choice-{}",std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path=dir.join("Chrome.EXE");
+    std::fs::write(&path,b"test").unwrap();
+    let app=from_file(path.clone()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert!(app.browser);
 }
 
 #[cfg(windows)]
