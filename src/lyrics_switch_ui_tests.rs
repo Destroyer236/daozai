@@ -389,6 +389,12 @@ fn composable_lyrics_style_draws_timed_segments_and_independent_static_surface()
     h.frame(vec![]);
     assert!(colors(&h).iter().any(|c|c.b()>0xE0 && c.r()<0x80),"completed measured segment");
     assert!(colors(&h).contains(&Color32::from_rgb(0xD1,0xD5,0xDB)),"unstarted measured segment");
+    h.app.ly.lyrics.as_mut().unwrap().lines[0].spans.clear();
+    h.frame(vec![]);
+    let line_colors=colors(&h);
+    assert!(line_colors.iter().any(|c|c.b()>0xE0 && c.r()<0x80),"普通逐行歌词应显示当前句的渐变色");
+    assert!(!line_colors.contains(&Color32::from_rgb(0xD1,0xD5,0xDB)));
+    assert!(h.app.ly.lyrics.as_ref().unwrap().lines[0].spans.is_empty());
     h.app.settings.island_lyric_style=false;
     h.frame(vec![]);
     assert!(!colors(&h).iter().any(|c|c.b()>0xE0 && c.r()<0x80));
