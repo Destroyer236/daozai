@@ -990,3 +990,25 @@ fn draw_message(c: &Card, name: &str, hint: Option<&str>, color: Color32) {
         );
     }
 }
+
+#[cfg(all(windows, feature = "sdk-js"))]
+pub(crate) fn recover(c: &Card, id: &str, retry: Option<u64>, settings: bool, blocked: bool) -> (bool, bool) {
+    let button = |x: f32, key: &str, label: &str, enabled: bool| {
+        let width = 136.0;
+        let clicked = c.live && !blocked && enabled && c.hit(x, 140.0, width, 28.0, ("plugin-recovery", id, key)).clicked();
+        c.fill(x, 140.0, width, 28.0, 8.0, theme::CARD);
+        c.centered_text(x + width / 2.0, 154.0, label, size::BODY, W::Semibold,
+            if enabled { theme::WHITE } else { theme::DIM }, H::Center);
+        clicked
+    };
+    let center = LEFT + WIDTH / 2.0;
+    let both = retry.is_some() && settings;
+    let again = retry.is_some_and(|wait| {
+        let label = if wait == 0 { crate::tr!("重新尝试", "Retry").to_owned() }
+            else { crate::tr!("{} 秒后重试", "Retry in {}s"; wait) };
+        button(center - if both { 141.0 } else { 68.0 }, "retry", &label, wait == 0)
+    });
+    let connect = settings && button(center + if both { 5.0 } else { -68.0 }, "settings",
+        crate::tr!("连接设置", "Connection"), true);
+    (again, connect)
+}

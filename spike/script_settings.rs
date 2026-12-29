@@ -60,7 +60,7 @@ pub(super) fn valid_field(field: &Field, value: &str) -> bool {
     }
     match field.kind.as_str() {
         "text" => {
-            !value.trim().is_empty()
+            (!value.trim().is_empty() || (field.default.is_empty() && value.is_empty()))
                 && value.chars().count() <= 80
                 && (field.multiline != Some(true)
                     || value.chars().all(|ch| ch == '\n' || !ch.is_control()))

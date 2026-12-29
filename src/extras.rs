@@ -3247,6 +3247,7 @@ impl App {
             SettingsNavigation::Tab(tab) => self.select_settings_tab(tab),
             SettingsNavigation::Plugin(id) => self.open_plugin_settings(&id),
             SettingsNavigation::OpenStatus(id) => self.show_status_page(&id),
+            SettingsNavigation::Mail => self.open_mail_plugin(),
         }
     }
 
@@ -4104,7 +4105,10 @@ impl App {
                             }
                             #[cfg(all(windows,feature="sdk-js",feature="sdk-material"))]
                             {
-                                let active=self.material_active_id.as_deref().filter(|_| self.material_capture_forced);
+                                let active=self.material_active_id.as_deref();
+                                if skin.is_lens() && self.plugins.previewing_material() {
+                                    settings_hint(ui,crate::tr!("当前皮肤自带材质。请在上方切换到普通皮肤再预览。", "Switch to a skin without a built-in material to preview."));
+                                }
                                 if self.plugins.material_settings(ui,active,self.settings.render_compat) {
                                     self.settings.render_compat=true;
                                     self.settings.render_compat_reason.clear();
@@ -4850,6 +4854,17 @@ impl App {
                 self.music_picker.dialog_for(ctx,&mut self.settings,Some(&mut self.music_launcher));
             } else { self.music_picker.open=false; }
             self.avoidance.dialog(ctx,&mut self.settings);
+            #[cfg(all(windows,feature="sdk-js"))]
+            if self.plugins.appearance_trial_pending() {
+                let timing=self.ly.lyrics.as_ref().filter(|l| l.synced && !self.music_lyrics_limited()
+                    && crate::app::lyric_key_matches(&self.ly.key,&self.media))
+                    .map(|l|l.lines.iter().any(|line|!line.spans.is_empty()));
+                let player_lyrics=self.settings.lyrics_enabled;
+                if let Some(music)=self.plugins.draw_appearance_trial(ctx,&mut self.settings,timing) {
+                    self.select_settings_tab(if music {1} else {SETTINGS_TAB_APPEARANCE});
+                }
+                if self.settings.lyrics_enabled!=player_lyrics { self.show_lyrics=self.settings.lyrics_enabled; }
+            }
             if self.sync_settings_snapshot(){self.settings.save();}
             ctx.set_style(original_style);
         });

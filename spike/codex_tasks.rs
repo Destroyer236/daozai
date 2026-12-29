@@ -62,6 +62,10 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub(super) fn connected(&self) -> bool {
+        self.connected
+    }
+
     fn task_url(&self, id: &str, now: i64) -> Option<String> {
         let task = self.tasks.iter().find(|task| task.id == id)?;
         if !fresh(task.updated_at, now) || !valid_thread(&task.thread) {

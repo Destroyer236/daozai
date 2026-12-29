@@ -3065,7 +3065,9 @@ fn launch_app_drop_keeps_the_open_plugin_page_and_updates_its_app_list() {
     h.app.plugins.install(&manifest).unwrap();
     h.app.plugins.enable(id, true).unwrap();
     h.app.settings.pet = false;
+    h.app.settings_open=true;
     h.app.show_status_page(id);
+    assert!(!h.app.settings_open,"打开状态页后收起设置窗口");
     h.hover(Pos2::new(WIN_W / 2.0, 48.0), 1.0);
     assert!(h.app.open && h.app.is_plugin_status_page());
     assert!(h.ctx.read_response(egui::Id::new(("card", true, "hold-open"))).is_some());
@@ -13848,6 +13850,19 @@ fn mail_view_groups_accounts_and_scopes_bulk_operations() {
     h.hover(H::local(289.0,80.0),0.1);
     assert!(h.app.mail.manage.view_account.is_none());
     assert!(text(&h,"第二账号同 UID"));
+}
+
+#[cfg(feature="sdk-js")]
+#[test]
+fn first_use_mail_view_opens_connected_inbox_or_add_account() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=managed_mail_fixture();
+    h.app.open_settings();
+    h.app.open_mail_plugin();
+    assert!(!h.app.settings_open && h.app.open);
+    h.app.mail.accounts.clear();
+    h.app.open_mail_plugin();
+    assert!(h.app.settings_open && h.app.mail.form.open);
 }
 
 #[test]

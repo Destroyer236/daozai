@@ -30,6 +30,7 @@ enum Notice {
 pub(super) enum Action {
     Create,
     Validate,
+    CheckFirstUse,
 }
 
 fn template_id_error(id: &str) -> Option<&'static str> {
@@ -85,6 +86,11 @@ impl AuthorTools {
                 .clicked()
             {
                 action = Some(Action::Validate);
+            }
+            if ui.button(crate::tr!("首次使用自检","Check first use"))
+                .on_hover_text(crate::tr!("模拟初次安装、断开连接和撤销权限，并试跑项目里的 fixtures/first-use.json。只选择可信的源码。","Check first use, disconnect and revocation, including fixtures/first-use.json if present. Choose trusted projects only."))
+                .clicked(){
+                action=Some(Action::CheckFirstUse);
             }
             if ui.link("投稿指南").clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(GUIDE));
@@ -180,11 +186,12 @@ impl AuthorTools {
                     Err(error) => self.notice = Some(Notice::Error(error.to_string())),
                 }
             }
-            Action::Validate => {
+            Action::Validate | Action::CheckFirstUse => {
                 match crate::system::pick_files_for("选择要校验的 plugin.json", false) {
                     Ok(files) => {
                         if let Some(path) = files.first() {
-                            self.notice = Some(match market::validate_project(path) {
+                            let result=if matches!(action,Action::CheckFirstUse){market::first_use_report(path,None)}else{market::validate_project(path)};
+                            self.notice = Some(match result {
                                 Ok(message) => Notice::Valid(message),
                                 Err(error) => Notice::Error(format!("校验失败：{error}")),
                             });

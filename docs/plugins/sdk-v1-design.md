@@ -57,6 +57,60 @@ action 接收按钮 ID 和表单值，event 接收事件名和事件数据。两
 
 ## 3. 用户去哪里用，去哪里调
 
+### 安装后直接使用（Windows 首用测试版）
+
+用户点集市主按钮后，岛仔根据实际清单决定下一步。无外部依赖的插件直接启用，独立页随即展开。外观可先预览。用户取消授权后保留安装记录，点插件主按钮可以继续。通过开发者工具导入的本地包仍需手动启用。
+
+集市把插件标成「即装即用」「确认偏好」「需要连接」「高级插件」。分类与 ZIP 摘要对应。作者无需自行填写标签，也不能用标签跳过授权。一个来源既能读取又能执行本机操作时，连接窗口会分别说明读取范围和动作路径。
+
+状态页已有可用内容时，可在画布放一个 `hit: {action: "daozai-connect"}` 按钮，用户点一下就能查看本插件的连接权限。`daozai-settings` 打开自己的设置。两个保留动作也可放在普通按钮上，需要声明 `action` 和对应的连接或设置能力。只能由用户点击，宿主不转发给 `action(input)`，不会自动同意、联网或提交表单。可选题库可以先打开本地样例，把「连接题库」放在卡片右上角。
+
+**只问用户自己才能决定的事。** 若插件已有可用默认值，省略 `setup`。要让用户选择作息，可在声明 `settings` 能力的脚本清单中加入以下片段。
+
+```json
+{
+  "settings": [
+    {"key": "end", "label": "下班时间", "type": "time", "default": "18:00"},
+    {"key": "caption", "label": "标题", "type": "text", "default": "下班倒计时"}
+  ],
+  "setup": {
+    "fields": ["end"],
+    "hint": "选一个下班时间，标题可以稍后修改。",
+    "presets": [
+      {"label": "早班", "values": {"end": "16:00"}},
+      {"label": "常规班", "values": {"end": "18:00"}}
+    ],
+    "advanced": ["caption"]
+  }
+}
+```
+
+| 字段 | 约束与行为 |
+| --- | --- |
+| `fields`、`required` | 只引用已有设置，按显示顺序列 1–6 项。必填键必须可见，空白和空列表不能满足必填。 |
+| `automatic`、`advanced` | 设置 `automatic: true` 后，默认值通过校验时直接使用，不允许同时声明必填项。高级项可以在设置里展开，不能和首屏字段重复。 |
+| `hint`、`presets` | 提示最多 100 字。至多四组预设，每组只给首屏已有的时间、星期、开关或选项赋值。 |
+| `initial` | 每个键可以写 `today`、`tomorrow`、`weekStart`、`monthStart`、`monthEnd`、`utcToday`、`utcWeekStart`。本地周一与 UTC 最近七天的起点含义不同。已有个人设置优先。 |
+| `formats` | 可选 `tracking`、`stock`、`stockList`、`websiteList`、`host`、`positive`、`date`。网站列表须有文本子项 `url`，预览只显示域名。运单和股票代码先校验再进入请求。 |
+| `suggestions`、`suggestionLabels` | 按文本字段指定 1–40 个可搜索值，如 `{"symbol":["sz000001"]}`。可用 `{"sz000001":"平安银行"}` 为已有值加最多 24 字的名称。脚本收到原值。 |
+
+`focusField` 是清单顶层的可选键。它只能引用 `statusLayout.canvasFields` 中带 `action` 的输入框。用户主动打开独立页后聚焦一次，定时刷新不会重复聚焦。
+
+### 连接数据与应用效果
+
+优先使用宿主已经支持的能力。脚本的 `refresh(input)` 继续使用 `input.source.status` 和 `input.source.text`。授权前显示连接入口，断连后保留手动内容。提示用户确认联网、账号或设备时，写清数据会发往哪里。密钥走宿主授权，不写入普通设置、URL、脚本存储或日志。
+
+| 需求 | 声明和边界 |
+| --- | --- |
+| 进程、设备电量、屏幕使用时间 | `permissions` 只放一个 `source.read`，取值为 `system.processes`、`system.wireless` 或 `system.screen-time`。分别得到资源快照、选定设备读数或当日统计。进程快照没有结束进程能力。 |
+| 任务摘要 | `tasks.qoder`、`tasks.deepseek`、`tasks.antigravity` 走受限的宿主读取。Codex 用独立的 `codex.tasks`，摄像头和麦克风占用用 `event` 加 `events: ["device.use"]`。 |
+| 微信提醒 | `notifications.wechat` 只处理获准后来自 Windows 的匹配新通知。完整标题用于本机匹配，正文预览要另行同意。未收到、系统未授权、测试提醒、暂停与真正来信要分别显示。此来源不可声明 `storage`，无法访问聊天记录。 |
+| 可选外部来源 | `sourceFileOptional: true` 支持先使用手动数据，再预览并一次导入或单独授权持续读取。`sourceHttpsOptional: true` 只用于有内置内容的独立页和固定、公开、无凭据的 HTTPS 只读地址。未联网也必须能使用。 |
+| 歌词配色 | 同时声明 `status.page`、`status.canvas`、`action` 和 `lyrics.apply`。画布按钮 `hit.lyrics` 放入完整的 v2 配色对象。岛仔负责验证、双页预览、确认保存和撤销，当前歌词不会传给脚本。 |
+| 需要提交文本的服务 | `source.write: "https"` 走用户选定的连接，提交前显示本次实际内容和接收方。修改服务地址后须重新提供密钥。 |
+
+系统来源面向独立状态页，不能叠加任意网络、应用启动、文件拖放或其他数据授权。`desktop.topbar`、`printers.creality` 和 `network.ippure` 只对通过审核的对应插件开放。能力名和事件名可查 [机器可读清单](../../spike/plugin_contract.json)。现有实现见 [来源校验](../../spike/native_source.rs) 和 [首次使用设置](../../spike/setup.rs)。
+
 岛仔用一张能力表核对清单（[能力表](../../spike/capabilities.rs)）。每种能力写明需要的运行环境、落在哪里，以及能否和别的能力同时声明。`owner` 只决定插件设置放在哪个设置页，以及哪个模块关掉时整个插件暂停。脚本插件的归属可选 tasks、calendar、quota、status、pages，并且至少要带上这个归属自己的输出：tasks 带 card，calendar 带 card 或 calendar.marker，quota 带 quota.source，status 带 status.page，pages 带 island.pinned。材质、皮肤、图标、表情、快捷切换和无线设备兼容包各自独占一个包。外观资源包只声明一种能力，`permissions` 填 `{}`，`settings` 填 `[]`。
 
 外观资源包由 `plugin.json`、入口文件和 `cover.png` 组成，本地开发目录也可带说明文件。皮肤、图标、表情和吉祥物角色的集市 ZIP 上限为 832 KiB，字体包另有文件限制。各类入口使用 UTF-8 JSON。
@@ -573,9 +627,30 @@ JS 插件和无线设备兼容包可在 `api: 2` 的清单中用 `settingsInfo` 
 
 ## 10. 作者如何试装和检查
 
+在「设置 → 插件 → 开发者工具」选择「首次使用自检」，或使用同一版岛仔运行这些命令。只对自己编写或已完成来源审核的插件运行脚本。
+
+```powershell
+& $island --plugin-first-use .\plugin.json
+& $island --plugin-first-use .\plugin.json --input .\fixtures\mock.json
+& $island --plugin-test .\plugin.json --input .\fixtures\mock.json
+```
+
+自检列出首用分类、主操作和权限。开发者工具和命令行默认试跑项目中的 `fixtures/first-use.json`（如有）。显式传入 `--input` 时只使用指定样例。样例文件不进入插件安装包。数据源插件还会试跑未授权、断连和撤销。`--plugin-test` 另行输出运行时间和最后一帧结果。`mock.json` 可包含 `settings`、`storage`、`now`（Unix 毫秒）、`sources`、`inputState` 和 `actions`。例如下例适用于当前画面提供 `edit` 按钮，下一屏提供 `name` 输入框和 `save` 按钮的插件。
+
+```json
+{
+  "sources": {"default": {"status": "ready", "text": "{}"}},
+  "actions": [{"id": "edit"}, {"id": "save", "form": {"name": "示例"}}]
+}
+```
+
+最多连续模拟 12 个脚本动作。每次都使用上一帧的存储，检查页面已有的动作、字段名和输入上限。模拟不会打开浏览器、执行本机动作、替人授权或发出真实提交。账号、第三方程序、蓝牙或网络设备仍需在对应环境中验收。
+
+集市维护者可对已审核的本地完整目录运行 `& $island --plugin-catalog-test .\new\catalog.json --from .\old\catalog.json`。两侧目录都应有对应 ZIP。新版目录还须提供与摘要匹配的 `catalog.json.setup.json`。该检查不访问安装用户的数据。
+
 当前「开发者工具」支持选择本地清单安装。两个样例可分别启用，在所属设置页改日期，重启检查，再卸载并选择保留或删除数据。作者改脚本后可从原位置重新安装。[可执行的试用步骤](local-install.md)
 
-开发包与集市成品分别识别。Windows 上启用 `sdk-js` 的试用版提供 `--plugin-test`、`--plugin-pack` 和 `--plugin-submit`。使用相同的清单规则，并用默认参数试跑一次插件。校验失败给出错误并返回非零退出码。作者可先在「开发者工具」试装，在改动后从原清单位置重新安装。自动重载和不同外观的预览是后续工作。[测试集市试用步骤](local-install.md#测试集市)
+开发包与集市成品分别识别。Windows 上启用 `sdk-js` 的试用版提供 `--plugin-test`、`--plugin-pack` 和 `--plugin-submit`。使用相同的清单规则，并用默认参数试跑一次插件。校验失败给出错误并返回非零退出码。作者可先在「开发者工具」试装，在改动后从原清单位置重新安装。调试时可开启本地自动重载，并在应用外观前先预览。[测试集市试用步骤](local-install.md#测试集市)
 
 ## 11. 怎样把原有代码拆出来
 

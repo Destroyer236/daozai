@@ -227,6 +227,37 @@ pub(super) struct MockInput {
     #[serde(rename = "inputState")]
     pub(super) input_state: Option<crate::input::PluginInputState>,
     pub(super) sources: Option<BTreeMap<String, Value>>,
+    #[serde(default)]
+    pub(super) actions: Vec<MockAction>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MockAction {
+    pub(super) id: String,
+    #[serde(default)]
+    form: Values,
+}
+
+impl MockAction {
+    pub(super) fn call(&self,status: Option<&PluginStatus>) -> Result<interactions::Call> {
+        if matches!(self.id.as_str(),"daozai-connect" | "daozai-settings") {
+            return Err(fail("宿主设置入口需要手动点击，不能作为脚本动作模拟"));
+        }
+        let Some(page)=status else{return Err(fail("当前没有可以点击的状态页"));};
+        if !(page.actions.iter().any(|a|a.id==self.id && a.open.is_none() && a.copy.is_none() && a.interaction.is_none())
+            || page.items.iter().any(|i|i.action.as_ref()==Some(&self.id) && i.open.is_none())
+            || page.canvas.as_ref().is_some_and(|c|interactions::has_canvas_action(&c.nodes,&self.id))) {
+            return Err(fail("模拟点击需要当前页面上的普通脚本动作"));
+        }
+        if !self.form.iter().all(|(key,value)|page.fields.iter().any(|f|&f.key==key && f.accepts(value))) {
+            return Err(fail("模拟表单字段未声明或值无效"));
+        }
+        let form=page.fields.iter().map(|f|(
+            f.key.clone(), self.form.get(&f.key).or(f.value.as_ref()).cloned().unwrap_or_default()
+        )).collect();
+        Ok(interactions::Call::Action {id:self.id.clone(),form,entry:None})
+    }
 }
 
 impl MockInput {

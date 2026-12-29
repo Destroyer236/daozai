@@ -58,6 +58,7 @@ pub(super) const CAPABILITIES: &[Capability] = &[
     Capability { name: "event", runtime: "js", role: Role::Helper },
     Capability { name: "notice", runtime: "js", role: Role::Helper },
     Capability { name: "file.drop", runtime: "js", role: Role::Helper },
+    Capability { name: "lyrics.apply", runtime: "js", role: Role::Helper },
     Capability { name: "navigation.goto", runtime: "js", role: Role::Helper },
     Capability { name: "selection.read", runtime: "js", role: Role::Helper },
     Capability { name: "codex.tasks", runtime: "js", role: Role::Helper },
@@ -160,6 +161,9 @@ pub(super) fn check(runtime: &str, owner: &str, names: &[String]) -> Result<Vec<
     if seen.contains("apps.launch") && (!cfg!(windows) || owner != "status" || !seen.contains("action")) {
         return Err("本机应用启动需要 Windows 独立状态页和 action 能力".into());
     }
+    if seen.contains("lyrics.apply") && (owner != "status" || !seen.contains("action") || !seen.contains("status.canvas")) {
+        return Err("歌词配色需要独立画布页和 action 能力".into());
+    }
     if seen.contains("status.canvas") && !seen.contains("status.page") {
         return Err("自绘画布需要同时声明 status.page".into());
     }
@@ -252,5 +256,19 @@ mod tests {
         ] {
             assert!(check(runtime, owner, &names(list)).is_err(), "{owner} {list:?}");
         }
+    }
+}
+
+#[test]
+fn first_use_submission_contract_matches_host_capabilities() {
+    let contract: serde_json::Value = serde_json::from_str(include_str!("plugin_contract.json")).unwrap();
+    let mut names = CAPABILITIES.iter().filter(|c| matches!(c.runtime, "js" | "*"))
+        .map(|c| c.name).collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(contract["scriptCapabilities"], serde_json::json!(names));
+    assert_eq!(contract["api"].as_array().unwrap().last().unwrap(), super::API_VERSION);
+    #[cfg(windows)]
+    for source in contract["systemSources"].as_array().unwrap() {
+        assert!(super::native_source::Provider::parse(source.as_str().unwrap()).is_some());
     }
 }

@@ -112,11 +112,27 @@ fn env_dir(key: &str) -> PathBuf {
     PathBuf::from(std::env::var(key).unwrap_or_else(|_| ".".into()))
 }
 
+#[cfg(all(windows, feature="sdk-js"))]
+pub fn plugin_trial_digest() -> Option<&'static str> {
+    if option_env!("DAOZAI_TEST_BUILD") != Some("1") { return None; }
+    let digest = option_env!("DAOZAI_TEST_MARKET_SHA256")
+        .unwrap_or(include_str!("../spike/trial_catalog.sha256")).trim();
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
+}
+
+#[cfg(all(windows, feature="sdk-js"))]
+pub fn plugin_trial() -> bool {
+    static ACTIVE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ACTIVE.get_or_init(|| plugin_trial_digest().is_some()
+        && std::env::args_os().any(|arg| arg=="--plugin-trial"))
+}
+
 pub fn config_dir() -> PathBuf {
-    if let Ok(root) = std::env::var("DAOZAI_DATA_DIR") {
-        return PathBuf::from(root);
-    }
-    env_dir("APPDATA").join("Daozai")
+    let root=std::env::var_os("DAOZAI_DATA_DIR").map(PathBuf::from)
+        .unwrap_or_else(||env_dir("APPDATA").join("Daozai"));
+    #[cfg(all(windows, feature="sdk-js"))]
+    if plugin_trial(){return root.join("plugin-trial");}
+    root
 }
 
 fn read_kv(path: &Path) -> Vec<(String, String)> {

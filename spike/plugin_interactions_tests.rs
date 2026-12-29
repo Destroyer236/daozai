@@ -702,6 +702,31 @@ fn device_use_consent_is_per_plugin_and_revoking_it_discards_queued_events() -> 
 
 #[cfg(windows)]
 #[test]
+fn first_use_sample_notice_never_consumes_a_real_reminder_or_cooldown() -> Result<()> {
+    let fixture=Fixture::new()?;
+    let mut host=fixture.host()?;
+    let snapshot=fs::read(host.path(ID))?;
+    host.interactions.test_notice=Some(ID.into());
+    assert!(host.take_script_notices(false, 100).is_empty());
+    assert!(host.take_script_notices(true, 120).is_empty());
+    host.interactions.test_notice=Some(ID.into());
+    let events=host.take_script_notices(true, 200);
+    assert!(matches!(&events[..],[crate::plugin_notice::Event::Completed(card)]
+        if card.source==format!("sdk:{ID}") && card.session.is_none() && card.id.starts_with("preview-")));
+    assert_eq!(fs::read(host.path(ID))?,snapshot);
+    host.interactions.test_notice=Some(ID.into());
+    host.interactions.notices.insert(ID.into(),serde_json::from_value(json!({"id":"real","title":"到点"}))?);
+    let events=host.take_script_notices(true, 300);
+    assert_eq!(events.len(),2);
+    assert!(events.iter().any(|event|matches!(event,crate::plugin_notice::Event::Completed(card) if card.id=="real")));
+    host.interactions.test_notice=Some(ID.into());
+    host.enable(ID,false)?;
+    assert!(host.take_script_notices(true, 400).is_empty());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
 fn script_notice_page_target_is_opt_in_and_never_accepts_another_id() -> Result<()> {
     let notice:ScriptNotice=serde_json::from_value(json!({
         "id":"one","title":"班次提醒","body":"到下班时间了","openPage":true
@@ -878,6 +903,9 @@ fn canvas_fields_stay_in_the_canvas_and_submit_the_focused_draft() -> Result<()>
             {"key": "search", "rect": [202, 7, 182, 24], "placeholder": "搜索便签", "action": "search"}
         ]
     });
+    manifest["focusField"]=json!("unknown");
+    assert!(Manifest::decode(&manifest.to_string()).is_err());
+    manifest["focusField"]=json!("search");
     fs::write(&fixture.manifest, manifest.to_string())?;
     fs::write(fixture.root.join("main.js"), r#"
 function refresh({storage}) {
@@ -919,6 +947,15 @@ function action({action}) {
         }
     };
     let page = frame(&ctx, vec![], &mut draw);
+    assert!(!focus_requested.get());
+    let focus=egui::Id::new(("plugin-open-focus",ID,"search"));
+    ctx.data_mut(|d|d.insert_temp(focus, std::time::Instant::now()));
+    frame(&ctx, vec![], &mut draw);
+    assert!(focus_requested.get());
+    assert!(ctx.data(|d|d.get_temp::<std::time::Instant>(focus)).is_none());
+    ctx.memory_mut(|m|m.surrender_focus(egui::Id::new(("plugin-field",ID,current,"search",true)).with("value")));
+    frame(&ctx, vec![], &mut draw);
+    focus_requested.set(false);
     for label in ["新便签", "添加", "搜索"] {
         assert!(!has_text(&page, label), "{label} 不应在画布以外重复显示");
     }
@@ -1442,5 +1479,111 @@ function action(i) { return refresh(i); }
     settle(&mut host);
     assert_eq!(shown(&host), "额度 0 · 应用 0");
     assert!(host.launch_granted_app(ID, &key).is_err());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn first_use_read_only_bearer_requires_a_separate_secret_and_no_actions() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&fixture.manifest)?)?;
+    let url = "http://127.0.0.1:39778/status";
+    manifest["permissions"] = json!({"source.read":"loopback"});
+    manifest["loopbackBearer"] = json!(true);
+    fs::write(&fixture.manifest, manifest.to_string())?;
+    let mut host = fixture.host()?;
+    assert!(host.source_grant(ID).is_none());
+    assert!(host.set_source_grant(ID, Some(SourceGrant::Loopback(url.into()))).is_err());
+    assert!(host.set_source_grant(ID, Some(SourceGrant::LoopbackActions {
+        url: url.into(), sources: vec![], bearer: true,
+    })).is_err());
+    manifest["permissions"] = json!({"source.read":"file"});
+    fs::write(&fixture.manifest, manifest.to_string())?;
+    assert!(Package::read(&fixture.manifest).is_err());
+    Ok(())
+}
+
+#[test]
+fn first_use_personal_lyrics_are_validated_persistent_and_reversible() -> Result<()> {
+    use appearance_assets::Kind;
+    let fixture = Fixture::new()?;
+    let dir = fixture.root.join("personal");
+    let mut host = LocalPlugins::open(dir.clone());
+    let red = r##"{"version":2,"island":{"base":"#FF0000"}}"##;
+    let blue = r##"{"version":2,"island":{"base":"#0000FF"}}"##;
+    assert!(host.apply_personal_lyrics(r#"{"version":2,"island":{"path":"bad"}}"#).is_err());
+    assert!(host.appearance_id(Kind::Lyrics).is_none());
+    host.apply_personal_lyrics(red)?;
+    assert_eq!(host.lyrics_surface(true).unwrap().base, Some(egui::Color32::RED));
+    let mut host = LocalPlugins::open(dir.clone());
+    assert_eq!(host.lyrics_surface(true).unwrap().base, Some(egui::Color32::RED));
+    host.apply_personal_lyrics(blue)?;
+    assert!(host.apply_personal_lyrics("{}").is_err());
+    assert_eq!(host.lyrics_surface(true).unwrap().base, Some(egui::Color32::BLUE));
+    host.undo_lyrics()?;
+    assert_eq!(LocalPlugins::open(dir.clone()).lyrics_surface(true).unwrap().base, Some(egui::Color32::RED));
+    host.select_appearance(Kind::Lyrics, None)?;
+    host.apply_personal_lyrics(blue)?;
+    host.undo_lyrics()?;
+    assert_eq!(LocalPlugins::open(dir).appearance_id(Kind::Lyrics), None);
+    Ok(())
+}
+
+#[test]
+fn first_use_lyrics_needs_declared_capability_and_user_confirmation() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut m: Value = serde_json::from_str(include_str!("examples/canvas-demo/plugin.json"))?;
+    m["id"] = json!(ID);
+    m["capabilities"] = json!(["status.page", "status.canvas", "action"]);
+    let style = json!({"version":2,"island":{"base":"#FF0000"}});
+    let canvas = json!({"height":160,"nodes":[{"rect":[4,4,120,40],"fill":"#123456","hit":{"lyrics":style}}]});
+    let parsed = Canvas::parse(canvas.clone()).map_err(|e| e.to_string())?;
+    assert!(Manifest::decode(&m.to_string())?.check_canvas_actions(&parsed.nodes).is_err());
+    m["capabilities"].as_array_mut().unwrap().push(json!("lyrics.apply"));
+    fs::write(&fixture.manifest, m.to_string())?;
+    let js = format!("function refresh(){{return {{canvas:{canvas}}}}} function action(){{return refresh()}}");
+    fs::write(fixture.root.join("main.js"), js)?;
+    let mut host = fixture.host()?;
+    let revision = host.status[ID].as_ref().unwrap().0;
+    let ctx = egui::Context::default();
+    assert!(host.submit_action(&ctx, ID, revision, ClickTarget::Canvas(Hit::Lyrics(style))));
+    assert!(host.island_prompt_pending());
+    assert!(host.lyrics_surface(true).is_none());
+    host.enable(ID, false)?;
+    assert!(!host.island_prompt_pending());
+    assert!(host.lyrics_surface(true).is_none());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn first_use_click_can_open_own_connection_but_cannot_grant_or_run_scripts() -> Result<()> {
+    let fixture=Fixture::new()?;
+    let mut manifest:Value=serde_json::from_str(MANIFEST)?;
+    manifest["permissions"]=json!({"source.read":"https"});
+    manifest["sourceHttpsOptional"]=json!(true);
+    manifest.as_object_mut().unwrap().remove("statusLayout");
+    manifest["network"]=json!({"hosts":["example.org"],"url":"https://example.org/optional.json"});
+    manifest["refreshSeconds"]=json!(3600);
+    manifest["capabilities"].as_array_mut().unwrap().push(json!("status.canvas"));
+    fs::write(&fixture.manifest,manifest.to_string())?;
+    fs::write(fixture.root.join("main.js"),r#"function refresh(){return {
+      status:{state:'idle',label:'离线练习',actions:[{id:'daozai-settings',label:'设置'}]},
+      canvas:{height:60,nodes:[{rect:[4,2,105,30],fill:'$card',hit:{action:'daozai-connect'}}]}}}
+      function action(){throw Error("设置入口不应运行脚本")}"#)?;
+    let mut host=fixture.host()?;
+    assert!(host.status.contains_key(ID),"{:?}",host.errors);
+    let ctx=egui::Context::default();
+    let current=revision(&host);
+    let hit=||ClickTarget::Canvas(Hit::Action("daozai-connect".into()));
+    assert!(!host.submit_action(&ctx,ID,current.wrapping_sub(1),hit()));
+    assert!(host.native.settings.is_none());
+    assert!(host.submit_action(&ctx,ID,current,hit()));
+    assert_eq!(host.native.settings.take().as_deref(),Some(ID));
+    assert_eq!(host.native.connect.take().as_deref(),Some(ID));
+    assert!(host.submit_action(&ctx,ID,current,ClickTarget::Button(0)));
+    assert_eq!(host.native.settings.take().as_deref(),Some(ID));
+    assert!(host.native.connect.is_none());
+    assert!(host.source_grant(ID).is_none()&&!host.interactions.has_call(ID));
     Ok(())
 }

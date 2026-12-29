@@ -884,8 +884,25 @@ fn plugin_status_pages_render_from_authorized_data_and_keep_the_native_carousel(
     h.app.show_status_page(printer);
     h.hover(cursor, 0.65);
     assert!(has_text(&h, "数据源失联"));
-    assert!(has_text(&h, "检查文件路径和 UTF-8 文本格式"));
+    assert!(has_text(&h, "文件无法读取，请重新选择本地文件"));
+    assert!(has_text(&h, "连接设置"));
     assert!(!has_text(&h, "220 °C"));
+
+    let retry = |h: &mut H| {
+        h.click(egui::pos2(H::local(137.0, 0.0).x, text_y(h, "重新尝试")));
+    };
+    let source=profile.join(printer).join("status.json");
+    fs::write(&source,[0xff,0xfe]).unwrap();
+    retry(&mut h);
+    settled(&mut h,printer,StatusHealth::Offline);
+    h.hover(cursor,0.2);
+    assert!(has_text(&h,"请改用 UTF-8 文本文件"));
+    fs::write(&source,json!({"state":"idle","label":"文件已恢复"}).to_string()).unwrap();
+    retry(&mut h);
+    settled(&mut h,printer,StatusHealth::Ready);
+    h.hover(cursor,0.2);
+    assert!(has_text(&h,"文件已恢复"));
+    assert!(!has_text(&h,"连接设置"));
 
     h.app
         .plugins
@@ -1168,4 +1185,39 @@ fn codex_shared_panel_submits_answers_and_an_explicit_approval_to_the_pending_id
     let approval = received.recv_timeout(Duration::from_secs(3)).unwrap();
     assert_eq!(approval, json!({"id":"approval-103","result":{"decision":"accept"}}));
     server.join().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "需要本地已审核的两份插件目录"]
+fn first_use_reviewed_lyrics_preview_applies_and_reverts_on_both_market_versions() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|error|error.into_inner());
+    for base in [true,false] {
+        let id="senyu.lyrics-color";
+        let mut h=H::new();
+        h.app.settings.island_lyrics=false;
+        h.app.settings.island_lyric_style=false;
+        h.app.settings.expanded_lyric_style=false;
+        h.app.plugins.install_reviewed_lyrics_for_test(base).unwrap();
+        settled(&mut h,id,StatusHealth::Ready);
+        h.app.show_status_page(id);
+        h.hover(H::local(200.,80.),0.8);
+        assert!(h.app.plugins.lyrics_surface(true).is_none());
+        h.click_text("预览并应用");
+        h.hover(H::local(208.,120.),0.32);
+        assert!(has_text(&h,"歌词预览"));
+        h.click_text("展开");
+        h.click_text("收起时显示歌词");
+        assert!(h.app.plugins.lyrics_surface(true).is_none());
+        assert!(!h.app.settings.island_lyrics);
+        h.click_text("应用到歌词");
+        h.frame(vec![]);
+        assert!(h.app.plugins.lyrics_surface(true).is_some() && h.app.plugins.lyrics_surface(false).is_some());
+        assert!(h.app.settings.island_lyrics && h.app.settings.island_lyric_style && h.app.settings.expanded_lyric_style);
+        h.click_text("撤销");
+        h.frame(vec![]);
+        assert!(h.app.plugins.lyrics_surface(true).is_none());
+        assert!(!h.app.settings.island_lyrics && !h.app.settings.island_lyric_style && !h.app.settings.expanded_lyric_style);
+        assert!(!h.app.plugins.lyrics_preview_pending());
+    }
 }
