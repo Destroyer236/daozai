@@ -11262,6 +11262,26 @@ fn mail_report_save_and_failure_paths() {
 }
 
 #[test]
+fn tooltip_is_opaque_on_its_first_visible_frame(){
+    let ctx=egui::Context::default();
+    let mut visible=false;
+    for frame in 0..2 {
+        let input=egui::RawInput{time:Some(frame as f64/60.0),..Default::default()};
+        let _=ctx.run(input,|ctx|{
+            egui::show_tooltip_for(ctx,egui::LayerId::background(),egui::Id::new("settings"),
+                &Rect::from_min_size(Pos2::new(20.0,20.0),Vec2::splat(28.0)),|ui|{
+                    ui.label("打开设置窗口");
+                    if ui.is_visible(){
+                        visible=true;
+                        assert_eq!(ui.opacity(),1.0);
+                    }
+                });
+        });
+    }
+    assert!(visible);
+}
+
+#[test]
 fn hover_tooltips_fit_native_region_and_release_it_after_leaving(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     for shelf in [false,true] {
