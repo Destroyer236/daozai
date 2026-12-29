@@ -48,7 +48,8 @@ pub(super) fn read_cloud_iii_s(instance: &str) -> Option<(u8, Option<bool>)> {
     let mut handles = Vec::new();
     let mut readers = Vec::new();
     let mut writer = None;
-    for collection in usb_hid::collections(instance) {
+    let collections = usb_hid::collections(instance);
+    for collection in &collections {
         let usage = (collection.usage_page, collection.usage);
         if collection.interface != Some(3)
             || !matches!(
@@ -85,7 +86,26 @@ pub(super) fn read_cloud_iii_s(instance: &str) -> Option<(u8, Option<bool>)> {
         }
         handles.push(handle);
     }
-    let writer = writer?;
+    let Some(writer) = writer else {
+        // 实测 03F0:06BE 的两个厂商集合均不接受 0x0C。仅在原路径没有
+        // 发送端时向唯一的双向集合查询电量，不推测充电状态。
+        drop(handles);
+        let mut controls = collections.iter().filter(|c| {
+            (c.interface, c.usage_page, c.usage) == (Some(3), 0x01c0, 1)
+        });
+        let control = controls.next()?;
+        if controls.next().is_some() {
+            return None;
+        }
+        let mut handle = control.open_cloud_iii_s_06be(instance)?;
+        let level = query(
+            &mut handle,
+            &report_with_prefix::<REPORT_LEN>(&[CLOUD_III_S_REPORT_ID, 2, 3, 1, 0, 6]),
+            CLOUD_TIMEOUT,
+            cloud_iii_s_level,
+        )?;
+        return Some((level, None));
+    };
     if readers.is_empty() {
         return None;
     }
@@ -222,6 +242,10 @@ fn query_cloud_iii_s(
     None
 }
 
+fn cloud_iii_s_level(report: &[u8]) -> Option<u8> {
+    parse_cloud_iii_s(report, 0x06).filter(|&level| level <= 100)
+}
+
 fn parse_cloud_iii_s(report: &[u8], command: u8) -> Option<u8> {
     match report {
         [CLOUD_III_S_REPORT_ID, 2, 3, 1, 0, actual, state, ..] if *actual == command => {
@@ -265,6 +289,19 @@ mod tests {
             parse_cloud_ii_charge_state(&[0x66, 0x8a, 0xff, 0]).and_then(charging_state),
             None
         );
+    }
+
+    #[test]
+    fn cloud_iii_s_06be_validates_the_battery_reply() {
+        let mut report = [0x0c, 2, 3, 1, 0, 6, 61, 0x0e, 0xfe];
+        assert_eq!(cloud_iii_s_level(&report), Some(61));
+        report[6] = 0;
+        assert_eq!(cloud_iii_s_level(&report), Some(0));
+        report[6] = 0xff;
+        assert_eq!(cloud_iii_s_level(&report), None);
+        report[6] = 1;
+        report[5] = 0x48;
+        assert_eq!(cloud_iii_s_level(&report), None);
     }
 
     #[test]
