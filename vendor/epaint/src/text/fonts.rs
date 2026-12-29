@@ -457,6 +457,10 @@ impl Fonts {
                 fonts: FontsImpl::new(pixels_per_point, max_texture_side, definitions),
                 galley_cache: Default::default(),
             };
+        } else if fonts_and_cache.fonts.sized_family.len() > 256 {
+            // 岛仔的缩放动画会产生大量只出现一次的浮点字号。帧间只清理字号索引，
+            // 保留按像素复用的字体、字形图集和排版，避免更改字号或重新上传纹理。
+            fonts_and_cache.fonts.sized_family.clear();
         }
 
         fonts_and_cache.galley_cache.flush_cache();

@@ -1,4 +1,4 @@
-//! 连续切歌后保留的堆内存应有界，字体预热和单帧临时分配不计入增长。
+//! 连续动画与切歌后保留的堆内存应有界，字体预热和单帧临时分配不计入增长。
 use std::{alloc::{GlobalAlloc,Layout,System},sync::atomic::{AtomicUsize,Ordering}};
 use daozai::app::{App,Env,Options,WIN_W,WIN_H};
 use eframe::egui;
@@ -18,9 +18,32 @@ unsafe impl GlobalAlloc for CountingAllocator {
 }
 #[global_allocator]
 static ALLOCATOR:CountingAllocator=CountingAllocator;
+static MEASURE:std::sync::Mutex<()>=std::sync::Mutex::new(());
+
+#[test]
+fn animated_font_sizes_keep_the_glyphs_without_retaining_every_size(){
+    let _measure=MEASURE.lock().unwrap_or_else(|e|e.into_inner());
+    let fonts=egui::epaint::text::Fonts::new(1.25,4096,Default::default());
+    // 电量数字随展开进度从 100% 缩至 80%，各次动画的采样时刻略有不同。
+    let draw=|size:f32|{
+        fonts.begin_pass(1.25,4096);
+        let font=egui::FontId::proportional(size);
+        ['7','2'].map(|c|fonts.glyph_width(&font,c))
+    };
+    let widths=[6.6,6.0,5.28].map(draw);
+    for i in 0..512 {draw(6.6-1.32*i as f32/511.0);}
+    let _=fonts.font_image_delta();
+    let before=LIVE.load(Ordering::Relaxed);
+    for i in 0..10_000 {draw(6.6-1.32*i as f32/9999.0);}
+    let retained=LIVE.load(Ordering::Relaxed).saturating_sub(before);
+    assert_eq!([6.6,6.0,5.28].map(draw),widths);
+    assert!(fonts.font_image_delta().is_none(),"字号缓存回收时不应重建字形图集");
+    assert!(retained<256*1024,"动画中间字号持续累积，新增 {retained} 字节");
+}
 
 #[test]
 fn changing_songs_does_not_retain_per_song_animation_state(){
+    let _measure=MEASURE.lock().unwrap_or_else(|e|e.into_inner());
     let root=std::env::temp_dir().join(format!("daozai-lyrics-memory-{}",std::process::id()));
     std::env::set_var("DAOZAI_DATA_DIR",&root);
     for expanded in [false,true] {
