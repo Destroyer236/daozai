@@ -67,9 +67,23 @@ impl Package {
     }
 
     // 兼容已发布的离线调色器。只替换已知的导出按钮，其他复制操作保持原状。
-    pub(in crate::sdk_spike::local) fn adapt_lyrics_editor(&self, canvas: &mut Canvas) {
+    pub(in crate::sdk_spike::local) fn adapt_lyrics_editor(
+        &self,
+        canvas: &mut Canvas,
+        status: &mut PluginStatus,
+    ) {
         if !self.legacy_lyrics_editor() {
             return;
+        }
+        // 1.0.0 已实现色值的回车处理，但未返回对应动作，三个输入框因此不可见。
+        if status.actions.is_empty() && status.fields.iter().any(|f| f.key == "base") {
+            status.actions.push(crate::plugin_status::StatusAction {
+                id: "hex".into(),
+                label: crate::tr!("使用色值", "Use colors").into(),
+                open: None,
+                copy: None,
+                interaction: None,
+            });
         }
         for node in &mut canvas.nodes {
             if let Some(hover) = &mut node.hover {
@@ -125,11 +139,17 @@ pub(in crate::sdk_spike::local) fn preview_line(
     expanded: bool,
     sample: Option<(&LyricsLine, f32, f32)>,
 ) {
-    let text = crate::tr!("在这里预览你的歌词配色", "Preview your lyric colors");
-    let example = LyricsLine {
-        text: text.into(),
-        t: 0.,
-        spans: text
+    let example;
+    let (line, now, end) = if let Some(live) = sample
+        .filter(|(l, _, _)| !l.text.is_empty() && l.text.len() <= lyrics_style::STYLED_TEXT_LIMIT)
+    {
+        live
+    } else {
+        let text = crate::tr!("在这里预览你的歌词配色", "Preview your lyric colors");
+        let Some(mut fallback) = crate::lyrics::from_plain(text).lines.pop() else {
+            return;
+        };
+        fallback.spans = text
             .char_indices()
             .enumerate()
             .map(|(i, (from, ch))| TimedSpan {
@@ -138,13 +158,12 @@ pub(in crate::sdk_spike::local) fn preview_line(
                 start_ms: i as u32 * 280,
                 end_ms: (i as u32 + 1) * 280,
             })
-            .collect(),
+            .collect();
+        let duration = fallback.spans.len() as f32 * 0.28;
+        let cursor = ui.input(|i| i.time as f32) % duration;
+        example = fallback;
+        (&example, cursor, duration)
     };
-    let duration = example.spans.len() as f32 * 0.28;
-    let cursor = ui.input(|i| i.time as f32) % duration;
-    let (line, now, end) = sample
-        .filter(|(l, _, _)| !l.text.is_empty() && l.text.len() <= lyrics_style::STYLED_TEXT_LIMIT)
-        .unwrap_or((&example, cursor, duration));
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.), egui::Sense::hover());
     let card = Card::new(ui, rect.min, rect);
@@ -175,7 +194,7 @@ pub(in crate::sdk_spike::local) fn preview_line(
 }
 
 impl LocalPlugins {
-    pub(super) fn queue_lyrics_preview(
+    pub(in crate::sdk_spike::local) fn queue_lyrics_preview(
         &mut self,
         ctx: &egui::Context,
         id: &str,
@@ -242,6 +261,8 @@ impl LocalPlugins {
         let can_choose = ctx.input(|i| i.time > p.opened);
         let applied = p.previous.is_some();
         let (close, apply, undo) = draw_island_prompt(card, "plugin-lyrics-preview", |ui, _| {
+            crate::extras::settings_apply_style(ui);
+            ui.spacing_mut().button_padding = egui::vec2(8., 4.);
             ui.horizontal(|ui| {
                 ui.strong(if applied {
                     crate::tr!("已应用个人配色", "Applied")
@@ -278,9 +299,10 @@ impl LocalPlugins {
                 } else {
                     crate::tr!("应用到歌词", "Apply to lyrics")
                 };
-                let confirm = ui
-                    .add_enabled(can_choose, egui::Button::new(label))
-                    .clicked();
+                let primary =
+                    egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE))
+                        .fill(egui::Color32::from_rgb(106, 92, 185));
+                let confirm = ui.add_enabled(can_choose, primary).clicked();
                 if ui.small_button(crate::tr!("复制配色", "Copy")).clicked() {
                     ctx.copy_text(p.raw.clone());
                 }

@@ -543,6 +543,8 @@ struct Output {
     status: Option<PluginStatus>,
     #[serde(default)]
     canvas: Option<Value>,
+    #[serde(rename = "previewLyrics")]
+    preview_lyrics: Option<Value>,
     #[serde(default)]
     notice: Option<ScriptNotice>,
     pinned: Option<pinned::Pinned>,
@@ -1634,6 +1636,7 @@ impl Package {
                 input["source"] = serde_json::to_value(source)?;
             }
         }
+        let preview_requested = matches!(&call,Call::Action{id,..} if id=="preview-lyrics");
         let keyboard_event = call.host_event_id(EventName::KeyboardKey).is_some();
         let track_form = call.action().is_some_and(|(_, form)| !form.is_empty());
         let invocation = call.prepare(&mut input);
@@ -1652,6 +1655,18 @@ impl Package {
         let mut output: Output = serde_json::from_value(output)?;
         output.storage = storage;
         output.form_reads = form_reads;
+        if let Some(style)=&output.preview_lyrics {
+            let raw=style.to_string();
+            if !preview_requested || !self.manifest.has_capability("lyrics.apply")
+                || output.status.is_none() || raw.len()>8192 || crate::lyrics_style::StylePack::decode(&raw).is_err() {
+                return Err(fail("previewLyrics 需要在 preview-lyrics 点击动作中返回有效配色，并声明 lyrics.apply"));
+            }
+            #[cfg(windows)]
+            if output.launch_app.is_some() || output.open_codex_task.is_some() || output.https_post.is_some()
+                || output.request.is_some() || !output.remove_local_apps.is_empty() {
+                return Err(fail("预览配色不能同时执行提交或应用操作"));
+            }
+        }
         if output.goto.as_deref().is_some_and(|page| {
             !keyboard_event || !self.manifest.has_capability("navigation.goto") || !plugin_keyboard::valid_page(page)
         }) {
@@ -1738,8 +1753,9 @@ impl Package {
                     "state": "idle", "label": self.manifest.name
                 }))?);
             }
-            self.adapt_lyrics_editor(&mut canvas);
-            output.status.as_mut().unwrap().canvas = Some(Arc::new(canvas));
+            let status=output.status.as_mut().unwrap();
+            self.adapt_lyrics_editor(&mut canvas,status);
+            status.canvas = Some(Arc::new(canvas));
         }
         if let Some(quota) = &output.quota {
             if !has(Surface::Quota) {
@@ -3011,7 +3027,7 @@ impl LocalPlugins {
                 Ok(Some(ref output)) if preserve_status && output.status.as_ref().is_none_or(|status| {
                     status.state == crate::plugin_status::StatusState::Offline
                 }) => {}
-                Ok(Some(Output { card, marker, quota, wireless, status, notice, next_refresh_at, pinned, goto, form_reads, .. })) => {
+                Ok(Some(Output { card, marker, quota, wireless, status, notice, next_refresh_at, pinned, goto, form_reads, preview_lyrics, .. })) => {
                     if let Some((event, page)) = job.keyboard_event.zip(goto) {
                         self.keyboard_jump = Some((event, page));
                     }
@@ -3092,6 +3108,12 @@ impl LocalPlugins {
                                     self.markers.remove(&id);
                                 }
                             }
+                        }
+                    }
+                    // 只在原页面仍显示时响应本次点击，保存操作仍需用户在预览层明确确认。
+                    if let Some(style)=preview_lyrics.filter(|_| visible(&id) && !self.island_prompt_pending()) {
+                        if let (Some(ctx),Some(Ok((revision,_))))=(self.interactions.action_repaint.clone(),self.status.get(&id)){
+                            self.queue_lyrics_preview(&ctx,&id,*revision,&style);
                         }
                     }
                 }

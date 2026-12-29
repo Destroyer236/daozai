@@ -106,7 +106,7 @@ action 接收按钮 ID 和表单值，event 接收事件名和事件数据。两
 | 任务摘要 | `tasks.qoder`、`tasks.deepseek`、`tasks.antigravity` 走受限的宿主读取。Codex 用独立的 `codex.tasks`，摄像头和麦克风占用用 `event` 加 `events: ["device.use"]`。 |
 | 微信提醒 | `notifications.wechat` 只处理获准后来自 Windows 的匹配新通知。完整标题用于本机匹配，正文预览要另行同意。未收到、系统未授权、测试提醒、暂停与真正来信要分别显示。此来源不可声明 `storage`，无法访问聊天记录。 |
 | 可选外部来源 | `sourceFileOptional: true` 支持先使用手动数据，再预览并一次导入或单独授权持续读取。`sourceHttpsOptional: true` 只用于有内置内容的独立页和固定、公开、无凭据的 HTTPS 只读地址。未联网也必须能使用。 |
-| 歌词配色 | 同时声明 `status.page`、`status.canvas`、`action` 和 `lyrics.apply`。画布按钮 `hit.lyrics` 放入完整的 v2 配色对象。岛仔负责验证、双页预览、确认保存和撤销，当前歌词不会传给脚本。 |
+| 歌词配色 | 同时声明 `status.page`、`status.canvas`、`action` 和 `lyrics.apply`。固定配色可用画布按钮 `hit.lyrics` 放入完整的 v2 配色对象。需要读取最新表单时，按钮用 `hit.action` 设置为 `preview-lyrics`，在这个点击动作返回的对象中提供 `status` 和顶层 `previewLyrics`（完整 v2 配色，最多 8192 字节）。预览不能与打开应用、移除应用或网络提交同时请求。岛仔负责验证、双页预览、确认保存和撤销，当前歌词不会传给脚本。 |
 | 需要提交文本的服务 | `source.write: "https"` 走用户选定的连接，提交前显示本次实际内容和接收方。修改服务地址后须重新提供密钥。 |
 
 系统来源面向独立状态页，不能叠加任意网络、应用启动、文件拖放或其他数据授权。`desktop.topbar`、`printers.creality` 和 `network.ippure` 只对通过审核的对应插件开放。能力名和事件名可查 [机器可读清单](../../spike/plugin_contract.json)。现有实现见 [来源校验](../../spike/native_source.rs) 和 [首次使用设置](../../spike/setup.rs)。
@@ -407,7 +407,7 @@ JS 清单使用 `"owner":"status"`，能力列出 `status.page`。可选的 `tim
 
 选择 1 至 10 个组件，数组顺序就是展示顺序。普通组件每种最多一个，三种实时组件各可重复 4 次，每次计入布局上限。实时数据接受单个对象或数组，布局中第几个同类组件对应数组的第几项。有数据的组件按顺序显示，卡片内容溢出时可以在卡片内滚动。
 
-有 `canvas` 组件和 `action` 能力时，可用 `statusLayout.canvasFields` 把最多三个单行输入框放到画布内。例如 `[{"key":"note","rect":[4,207,130,22],"placeholder":"记一笔…","action":"add"}]`。坐标从画布左上角起算，使用逻辑像素整数。返回同名 `status.fields` 和对应的 `status.actions` 后，用户可直接在画布内录入，按回车提交。画布内的底色和边框由插件设置。锚点不可用时，仍可用布局中的标准输入框和按钮操作。
+有 `canvas` 组件和 `action` 能力时，可用 `statusLayout.canvasFields` 把最多三个单行输入框放到画布内。例如 `[{"key":"note","rect":[4,207,130,22],"placeholder":"记一笔…","action":"add"}]`。坐标从画布左上角起算，使用逻辑像素整数。返回同名 `status.fields` 和对应的 `status.actions` 后，用户可直接在画布内录入，按回车提交。画布内的底色和边框由插件设置。自检会核对返回的字段是否有可见输入框。画布内的提交动作须同时出现在当前页的 `status.actions` 中。需要在锚点不可用时继续提供输入，可以在布局中声明 `fields` 和 `actions` 组件。
 
 | 组件 `type` | 数据与选项 |
 | --- | --- |

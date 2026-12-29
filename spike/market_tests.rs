@@ -1142,3 +1142,49 @@ fn first_use_compatible_feed_is_separate_and_cannot_roll_back_or_revoke_in_secre
     assert_eq!(Catalog::restore_official(file,preview)?.entries[0].version,"1.0.0");
     Ok(())
 }
+
+#[test]
+fn first_use_detects_a_returned_field_without_a_visible_input()->Result<()>{
+    let fixture=Fixture::new()?;
+    let path=fixture.project("1.0.0")?;
+    let mut manifest:Value=serde_json::from_str(include_str!("examples/canvas-demo/plugin.json"))?;
+    manifest["capabilities"]=json!(["status.page","status.canvas","action"]);
+    manifest["statusLayout"]=json!({"components":[{"type":"canvas"}],
+        "canvasFields":[{"key":"sample","action":"save","rect":[1,1,150,24]}]});
+    fs::write(&path,manifest.to_string())?;
+    let script=r#"function refresh(){return {status:{state:"idle",label:"就绪",fields:[{key:"sample",label:"示例",max:7}],actions:[]},
+        canvas:{height:120,nodes:[{rect:[0,0,160,28],fill:"$card"}]}}} function action(){return refresh()}"#;
+    fs::write(fixture.0.join("main.js"),script)?;
+    let error=first_use_report(&path,None).unwrap_err().to_string();
+    assert!(error.contains("sample") && error.contains("save"),"{error}");
+    fs::write(fixture.0.join("main.js"),script.replace("actions:[]","actions:[{id:'save',label:'保存'}]"))?;
+    first_use_report(&path,None)?;
+    Ok(())
+}
+
+#[test]
+fn first_use_lyrics_dynamic_preview_requires_a_click_and_valid_palette()->Result<()>{
+    let fixture=Fixture::new()?;
+    let path=fixture.project("1.0.0")?;
+    let mut m:Value=serde_json::from_str(include_str!("examples/canvas-demo/plugin.json"))?;
+    m["capabilities"]=json!(["status.page","status.canvas","action","lyrics.apply"]);
+    fs::write(&path,m.to_string())?;
+    let script=r##"function refresh(){return {status:{state:"idle",label:"就绪",actions:[{id:"preview-lyrics",label:"预览"}]}}}
+        function action(){let result=refresh();result.previewLyrics={version:2,island:{base:"#123456"}};return result;}"##;
+    let mock=fixture.0.join("mock.json");
+    fs::write(&mock,r#"{"actions":[{"id":"preview-lyrics"}]}"#)?;
+    let entry=fixture.0.join("main.js");
+    fs::write(&entry,script)?;
+    test_project(&path,Some(&mock))?;
+    for bad in [script.replace("preview-lyrics","different"),script.replace("#123456","bad"),
+        script.replace("return {status:",r##"return {previewLyrics:{version:2,island:{base:"#123456"}},status:"##)]{
+        fs::write(&entry,&bad)?;
+        fs::write(&mock,if bad.contains("different"){r#"{"actions":[{"id":"different"}]}"#}else{r#"{"actions":[{"id":"preview-lyrics"}]}"#})?;
+        assert!(test_project(&path,Some(&mock)).is_err());
+    }
+    fs::write(&entry,script)?;
+    m["capabilities"]=json!(["status.page","status.canvas","action"]);
+    fs::write(&path,m.to_string())?;
+    assert!(test_project(&path,Some(&mock)).is_err());
+    Ok(())
+}

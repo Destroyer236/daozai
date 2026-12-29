@@ -434,7 +434,7 @@ fn first_use_mock_clicks_use_visible_actions_and_validate_form_and_storage() -> 
     let path=fixture.0.join("mock.json");
     let mut m:Value=serde_json::from_str(include_str!("examples/canvas-demo/plugin.json"))?;
     m["capabilities"]=json!(["status.page","action","status.canvas","storage"]);
-    m["statusLayout"]=json!({"components":[{"type":"canvas"}]});
+    m["statusLayout"]=json!({"components":[{"type":"canvas"},{"type":"summary"},{"type":"fields"},{"type":"actions"}]});
     fs::write(&manifest,m.to_string())?;
     fs::write(fixture.0.join("cover.png"),include_bytes!("examples/canvas-demo/cover.png"))?;
     fs::write(fixture.0.join("main.js"),r#"
@@ -457,5 +457,9 @@ function action(i) {
     fs::write(&path,json!({"actions":[{"id":"edit"},{"id":"save","form":{"name":"示例"}}]}).to_string())?;
     let report=market::test_project(&manifest,Some(&path))?;
     assert!(report.contains("示例8"),"{report}");
+    m["statusLayout"]=json!({"components":[{"type":"canvas"},{"type":"actions"}]});
+    fs::write(&manifest,m.to_string())?;
+    let error=market::test_project(&manifest,Some(&path)).unwrap_err().to_string();
+    assert!(error.contains("输入框 name 未显示"),"{error}");
     Ok(())
 }

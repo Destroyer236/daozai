@@ -910,21 +910,37 @@ fn smoke(package: &Package) -> Result<()> {
     Ok(())
 }
 
+fn check_first_use_fields(m:&Manifest,output:&super::Output)->Result<()>{
+    let (Some(layout),Some(page))=(&m.status_layout,&output.status) else{return Ok(())};
+    if layout.components.iter().any(|part|matches!(part,crate::plugin_status::StatusComponent::Fields{})){
+        return Ok(());
+    }
+    for field in &page.fields {
+        if layout.active_canvas_fields(page).any(|anchor|anchor.key==field.key){continue;}
+        let action=layout.canvas_fields.iter().find(|a|a.key==field.key).and_then(|a|a.action.as_deref());
+        let tip=action.map(|id|format!("。请核对画布尺寸及 status.actions 中的 {id}")).unwrap_or_default();
+        return Err(fail(&format!("输入框 {} 未显示，需提供可用的 canvasFields 或 fields 组件{tip}",field.key)));
+    }
+    Ok(())
+}
+
 fn first_use_check(package: &Package) -> Result<()> {
     let m = &package.manifest;
     if m.runtime != "js" { return validate_material(package); }
     let values = package.settings_values(&Values::new());
     let today = chrono::Local::now().date_naive().to_string();
     let unconfigured = package.render(&values,&Value::Null,&today)?;
+    check_first_use_fields(m,&unconfigured)?;
     if m.source_kind().is_none() { return Ok(()); }
     let offline = if let Some(sources) = m.network.as_ref().and_then(|n| n.sources.as_ref()) {
         super::SourceInput::Multiple(sources.iter().map(|s| (s.key.clone(),super::SourceInput::Offline)).collect())
     } else { super::SourceInput::Offline };
     let failed = package.render_input(&values,&unconfigured.storage,&today,offline,super::interactions::Call::Refresh)
         .map_err(|e| fail(&format!("数据来源断开时无法刷新：{e}")))?;
-    package.render(&values,&failed.storage,&today)
+    check_first_use_fields(m,&failed)?;
+    let revoked=package.render(&values,&failed.storage,&today)
         .map_err(|e| fail(&format!("撤销权限后无法刷新：{e}")))?;
-    Ok(())
+    check_first_use_fields(m,&revoked)
 }
 
 // 只自动发现项目内的普通文件，避免跟随链接或在开发者目录里递归搜索。
@@ -1061,11 +1077,13 @@ pub(super) fn test_project(path: &Path, mock_path: Option<&Path>) -> Result<Stri
     );
     if mock.actions.len() > 12 { return Err(fail("一次最多模拟 12 次点击")); }
     let run=run.and_then(|(mut output,mut raw)|{
+        check_first_use_fields(manifest,&output)?;
         for (index,action) in mock.actions.iter().enumerate() {
             let call=action.call(output.status.as_ref()).map_err(|error|
                 fail(&format!("第 {} 个模拟动作无效，{error}",index+1)))?;
             (output,raw)=package.render_input_with(&values,&output.storage,&today,SourceInput::Unconfigured,
                 call,Some(&mock),&mut lines).map_err(|error|fail(&format!("第 {} 次模拟点击失败，{error}",index+1)))?;
+            check_first_use_fields(manifest,&output)?;
         }
         Ok((output,raw))
     });
