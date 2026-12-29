@@ -3475,6 +3475,34 @@ fn kugou_position_advances_without_duration_and_respects_pause_and_seek(){
 }
 
 #[test]
+fn music_skip_icons_leave_room_inside_buttons_without_shrinking_hit_areas() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for skin in [crate::model::Skin::Classic,crate::model::Skin::GlassDark] {
+        let mut h=H::new();
+        h.app.settings.skin=skin;
+        h.media=crate::smtc::NowPlaying{source:"QQMusic.exe".into(),title:"Track".into(),artist:"Artist".into(),playback_type:crate::smtc::MediaKind::Music,duration:120.0,volume:Some((60,false)),..Default::default()};
+        h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
+        for x in [162.0,258.0] {
+            let center=H::local(x,118.0);
+            let mut triangles=0;
+            for shape in &h.shapes {
+                if let egui::Shape::Path(p)=&shape.shape {
+                    if p.points.len()==3 && p.points.iter().all(|q|q.distance(center)<13.0) {
+                        triangles+=1;
+                        assert!(p.points.iter().all(|q|q.distance(center)<9.0),"切歌图标贴近按钮边缘");
+                    }
+                }
+            }
+            assert_eq!(triangles,2);
+        }
+        h.click(H::local(149.0,118.0));
+        h.click(H::local(271.0,118.0));
+        assert!(h.cmds.contains(&crate::app::Cmd::Media(crate::smtc::Transport::Prev)));
+        assert!(h.cmds.contains(&crate::app::Cmd::Media(crate::smtc::Transport::Next)));
+    }
+}
+
+#[test]
 fn music_volume_popup_opens_and_mute_restores_the_selected_players_level(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
