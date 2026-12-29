@@ -920,8 +920,9 @@ struct Crop {
     canvas_changed: bool,
     gl: Option<Arc<eframe::glow::Context>>,
     front_ready: bool,
+    request_back: bool,
+    back: Option<(eframe::egui_wgpu::capture::ReadbackRegion,Vec<u8>)>,
     bridge: Option<crate::layered::Layered>,
-    bridge_visible: bool,
     growing_since: Option<Instant>,
     drag_wake: Arc<Mutex<PointerWake>>,
 }
@@ -1329,8 +1330,26 @@ impl Window {
 
     pub fn supports_compact_bounds(&self)->bool {self.crop.supported && self.crop.full.is_some()}
 
+    fn crop_region(&self, surface:[u32;2])->Option<eframe::egui_wgpu::capture::ReadbackRegion> {
+        let (left,top,right,bottom)=self.region;
+        crate::crop_front_buffer::visible_region(surface,RECT{left,top,right,bottom})
+    }
+
+    pub fn capture_crop_frame(&mut self, gl:&eframe::glow::Context, size:[u32;2]) {
+        if !self.crop.request_back {return;}
+        self.crop.back=self.crop_region(size).and_then(|region|{
+            crate::crop_front_buffer::read_region(gl,region,eframe::glow::BACK).map(|raw|(region,raw))
+        });
+        if self.crop.back.is_none() {
+            self.crop.supported=false;
+            self.crop.requested=None;
+        }
+    }
+
     pub fn begin_crop_frame(&mut self, front_ready:bool) {
         self.crop.front_ready=front_ready;
+        if !self.crop.request_back {self.crop.back=None;}
+        self.crop.request_back=false;
         if let Some(start)=self.crop.growing_since {
             if front_ready {
                 self.crop.growing_since=None;
@@ -1341,45 +1360,46 @@ impl Window {
                 self.crop.requested=None;
             }
         }
-        if front_ready && self.crop.bridge_visible {
-            // 新尺寸的主窗口已完成上一帧的交换，旧画面可以撤下。
-            if let Some(layer)=&mut self.crop.bridge {layer.detach(self.hwnd);}
-            self.crop.bridge_visible=false;
+        if front_ready {
+            // 隐藏窗口仍保留系统合成位图，新画面交换完成后连过渡窗口一起释放。
+            if let Some(mut layer)=self.crop.bridge.take() {layer.detach(self.hwnd);}
         }
     }
 
     fn cover_previous_frame(&mut self, current:RECT, timings:&mut WindowUpdateTimings)->bool {
-        use crate::crop_front_buffer::{mask_outside_rect, read_front};
+        use crate::crop_front_buffer::{read_region, usable_transparency};
         let (w,h)=(current.right-current.left,current.bottom-current.top);
-        if !self.crop.front_ready || self.crop.bridge_visible {
+        if !self.crop.front_ready || self.crop.bridge.is_some() {
             return false;
         }
         let start=Instant::now();
-        // 仅收紧外框交接时需要前缓冲，分层窗口接手后无需常驻整张画布。
-        let mut pixels=Vec::new();
-        let read=self.crop.gl.as_ref().is_some_and(|gl|read_front(gl,w,h,&mut pixels));
-        timings.gl_readback=start.elapsed();
-        if !read {return false;}
-        let overlay_start=Instant::now();
-        let (l,t,r,b)=self.region;
-        if !mask_outside_rect(&mut pixels,w,h,RECT{left:l,top:t,right:r,bottom:b}) {
-            timings.crop_overlay=overlay_start.elapsed();
-            return false;
-        }
-        if self.crop.bridge.is_none() {
-            if let Ok(layered) = crate::layered::Layered::new() {
-                self.apply_capture_to_new_window(layered.display(), "岛仔裁剪过渡窗口");
-                self.crop.bridge = Some(layered);
+        // 部分驱动读出的前缓冲全透明。只在收紧外框时重试一次，核对刚交换的画面。
+        let Some(region)=self.crop_region([w as u32,h as u32]) else{return false;};
+        let pixels=if let Some((captured,raw))=self.crop.back.take() {
+            if captured!=region {return false;}
+            raw
+        } else {
+            let Some(gl)=&self.crop.gl else{return false;};
+            let Some(front)=read_region(gl,region,eframe::glow::FRONT) else{return false;};
+            if front.iter().all(|&v|v==0) {
+                self.crop.request_back=true;
+                return false;
             }
-        }
-        let targets = self.capture_targets();
-        let hwnd = self.hwnd;
-        let Some(layer)=&mut self.crop.bridge else {
+            front
+        };
+        if !usable_transparency(&pixels) {return false;}
+        timings.gl_readback=start.elapsed();
+        let overlay_start=Instant::now();
+        let Ok(mut layer)=crate::layered::Layered::new() else {
             timings.crop_overlay=overlay_start.elapsed();
             return false;
         };
-        let shown = matches!(self.capture_exclusion.render(targets, None, || {
-            layer.cover(hwnd, [w as usize, h as usize], &pixels)
+        let target = capture::Target { hwnd: layer.display(), name: "岛仔裁剪过渡窗口" };
+        self.apply_capture_to_new_window(target.hwnd,target.name);
+        let targets = self.capture_targets();
+        let hwnd = self.hwnd;
+        let shown = matches!(self.capture_exclusion.render(targets, Some(target), || {
+            layer.cover(hwnd, region, &pixels)
         }), Ok(true));
         timings.crop_overlay=overlay_start.elapsed();
         let ready=shown && {
@@ -1388,8 +1408,7 @@ impl Window {
             timings.dwm_flush=start.elapsed();
             ready
         };
-        if !ready {layer.detach(self.hwnd);}
-        self.crop.bridge_visible=ready;
+        if ready {self.crop.bridge=Some(layer);} else {layer.detach(self.hwnd);}
         ready
     }
 
@@ -1465,10 +1484,7 @@ impl Window {
     }
 
     fn restore_full_canvas(&mut self, canvas:RECT)->bool {
-        if self.crop.bridge_visible {
-            if let Some(layer)=&mut self.crop.bridge {layer.detach(self.hwnd);}
-            self.crop.bridge_visible=false;
-        }
+        if let Some(mut layer)=self.crop.bridge.take(){layer.detach(self.hwnd);}
         // 前缓冲不可用时直接恢复外框，旧剪区和输入坐标在本帧重算。
         if unsafe {SetWindowPos(self.hwnd,None,canvas.left,canvas.top,canvas.right-canvas.left,canvas.bottom-canvas.top,
             SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOCOPYBITS)}.is_err() {return false;}
@@ -1689,12 +1705,12 @@ impl Window {
                 };
                 if target!=current {
                     resized=self.crop.supported && self.resize_crop(canvas,current,target,frame,&mut timings);
-                    if !resized {
+                    if !resized && !self.crop.request_back {
                         self.crop.supported=false;
                         self.crop.requested=None;
                     }
                     // 正常切换在下一帧结束交接，失败时本帧直接恢复固定外框。
-                    if resized || self.crop.applied.is_some() && self.restore_full_canvas(canvas) {
+                    if self.crop.request_back || resized || self.crop.applied.is_some() && self.restore_full_canvas(canvas) {
                         wait=Some(Duration::ZERO);
                     }
                 }
@@ -1779,7 +1795,7 @@ impl Window {
         let outline_clip=self.opaque_surface && !hold_startup && !matches!(self.layering,Layering::Active(_));
         // 可靠的透明合成直接绘制软边，分层显示和不透明兜底仍使用原有的输入轮廓。
         let feather=resident_key.is_some() && !self.opaque_surface;
-        let covered_resize=resized && self.crop.bridge_visible
+        let covered_resize=resized && self.crop.bridge.is_some()
             || self.crop.growing_since.is_some() && r.0<r.2 && r.1<r.3;
         match resident_key.or_else(||glass.filter(|_|outline_clip).map(|shapes|glass_key(shapes,ppp))) {
             Some(key) => {
@@ -1807,7 +1823,7 @@ impl Window {
         unsafe { apply_style(self.hwnd, editing, raise) };
         if let Layering::Active(layered)=&mut self.layering {layered.sync(self.hwnd,raise);}
         if raise {self.yield_to_meeting_bar();}
-        let keep_layered = self.crop.bridge_visible || matches!(self.layering, Layering::Active(_));
+        let keep_layered = self.crop.bridge.is_some() || matches!(self.layering, Layering::Active(_));
         let hold = CLICK_THROUGH_HOLD.get();
         if hold.hwnd == self.hwnd {
             CLICK_THROUGH_HOLD.set(ClickThroughHold {
@@ -1860,7 +1876,7 @@ impl Window {
                 }
             }
             // WS_EX_TRANSPARENT 也会透传触摸，此处由 WM_NCHITTEST 单独放行鼠标。
-            let keep_layered = self.crop.bridge_visible || matches!(self.layering, Layering::Active(_));
+            let keep_layered = self.crop.bridge.is_some() || matches!(self.layering, Layering::Active(_));
             set_mouse_passthrough_style(self.hwnd, false, keep_layered);
         }
     }

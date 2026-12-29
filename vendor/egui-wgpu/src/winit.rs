@@ -15,6 +15,33 @@ use std::{
 static SURFACE_FAILURES: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
 static SKIPPED_FRAME_SUBMISSIONS: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(windows)]
+fn window_present_mode(
+    viewport: ViewportId, backend: wgpu::Backend, vendor: u32, mode: wgpu::PresentMode,
+) -> wgpu::PresentMode {
+    // Intel 的 Windows Vulkan 驱动在反复销毁 FIFO 子窗时会遗留事件句柄。
+    // 只调整自动模式下的子窗，主窗与显式指定的模式保持原样。
+    if viewport != ViewportId::ROOT && backend == wgpu::Backend::Vulkan
+        && vendor == 0x8086 && mode == wgpu::PresentMode::AutoVsync
+    {
+        wgpu::PresentMode::AutoNoVsync
+    } else {
+        mode
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_intel_vulkan_secondary_windows_use_automatic_nonblocking_present() {
+    use wgpu::{Backend::{Dx12, Vulkan}, PresentMode::{AutoNoVsync, AutoVsync, Fifo}};
+    let settings = ViewportId::from_hash_of("settings");
+    assert_eq!(window_present_mode(settings, Vulkan, 0x8086, AutoVsync), AutoNoVsync);
+    assert_eq!(window_present_mode(ViewportId::ROOT, Vulkan, 0x8086, AutoVsync), AutoVsync);
+    assert_eq!(window_present_mode(settings, Dx12, 0x8086, AutoVsync), AutoVsync);
+    assert_eq!(window_present_mode(settings, Vulkan, 0x10de, AutoVsync), AutoVsync);
+    assert_eq!(window_present_mode(settings, Vulkan, 0x8086, Fifo), Fifo);
+}
+
 #[cfg(all(windows, feature = "surface-test"))]
 mod surface_recovery_test;
 #[cfg(all(windows, feature = "surface-test"))]
@@ -233,6 +260,10 @@ pub struct Painter {
     depth_format: Option<wgpu::TextureFormat>,
     screen_capture_state: Option<CaptureState>,
     capture_retry_at: Option<web_time::Instant>,
+    last_presented: bool,
+    layer_texture: Option<wgpu::Texture>,
+    #[cfg(windows)]
+    layer_failed: bool,
 
     instance: wgpu::Instance,
     render_state: Option<RenderState>,
@@ -282,6 +313,10 @@ impl Painter {
             depth_format,
             screen_capture_state: None,
             capture_retry_at: None,
+            last_presented: false,
+            layer_texture: None,
+            #[cfg(windows)]
+            layer_failed: false,
 
             instance,
             render_state: None,
@@ -313,6 +348,7 @@ impl Painter {
     }
 
     fn configure_surface(
+        viewport_id: ViewportId,
         surface_state: &SurfaceState,
         render_state: &RenderState,
         config: &WgpuConfiguration,
@@ -322,10 +358,19 @@ impl Painter {
         let width = surface_state.width;
         let height = surface_state.height;
 
+        #[cfg(windows)]
+        let adapter = render_state.adapter.get_info();
+        #[cfg(windows)]
+        let present_mode = window_present_mode(viewport_id, adapter.backend, adapter.vendor, config.present_mode);
+        #[cfg(not(windows))]
+        let present_mode = {
+            let _ = viewport_id;
+            config.present_mode
+        };
         let mut surf_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: render_state.target_format,
-            present_mode: config.present_mode,
+            present_mode,
             alpha_mode: surface_state.alpha_mode,
             view_formats: vec![render_state.target_format],
             ..surface_state
@@ -348,9 +393,14 @@ impl Painter {
             );
         }
 
-        surface_state
-            .surface
-            .configure(&render_state.device, &surf_config);
+        // 普通 DX12 窗口可以在呈现前直接读回；透明合成和不支持复制的表面沿用原路径。
+        #[cfg(windows)]
+        if adapter.backend == wgpu::Backend::Dx12
+            && surface_state.surface.get_capabilities(&render_state.adapter).usages.contains(wgpu::TextureUsages::COPY_SRC)
+        {
+            surf_config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
+        surface_state.surface.configure(&render_state.device, &surf_config);
         Ok(())
     }
 
@@ -580,7 +630,7 @@ impl Painter {
         surface_state.width = width;
         surface_state.height = height;
 
-        Self::configure_surface(surface_state, render_state, &self.configuration)?;
+        Self::configure_surface(viewport_id, surface_state, render_state, &self.configuration)?;
 
         if let Some(depth_format) = self.depth_format {
             self.depth_texture_view.insert(
@@ -643,7 +693,11 @@ impl Painter {
     ) {
         profiling::function_scope!();
 
-        if self.surfaces.contains_key(&viewport_id) {
+        if let Some(surface) = self.surfaces.get(&viewport_id) {
+            // 同尺寸通知仍触发重绘。跳过重复分配，表面丢失时由取帧错误路径单独重建。
+            if cfg!(windows) && (surface.width, surface.height) == (width_in_pixels.get(), height_in_pixels.get()) {
+                return;
+            }
             if let Err(error) = self.resize_and_generate_depth_texture_view_and_msaa_view(
                 viewport_id,
                 width_in_pixels,
@@ -694,7 +748,7 @@ impl Painter {
         textures_delta: &epaint::textures::TexturesDelta,
         capture_data: Vec<UserData>,
     ) -> f32 {
-        self.paint_and_update_textures_with_readback_region(
+        self.paint(
             viewport_id,
             pixels_per_point,
             clear_color,
@@ -702,7 +756,61 @@ impl Painter {
             textures_delta,
             capture_data,
             None,
+            false,
         )
+    }
+
+    /// 使用单独的分层窗口显示时，将可见部分直接画进等大的小纹理。
+    /// 仅移动本帧三角网格的坐标。原窗口的输入、命中区、输入法仍以完整画布为准。
+    #[cfg(windows)]
+    fn prepare_layer(
+        &mut self,
+        region: ReadbackRegion,
+        pixels_per_point: f32,
+        primitives: &mut [epaint::ClippedPrimitive],
+    ) -> bool {
+        let Some(surface) = self.surfaces.get(&ViewportId::ROOT) else { return false; };
+        if self.layer_failed || self.msaa_samples > 1 || self.depth_format.is_some()
+            || !region.is_crop_of([surface.width, surface.height])
+            || primitives.iter().any(|p| matches!(p.primitive, epaint::Primitive::Callback(_))) {
+            return false;
+        }
+        let Some(state) = self.render_state.as_ref() else { return false; };
+        let [width, height] = region.size;
+        if self.layer_texture.as_ref().is_none_or(|t| {
+            t.width() != width || t.height() != height || t.format() != state.target_format
+        }) {
+            let device = &state.device;
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("layered_readback"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: state.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let memory = pollster::block_on(device.pop_error_scope());
+            let validation = pollster::block_on(device.pop_error_scope());
+            if let Some(error) = memory.or(validation) {
+                log::warn!("无法创建分层画布，恢复窗口读回：{error}");
+                self.layer_failed = true;
+                return false;
+            }
+            self.layer_texture = Some(texture);
+        }
+        let [x, y] = region.origin;
+        let delta = -egui::vec2(x as f32, y as f32) / pixels_per_point;
+        for primitive in primitives {
+            primitive.clip_rect = primitive.clip_rect.translate(delta);
+            if let epaint::Primitive::Mesh(mesh) = &mut primitive.primitive {
+                mesh.translate(delta);
+            }
+        }
+        true
     }
 
     /// 仅当这一帧只有一项截图请求时，允许按指定的物理像素裁区读回。
@@ -712,18 +820,48 @@ impl Painter {
         viewport_id: ViewportId,
         pixels_per_point: f32,
         clear_color: [f32; 4],
+        clipped_primitives: &mut [epaint::ClippedPrimitive],
+        textures_delta: &epaint::textures::TexturesDelta,
+        capture_data: Vec<UserData>,
+        readback_region: Option<ReadbackRegion>,
+        layered_only: bool,
+    ) -> f32 {
+        let readback_region = readback_region.filter(|_| capture_data.len() == 1);
+        #[cfg(windows)]
+        let layer = layered_only && viewport_id == ViewportId::ROOT && readback_region
+            .is_some_and(|crop| self.prepare_layer(crop, pixels_per_point, clipped_primitives));
+        #[cfg(not(windows))]
+        let layer = false;
+        if !layer && viewport_id == ViewportId::ROOT {
+            self.layer_texture = None;
+        }
+        self.paint(viewport_id, pixels_per_point, clear_color, clipped_primitives,
+            textures_delta, capture_data, readback_region, layer)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint(
+        &mut self,
+        viewport_id: ViewportId,
+        pixels_per_point: f32,
+        clear_color: [f32; 4],
         clipped_primitives: &[epaint::ClippedPrimitive],
         textures_delta: &epaint::textures::TexturesDelta,
         capture_data: Vec<UserData>,
         readback_region: Option<ReadbackRegion>,
+        layer: bool,
     ) -> f32 {
         profiling::function_scope!();
-        let readback_region = readback_region.filter(|_| capture_data.len() == 1);
+        self.last_presented = false;
 
         // 在途读回已达上限时本帧不截图，丢弃这次请求，由调用方下一帧重新请求。
         let capture = !capture_data.is_empty()
             && self.capture_retry_at.is_none_or(|at| web_time::Instant::now() >= at)
             && self.screen_capture_state.as_ref().is_none_or(CaptureState::can_capture);
+        if layer && !capture {
+            self.update_textures(textures_delta);
+            return 0.0;
+        }
         let mut vsync_sec = 0.0;
 
         let Some(render_state) = self.render_state.as_mut() else {
@@ -742,7 +880,7 @@ impl Painter {
 
         // Upload all resources for the GPU.
         let screen_descriptor = renderer::ScreenDescriptor {
-            size_in_pixels: [surface_state.width, surface_state.height],
+            size_in_pixels: if layer { readback_region.unwrap().size } else { [surface_state.width, surface_state.height] },
             pixels_per_point,
         };
 
@@ -766,7 +904,7 @@ impl Painter {
             )
         };
 
-        let output_frame = {
+        let output_frame = if layer { Ok(None) } else {
             profiling::scope!("get_current_texture");
             // This is what vsync-waiting happens on my Mac.
             let start = web_time::Instant::now();
@@ -778,7 +916,7 @@ impl Painter {
             #[cfg(not(all(windows, feature = "surface-test")))]
             let output_frame = surface_state.surface.get_current_texture();
             vsync_sec += start.elapsed().as_secs_f32();
-            output_frame
+            output_frame.map(Some)
         };
 
         let free_textures = |state: &RenderState| {
@@ -821,7 +959,7 @@ impl Painter {
                 if surface_state.dcomp.is_some() {
                     self.direct_composition_error = match err {
                         _ if stalled || matches!(err, wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                            Self::configure_surface(surface_state, render_state, &self.configuration)
+                            Self::configure_surface(viewport_id, surface_state, render_state, &self.configuration)
                                 .err()
                         }
                         _ => None,
@@ -834,7 +972,7 @@ impl Painter {
                     SurfaceErrorAction::RecreateSurface
                 ) {
                     if let Err(error) =
-                        Self::configure_surface(surface_state, render_state, &self.configuration)
+                        Self::configure_surface(viewport_id, surface_state, render_state, &self.configuration)
                     {
                         log::warn!("{error}");
                     }
@@ -846,16 +984,20 @@ impl Painter {
         let mut capture_buffer = None;
         {
             let renderer = render_state.renderer.read();
+            let texture = match &output_frame {
+                Some(frame) => &frame.texture,
+                None => self.layer_texture.as_ref().unwrap(),
+            };
 
             let target_texture = if capture {
                 let capture_state = self.screen_capture_state.get_or_insert_with(|| {
-                    CaptureState::new(&render_state.device, &output_frame.texture)
+                    CaptureState::new(&render_state.device, texture)
                 });
-                capture_state.update(&render_state.device, &output_frame.texture);
+                capture_state.update(&render_state.device, texture);
 
-                &capture_state.texture
+                capture_state.render_target(texture)
             } else {
-                &output_frame.texture
+                texture
             };
             let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -908,12 +1050,13 @@ impl Painter {
 
             if capture {
                 if let Some(capture_state) = &mut self.screen_capture_state {
-                    capture_buffer = capture_state.copy_textures_with_region(
-                        &render_state.device,
-                        &output_frame,
-                        &mut encoder,
-                        readback_region,
-                    );
+                    capture_buffer = if let Some(frame) = &output_frame {
+                        capture_state.copy_textures_with_region(&render_state.device, frame, &mut encoder, readback_region)
+                    } else {
+                        // 小画布原点已平移到 (0,0)，回包仍带完整窗口中的位置。
+                        capture_state.copy_to_buffer(&render_state.device, &mut encoder, texture, None)
+                            .map(|buffer| (buffer, readback_region))
+                    };
                     // 避免按刷新率重复申请。补回 egui 预扣的一帧，防止空闲重绘早于重试时间。
                     self.capture_retry_at = capture_buffer.is_none().then(|| {
                         use std::time::Duration;
@@ -961,19 +1104,26 @@ impl Painter {
             }
         }
 
-        {
+        if let Some(output_frame) = output_frame {
             profiling::scope!("present");
             // wgpu doesn't document where vsync can happen. Maybe here?
             let start = web_time::Instant::now();
             output_frame.present();
+            self.last_presented = true;
             vsync_sec += start.elapsed().as_secs_f32();
         }
 
         vsync_sec
     }
 
+    /// 刚才的绘制是否已提交到窗口。超时或表面失效时不能沿用这一帧。
+    pub fn last_presented(&self) -> bool { self.last_presented }
+
     /// Call this at the beginning of each frame to receive the requested screenshots.
     pub fn handle_screenshots(&self, events: &mut Vec<Event>) {
+        if let (Some(capture), Some(state)) = (&self.screen_capture_state, &self.render_state) {
+            capture.poll_for_input(&state.device);
+        }
         for (viewport_id, user_data, screenshot) in self.capture_rx.try_iter() {
             let screenshot = Arc::new(screenshot);
             for data in user_data {

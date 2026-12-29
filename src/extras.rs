@@ -1139,6 +1139,17 @@ pub(crate) fn parse_due(value: &str, today: &str) -> Option<String> {
 mod tests {
     use super::*;
     #[test]
+    fn blank_setting_label_keeps_identical_frames_comparable(){
+        let ctx=egui::Context::default();
+        let frame=ctx.run(Default::default(),|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                settings_control_row(ui,"",SETTINGS_LABEL_W,|ui|ui.label("Ctrl"));
+            });
+        });
+        assert!(frame.shapes==frame.shapes.clone(),"空白标签不应生成含 NaN 坐标的绘图指令");
+    }
+
+    #[test]
     fn island_size_drag_commits_only_on_release(){
         let ctx=egui::Context::default();let mut value=100;
         let pos=egui::pos2(30.0,30.0);let end=egui::pos2(200.0,30.0);
@@ -2019,6 +2030,8 @@ pub(crate) fn settings_control_row(ui:&mut egui::Ui,title:&str,label_width:f32,c
         // 同一张卡片里的控件左缘对齐：标签列至少 SETTINGS_LABEL_W。
         let (label_rect,_)=ui.allocate_exact_size(egui::vec2(label_width.max(SETTINGS_LABEL_W),30.0),egui::Sense::hover());
         let content=controls(ui);
+        // 无标题的续行仍占用标签列。空字形没有可用的中心坐标。
+        if title.trim().is_empty(){return content;}
         let color=ui.visuals().text_color();
         let text=ui.painter().layout_no_wrap(title.to_owned(),egui::TextStyle::Body.resolve(ui.style()),color);
         ui.painter().galley(egui::pos2(label_rect.left(),content.rect.center().y-text.mesh_bounds.center().y),text,color);

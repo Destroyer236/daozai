@@ -112,6 +112,7 @@ struct Viewport {
     info: ViewportInfo,
     actions_requested: HashSet<egui_winit::ActionRequested>,
     root_surface_size: Option<[u32; 2]>,
+    immediate_frame: super::epi_integration::ImmediateFrame,
     root_front_size: Option<[u32; 2]>,
 
     /// The user-callback that shows the ui.
@@ -525,13 +526,15 @@ impl GlowWinitRunning<'_> {
         frame_timer.start();
 
         {
-            let glutin = self.glutin.borrow();
-            let viewport = &glutin.viewports[&viewport_id];
+            let mut glutin = self.glutin.borrow_mut();
+            let viewport = glutin.viewports.get_mut(&viewport_id).unwrap();
             let is_immediate = viewport.viewport_ui_cb.is_none();
             if is_immediate && viewport_id != ViewportId::ROOT {
+                viewport.immediate_frame = Default::default();
+                let parent = viewport.ids.parent;
                 // This will only happen if this is an immediate viewport.
                 // That means that the viewport cannot be rendered by itself and needs his parent to be rendered.
-                if let Some(parent_viewport) = glutin.viewports.get(&viewport.ids.parent) {
+                if let Some(parent_viewport) = glutin.viewports.get(&parent) {
                     if let Some(window) = parent_viewport.window.as_ref() {
                         return Ok(EventResult::RepaintNext(window.id()));
                     }
@@ -644,6 +647,9 @@ impl GlowWinitRunning<'_> {
         } = full_output;
 
         glutin.remove_viewports_not_in(&viewport_output);
+        if !textures_delta.is_empty() {
+            for v in glutin.viewports.values_mut() { v.immediate_frame = Default::default(); }
+        }
 
         let GlutinWindowContext {
             viewports,
@@ -709,6 +715,11 @@ impl GlowWinitRunning<'_> {
             &clipped_primitives,
             &textures_delta,
         );
+
+        #[cfg(windows)]
+        if viewport_id == ViewportId::ROOT {
+            app.before_root_gl_swap(painter.gl(), screen_size_in_pixels);
+        }
 
         {
             for action in viewport.actions_requested.drain() {
@@ -1124,6 +1135,7 @@ impl GlutinWindowContext {
                 info,
                 actions_requested: Default::default(),
                 root_surface_size: None,
+                immediate_frame: Default::default(),
                 root_front_size: None,
                 viewport_ui_cb: None,
                 gl_surface: None,
@@ -1287,6 +1299,7 @@ impl GlutinWindowContext {
 
             viewport.gl_surface = Some(gl_surface);
             viewport.root_front_size = None;
+            viewport.immediate_frame = Default::default();
 
             self.current_gl_context = Some(current_gl_context);
         }
@@ -1303,6 +1316,7 @@ impl GlutinWindowContext {
         for viewport in self.viewports.values_mut() {
             viewport.gl_surface = None;
             viewport.root_front_size = None;
+            viewport.immediate_frame = Default::default();
             viewport.window = None;
         }
         self.current_viewport = None;
@@ -1464,6 +1478,7 @@ fn initialize_or_update_viewport<'a>(
                 info: Default::default(),
                 actions_requested: Default::default(),
                 root_surface_size: None,
+                immediate_frame: Default::default(),
                 root_front_size: None,
                 viewport_ui_cb,
                 window: None,
@@ -1492,6 +1507,7 @@ fn initialize_or_update_viewport<'a>(
                 viewport.egui_winit = None;
                 viewport.gl_surface = None;
                 viewport.root_front_size = None;
+                viewport.immediate_frame = Default::default();
                 if *current_viewport == Some(ids.this) {
                     *current_viewport = None;
                 }
@@ -1585,9 +1601,10 @@ fn render_immediate_viewport(
 
     // ---------------------------------------------------
 
-    let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
-
     let mut glutin = glutin.borrow_mut();
+    if !textures_delta.is_empty() {
+        for v in glutin.viewports.values_mut() { v.immediate_frame = Default::default(); }
+    }
 
     let GlutinWindowContext {
         current_gl_context,
@@ -1613,35 +1630,39 @@ fn render_immediate_viewport(
 
     let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
 
-    change_gl_context(current_gl_context, not_current_gl_context, current_viewport, viewport_id, gl_surface);
+    if !viewport.immediate_frame.unchanged(screen_size_in_pixels, pixels_per_point, &shapes) {
+        let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+        change_gl_context(current_gl_context, not_current_gl_context, current_viewport, viewport_id, gl_surface);
 
-    let current_gl_context = current_gl_context.as_ref().unwrap();
+        let current_gl_context = current_gl_context.as_ref().unwrap();
 
-    if !gl_surface.is_current(current_gl_context) {
-        log::error!(
-            "egui::show_viewport_immediate: viewport {:?} ({:?}) was not created on main thread.",
-            viewport.ids.this,
-            viewport.builder.title
+        if !gl_surface.is_current(current_gl_context) {
+            log::error!(
+                "egui::show_viewport_immediate: viewport {:?} ({:?}) was not created on main thread.",
+                viewport.ids.this,
+                viewport.builder.title
+            );
+        }
+
+        egui_glow::painter::clear(
+            painter.borrow().gl(),
+            screen_size_in_pixels,
+            [0.0, 0.0, 0.0, 0.0],
         );
-    }
 
-    egui_glow::painter::clear(
-        painter.borrow().gl(),
-        screen_size_in_pixels,
-        [0.0, 0.0, 0.0, 0.0],
-    );
+        painter.borrow_mut().paint_and_update_textures(
+            screen_size_in_pixels,
+            pixels_per_point,
+            &clipped_primitives,
+            &textures_delta,
+        );
 
-    painter.borrow_mut().paint_and_update_textures(
-        screen_size_in_pixels,
-        pixels_per_point,
-        &clipped_primitives,
-        &textures_delta,
-    );
-
-    {
-        profiling::scope!("swap_buffers");
-        if let Err(err) = gl_surface.swap_buffers(current_gl_context) {
-            log::error!("swap_buffers failed: {err}");
+        {
+            profiling::scope!("swap_buffers");
+            if let Err(err) = gl_surface.swap_buffers(current_gl_context) {
+                viewport.immediate_frame = Default::default();
+                log::error!("swap_buffers failed: {err}");
+            }
         }
     }
 
