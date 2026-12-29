@@ -109,7 +109,7 @@ impl App {
                     body: String::new(),
                     page: usize::MAX,
                     at: self.t,
-                    duration: 4.5,
+                    duration: f64::from(self.settings.notification_duration_ds) / 10.0,
                     bluetooth: None,
                     meeting: None,
                     unread: None,
@@ -573,6 +573,19 @@ mod tests {
 
     fn completion(id: &str) -> Event {
         Event::Completed(notice("example.agent", id))
+    }
+
+    #[test]
+    fn plugin_notice_uses_the_selected_banner_duration() {
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        for ds in [45, 80, 120] {
+            let mut app = App::new(&egui::Context::default(), Default::default());
+            app.settings.notifications = true;
+            app.settings.notification_duration_ds = ds;
+            app.receive_plugin_notice(completion("duration"));
+            app.tick_alerts();
+            assert_eq!(app.notice.as_ref().unwrap().duration, f64::from(ds) / 10.0);
+        }
     }
 
     #[test]
