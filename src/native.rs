@@ -1641,6 +1641,7 @@ impl Window {
     ) -> (Option<Duration>, WindowUpdateTimings) {
         let mut timings=WindowUpdateTimings::default();
         let mut stage_start=Instant::now();
+        self.capture_exclusion.recheck(stage_start, self.capture_targets());
         TOUCH_PPP.store(ppp.to_bits(), Ordering::Relaxed);
         let mut stage_elapsed=||{
             let now=Instant::now();
