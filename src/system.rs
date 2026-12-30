@@ -25,6 +25,7 @@ use windows::UI::Notifications::Management::{
 };
 use windows::UI::Notifications::{NotificationKinds, UserNotification, UserNotificationChangedEventArgs};
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+use windows::Networking::Connectivity::{NetworkInformation,NetworkStatusChangedEventHandler};
 
 #[path="notification_wake.rs"]
 pub(crate) mod notification_wake;
@@ -49,6 +50,50 @@ pub struct Observation {
     pub plugin_input_state: crate::input::PluginInputState,
 }
 
+// 事件可能成批到达，只在原有设备采样点合并查询。订阅失败时沿用原频率。
+struct NetworkWatch {
+    token:Option<EventRegistrationToken>,
+    changed:Arc<std::sync::atomic::AtomicBool>,
+    checked:crate::poll_clock::PollClock,
+}
+impl NetworkWatch {
+    fn start()->Self {
+        let changed=Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal=changed.clone();
+        let token=NetworkInformation::NetworkStatusChanged(&NetworkStatusChangedEventHandler::new(move |_|{
+            signal.store(true,std::sync::atomic::Ordering::Release);
+            Ok(())
+        })).ok();
+        Self{token,changed,checked:Default::default()}
+    }
+
+    fn due(&mut self)->bool {
+        if self.token.is_none() || self.changed.swap(false,std::sync::atomic::Ordering::AcqRel) || self.checked.ready(Duration::from_secs(15)) {
+            self.checked=crate::poll_clock::PollClock::now();
+            return true;
+        }
+        false
+    }
+}
+impl Drop for NetworkWatch {
+    fn drop(&mut self) {
+        if let Some(token)=self.token.take(){let _=NetworkInformation::RemoveNetworkStatusChanged(token);}
+    }
+}
+
+#[test]
+fn network_changes_are_coalesced_and_failed_subscription_keeps_polling(){
+    let mut watch=NetworkWatch{token:Some(Default::default()),changed:Arc::default(),checked:Default::default()};
+    let initial=watch.due();
+    let steady=watch.due();
+    for _ in 0..3 {watch.changed.store(true,std::sync::atomic::Ordering::Release);}
+    let change=watch.due();
+    let repeated=watch.due();
+    watch.token=None;
+    assert!(initial && !steady && change && !repeated);
+    assert!(watch.due() && watch.due());
+}
+
 /// 跨进程输入法查询和 COM 状态采样留在后台，只在状态改变时唤醒界面。
 pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::input::State>)->Receiver<Observation> {
     let(tx,rx)=mpsc::sync_channel(1);
@@ -63,6 +108,7 @@ pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::in
         let mut input_at=sampled;
         let mut controls_at=sampled;
         let mut meter=None;
+        let mut network=None;
         loop {
             if controls_at.ready(Duration::from_millis(100)) {
                 controls_at=crate::poll_clock::PollClock::now();
@@ -79,6 +125,7 @@ pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::in
             }
             if sampled.ready(Duration::from_millis(500)){
                 current.system.refresh_devices(&mut meter);
+                if network.get_or_insert_with(NetworkWatch::start).due(){current.system.refresh_network();}
                 sampled=crate::poll_clock::PollClock::now();
             }
             // 音量单独采样，复用默认端点，避免频繁查询网络、锁定键和音频设备。
@@ -107,6 +154,7 @@ impl Snapshot {
         let mut state=Self::default();
         let mut meter=None;
         state.refresh_devices(&mut meter);
+        state.refresh_network();
         state.sample_volume(&mut meter);
         state
     }
@@ -122,18 +170,21 @@ impl Snapshot {
             if meter.is_none() || audio_endpoint.is_none() || self.audio_endpoint!=audio_endpoint {
                 *meter=device.and_then(|d|d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL,None).ok());
             }
-            let profile=windows::Networking::Connectivity::NetworkInformation::GetInternetConnectionProfile().ok();
-            let network=profile.as_ref().and_then(|p|p.GetNetworkConnectivityLevel().ok()).is_some_and(|v|v==windows::Networking::Connectivity::NetworkConnectivityLevel::InternetAccess);
-            let network_kind=profile.as_ref().map(|p| {
-                if p.IsWlanConnectionProfile().unwrap_or(false){NetworkKind::Wifi}
-                else if p.NetworkAdapter().ok().and_then(|a|a.IanaInterfaceType().ok())==Some(6){NetworkKind::Ethernet}
-                else{NetworkKind::Other}
-            }).unwrap_or_default();
             // 采样线程没有窗口循环，先检查自己的消息队列，再读取三个锁定键的切换位。
             let _=PeekMessageW(&mut MSG::default(),None,WM_KEYFIRST,WM_KEYLAST,PM_NOREMOVE);
             let toggled=|key:windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY|GetKeyState(i32::from(key.0))&1!=0;
-            *self=Self{volume:None,audio_endpoint,network,network_kind,caps:toggled(VK_CAPITAL),num:toggled(VK_NUMLOCK),scroll:toggled(VK_SCROLL)};
+            *self=Self{volume:None,audio_endpoint,caps:toggled(VK_CAPITAL),num:toggled(VK_NUMLOCK),scroll:toggled(VK_SCROLL),..*self};
         }
+    }
+
+    fn refresh_network(&mut self) {
+        let profile=NetworkInformation::GetInternetConnectionProfile().ok();
+        self.network=profile.as_ref().and_then(|p|p.GetNetworkConnectivityLevel().ok()).is_some_and(|v|v==windows::Networking::Connectivity::NetworkConnectivityLevel::InternetAccess);
+        self.network_kind=profile.as_ref().map(|p| {
+            if p.IsWlanConnectionProfile().unwrap_or(false){NetworkKind::Wifi}
+            else if p.NetworkAdapter().ok().and_then(|a|a.IanaInterfaceType().ok())==Some(6){NetworkKind::Ethernet}
+            else{NetworkKind::Other}
+        }).unwrap_or_default();
     }
 
     fn sample_volume(&mut self, meter:&mut Option<IAudioEndpointVolume>) {

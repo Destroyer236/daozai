@@ -216,7 +216,7 @@ impl WebPainter for WebPainterWgpu {
                     });
                     capture_state.update(&render_state.device, &output_frame.texture);
 
-                    &capture_state.texture
+                    capture_state.render_target(&output_frame.texture)
                 } else {
                     &output_frame.texture
                 };

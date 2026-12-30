@@ -148,6 +148,10 @@ pub trait App {
     /// (A "viewport" in egui means an native OS window).
     fn update(&mut self, ctx: &egui::Context, frame: &mut Frame);
 
+    /// 主窗口绘制完成、交换缓冲前，允许应用读取即将显示的局部画面。
+    #[cfg(all(windows, feature = "glow"))]
+    fn before_root_gl_swap(&mut self, _gl: &glow::Context, _size: [u32; 2]) {}
+
     /// Get a handle to the app.
     ///
     /// Can be used from web to interact or other external context.
@@ -628,6 +632,9 @@ pub struct Frame {
     /// 根窗口上一帧已交换，并且当前更新可在原客户区读取该前缓冲。
     #[cfg(not(target_arch = "wasm32"))]
     pub root_gl_front_ready: bool,
+    /// 根窗口已由分层窗口接管，未请求读回的帧只需同步纹理。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub root_layered_only: bool,
     /// 原生交互截图已按应用指定的时刻开始这一帧，后续限帧沿用同一起点。
     #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
     pub interactive_frame_start: Option<std::time::Instant>,
@@ -691,6 +698,8 @@ impl Frame {
             root_window_offset: None,
             #[cfg(not(target_arch = "wasm32"))]
             root_gl_front_ready: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            root_layered_only: false,
             #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
             interactive_frame_start: None,
             #[cfg(feature = "glow")]

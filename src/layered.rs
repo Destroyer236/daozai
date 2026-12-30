@@ -19,13 +19,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// 岛仔窗口的整体不透明度：1/255 仍可命中，交换链画面肉眼不可见。
 pub(crate) const OWNER_ALPHA: u8 = 1;
 
-/// 读回画面的哈希：画面没变时不必重设分层窗口，也不再请求下一次读回。
-pub fn image_hash(size: [usize; 2], rgba: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ ((size[0] as u64) << 32 | size[1] as u64);
-    for p in rgba.chunks_exact(8) {
-        h = (h ^ u64::from_le_bytes(p.try_into().unwrap())).wrapping_mul(0x0000_0100_0000_01b3);
+/// 换成 Windows 位图的 BGRA 顺序时顺便和上一帧逐像素比较，省去整张图的第二次扫描。
+fn write_bgra(dst: &mut [u8], rgba: &[u8], compare: bool) -> bool {
+    let mut diff = 0;
+    for (out, p) in dst.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+        let color = u32::from_le_bytes(p.try_into().unwrap());
+        let bgra = (color & 0xff00_ff00) | (color.rotate_left(16) & 0x00ff_00ff);
+        if compare { diff |= u32::from_le_bytes(out.try_into().unwrap()) ^ bgra; }
+        out.copy_from_slice(&bgra.to_le_bytes());
     }
-    h
+    !compare || diff != 0
 }
 
 /// 画面自己在动（歌词滚动、动效）而没有用户输入时，两次读回的最小间隔：约 30 帧/秒。
@@ -37,12 +40,12 @@ pub fn readback_region(surface: [u32; 2], bounds: Rect, pixels_per_point: f32) -
         return None;
     }
     // 向外取整，给阴影边缘留余量，形变过程中尽量复用同尺寸读回缓冲。
-    const GRID: f32 = 128.0;
+    let grid = if bounds.width().min(bounds.height()) * pixels_per_point <= 128.0 { 64.0 } else { 128.0 };
     let left = |v: f32, limit: u32| {
-        (((v * pixels_per_point - 2.0) / GRID).floor() * GRID).clamp(0.0, limit as f32) as u32
+        (((v * pixels_per_point - 2.0) / grid).floor() * grid).clamp(0.0, limit as f32) as u32
     };
     let right = |v: f32, limit: u32| {
-        (((v * pixels_per_point + 2.0) / GRID).ceil() * GRID).clamp(0.0, limit as f32) as u32
+        (((v * pixels_per_point + 2.0) / grid).ceil() * grid).clamp(0.0, limit as f32) as u32
     };
     let origin = [left(bounds.left(), surface[0]), left(bounds.top(), surface[1])];
     let size = [
@@ -193,7 +196,7 @@ pub struct Layered {
     bits: *mut u8,
     size: (i32, i32),
     origin: [i32; 2],
-    last: Option<u64>,
+    presented: bool,
 }
 
 impl Layered {
@@ -204,7 +207,7 @@ impl Layered {
             unsafe { let _ = DestroyWindow(display); }
             return Err(windows::core::Error::from_win32());
         }
-        Ok(Self { display, dc, bitmap: HBITMAP::default(), old: HGDIOBJ::default(), bits: std::ptr::null_mut(), size: (0, 0), origin: [0, 0], last: None })
+        Ok(Self { display, dc, bitmap: HBITMAP::default(), old: HGDIOBJ::default(), bits: std::ptr::null_mut(), size: (0, 0), origin: [0, 0], presented: false })
     }
 
     pub(crate) fn display(&self) -> HWND { self.display }
@@ -257,8 +260,8 @@ impl Layered {
     }
 
     /// 外框交接时先亮出原位置的旧画面，再把主 HWND 的画面隐藏。
-    pub(crate) fn cover(&mut self, owner:HWND, size:[usize;2], rgba:&[u8])->windows::core::Result<bool> {
-        Ok(self.present_inner(owner, size, rgba, None, true)?.unwrap_or(false))
+    pub(crate) fn cover(&mut self, owner:HWND, region:ReadbackRegion, rgba:&[u8])->windows::core::Result<bool> {
+        Ok(self.present_inner(owner, region.size.map(|v| v as usize), rgba, Some(region), true)?.unwrap_or(false))
     }
 
     // None 表示画布尺寸不匹配，需要重取一帧；Some(false) 表示画面已是最新。
@@ -279,28 +282,27 @@ impl Layered {
             return Ok(None);
         };
         if rgba.len() != size[0] * size[1] * 4 { return Ok(None); }
-        let hash = image_hash(size, rgba);
-        if self.last == Some(hash) && self.origin == origin { return Ok(Some(false)); }
+        let compare = self.presented && self.size == (w, h) && self.origin == origin;
         if !self.ensure_bitmap(w, h) { return Err(windows::core::Error::from_win32()); }
         unsafe {
             let dst = std::slice::from_raw_parts_mut(self.bits, rgba.len());
-            for (out, p) in dst.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
-                out[0] = p[2]; out[1] = p[1]; out[2] = p[0]; out[3] = p[3];
-            }
+            if !write_bgra(dst, rgba, compare) { return Ok(Some(false)); }
+            // 位图已经改变。系统提交失败时，下一帧仍须重试。
+            let first = !std::mem::take(&mut self.presented);
             let _ = GdiFlush();
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
             let dst_pos = POINT { x: rect.left + origin[0], y: rect.top + origin[1] };
             let (src, sz) = (POINT::default(), SIZE { cx: w, cy: h });
             UpdateLayeredWindow(self.display, None, Some(&dst_pos), Some(&sz), self.dc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA)?;
             // 首次接管时，先显示已有像素的显示层，再淡化仍可见的主窗口。
-            if cover || self.last.is_none() && owner_visible(owner) {
+            if cover || first && owner_visible(owner) {
                 SetWindowPos(self.display,HWND_TOPMOST,dst_pos.x,dst_pos.y,0,0,SWP_NOACTIVATE|SWP_NOSIZE|SWP_SHOWWINDOW)?;
             }
             // 显示窗口有了内容之后才把岛仔窗口自身藏起来，避免切换瞬间什么都看不到。
-            hide_owner(owner, self.last.is_none())?;
+            hide_owner(owner, first)?;
         }
         self.origin = origin;
-        self.last = Some(hash);
+        self.presented = true;
         if !cover {self.sync(owner, false);}
         Ok(Some(true))
     }
@@ -312,7 +314,7 @@ impl Layered {
 
     /// 每帧跟随岛仔窗口：可见性、位置，以及紧贴在它正上方的层级。
     pub fn sync(&mut self, owner: HWND, raise: bool) {
-        if self.last.is_none() { return; }
+        if !self.presented { return; }
         unsafe {
             let _ = hide_owner(owner, false);
             // 全屏隐藏只清空主窗口区域，仍需同步隐藏独立的显示层。
@@ -349,7 +351,7 @@ impl Layered {
             let _ = ShowWindow(self.display, SW_HIDE);
             self.release_bitmap();
         }
-        self.last = None;
+        self.presented = false;
     }
 }
 
@@ -377,6 +379,20 @@ mod tests {
         assert_eq!(next.origin, region.origin);
         assert_eq!(next.size, region.size);
         assert!(readback_region([300, 150], bounds(-3.0), 1.25).is_none());
+    }
+
+    #[test]
+    fn resident_readback_stays_small_without_clipping_fractional_edges() {
+        let bounds=Rect::from_min_max(eframe::egui::pos2(253.2,0.0),eframe::egui::pos2(408.4,34.1));
+        for scale in [1.0,1.25,1.5,2.0] {
+            let full=[(960.0*scale) as u32,(402.0*scale) as u32];
+            let crop=readback_region(full,bounds,scale).unwrap();
+            assert!(crop.origin[0] as f32<=bounds.min.x*scale-2.0);
+            assert!((crop.origin[0]+crop.size[0]) as f32>=bounds.max.x*scale+2.0);
+            assert_eq!(crop.origin[1],0);
+            assert!(crop.size[1] as f32>=bounds.max.y*scale+2.0);
+            assert!(crop.size[0]*crop.size[1]*10<full[0]*full[1], "常驻岛不需要整窗读回");
+        }
     }
 
     #[test]
@@ -473,13 +489,33 @@ mod tests {
     }
 
     #[test]
-    fn hash_changes_with_content_and_size() {
-        let a = [1u8, 2, 3, 4].repeat(6);
-        let mut b = a.clone();
-        b[23] = 5;
-        assert_ne!(image_hash([3, 2], &a), image_hash([3, 2], &b));
-        assert_ne!(image_hash([3, 2], &a), image_hash([2, 3], &a));
-        assert_eq!(image_hash([3, 2], &a), image_hash([3, 2], &a));
+    fn layered_frame_detects_last_pixel_and_same_area_resize() {
+        unsafe {
+            let owner = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, windows::core::w!("BUTTON"), windows::core::w!(""), WS_POPUP | WS_VISIBLE, -10000, -10000, 3, 1, None, None, None, None).unwrap();
+            let mut layer = Layered::new().unwrap();
+            let mut pixels = [1, 2, 3, 4].repeat(3);
+            assert!(layer.present(owner, [3, 1], &pixels).unwrap());
+            assert!(!layer.present(owner, [3, 1], &pixels).unwrap());
+            pixels[8] = 4;
+            assert!(layer.present(owner, [3, 1], &pixels).unwrap(), "奇数像素画面的最后一点也要更新");
+            assert_eq!(std::slice::from_raw_parts(layer.bits.add(8), 4), &[3, 2, 4, 4]);
+            SetWindowPos(owner, None, 0, 0, 1, 3, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+            assert!(layer.present(owner, [1, 3], &pixels).unwrap());
+            layer.detach(owner);
+            DestroyWindow(owner).unwrap();
+        }
+    }
+
+    #[test]
+    fn bgra_comparison_checks_every_channel_and_only_reuses_submitted_frames() {
+        let rgba = [1u8, 2, 3, 4].repeat(6);
+        let mut dst = [3, 2, 1, 4].repeat(6);
+        assert!(write_bgra(&mut dst, &rgba, false));
+        for i in 0..dst.len() {
+            dst[i] ^= 1;
+            assert!(write_bgra(&mut dst, &rgba, true));
+            assert!(!write_bgra(&mut dst, &rgba, true));
+        }
     }
 
     /// 兼容渲染每帧都会走这里：连续提交几千帧不同画面，进程内存和 GDI 对象都不能随帧数增长。

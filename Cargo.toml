@@ -43,6 +43,7 @@ imap = { path = "vendor/imap" }
 imap-proto = { path = "vendor/imap-proto" }
 eframe = { path = "vendor/eframe" }
 egui = { path = "vendor/egui" }
+epaint = { path = "vendor/epaint" }
 egui-wgpu = { path = "vendor/egui-wgpu" }
 egui-winit = { path = "vendor/egui-winit" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
@@ -113,6 +114,7 @@ windows = { version = "0.58", features = [
   "Win32_System_Pipes",
   "Win32_System_RemoteDesktop",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Diagnostics_ProcessSnapshotting", "Win32_System_SystemServices",
   "Win32_System_Diagnostics_Debug",
   "Win32_Storage_FileSystem",
   "Win32_Storage_Packaging_Appx",

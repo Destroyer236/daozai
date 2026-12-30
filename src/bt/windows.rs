@@ -108,7 +108,56 @@ fn connected_selector(selector:&HSTRING)->HSTRING {
     HSTRING::from(format!("({selector}) AND System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#True AND System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True"))
 }
 
-fn discover(previous:&[Endpoint],nodes:&[PnpNode],stop:&AtomicBool,enhanced:bool)->Option<Vec<Endpoint>> {
+// 监听只标记变化。经典与低功耗蓝牙仍一起取完整快照，避免把单条事件误作断开。
+struct ConnectionWatch {
+    watchers: Vec<windows::Devices::Enumeration::DeviceWatcher>,
+    changed: Arc<AtomicBool>,
+}
+impl ConnectionWatch {
+    fn start()->Option<Self> {
+        use windows::Foundation::TypedEventHandler;
+        let mut watch=Self{watchers:Vec::new(),changed:Arc::default()};
+        for selector in [
+            BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected).ok()?,
+            BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected).ok()?,
+        ] {
+            let watcher=DeviceInformation::CreateWatcherAqsFilter(&connected_selector(&selector)).ok()?;
+            let added=watch.changed.clone();
+            watcher.Added(&TypedEventHandler::new(move|_,_|{added.store(true,Ordering::Release);Ok(())})).ok()?;
+            let changed=watch.changed.clone();
+            let updated=TypedEventHandler::new(move|_,_|{changed.store(true,Ordering::Release);Ok(())});
+            watcher.Updated(&updated).ok()?;
+            watcher.Removed(&updated).ok()?;
+            watcher.Start().ok()?;
+            watch.watchers.push(watcher);
+        }
+        Some(watch)
+    }
+
+    fn needs_scan(&self)->bool {
+        use windows::Devices::Enumeration::DeviceWatcherStatus;
+        self.changed.swap(false,Ordering::AcqRel) ||
+            self.watchers.iter().any(|w|w.Status().ok()!=Some(DeviceWatcherStatus::EnumerationCompleted))
+    }
+}
+impl Drop for ConnectionWatch {
+    fn drop(&mut self){for watcher in &self.watchers {let _=watcher.Stop();}}
+}
+
+#[derive(Default)]
+struct Discovery { last:Option<(Instant,bool)> }
+impl Discovery {
+    fn needed(&mut self,now:Instant,changed:bool,enhanced:bool)->bool {
+        if changed || self.last.is_none_or(|(at,mode)|mode!=enhanced || now.saturating_duration_since(at)>=Duration::from_secs(30)) {
+            self.last=None;
+            return true;
+        }
+        false
+    }
+    fn success(&mut self,now:Instant,enhanced:bool){self.last=Some((now,enhanced));}
+}
+
+fn discover<'a>(previous:&[Endpoint],nodes:impl Fn(bool)->&'a [PnpNode],stop:&AtomicBool,enhanced:bool)->Option<Vec<Endpoint>> {
     let selectors=[(false,BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected).ok()?),
         (true,BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected).ok()?)];
     let mut found=vec![];
@@ -145,6 +194,7 @@ fn discover(previous:&[Endpoint],nodes:&[PnpNode],stop:&AtomicBool,enhanced:bool
                 let address=address.and_then(|a|normalize_address(&format!("{a:012X}"))).or_else(||normalize_address(native_id.rsplit('-').next().unwrap_or_default()));
                 (address,device_kind(&name,!ble,class),address_type)
             };
+            let nodes=nodes(cached.is_none());
             let container=address.as_ref().and_then(|a|nodes.iter().find(|n|&n.address==a&&n.container.is_some())).and_then(|n|n.container.clone());
             let kind=if uint16_property(&info,category)==Some(if ble {1} else {2})
                 || pnp_is_phone(nodes, address.as_deref(), container.as_deref(), kind)
@@ -246,24 +296,38 @@ pub(super) fn run(tx:SyncSender<Vec<super::Device>>,stop:Arc<AtomicBool>,store:c
     let mut airpods=airpods_monitor::Monitor::default();
     let airpods_enabled=||airpods_active.load(Ordering::Relaxed)&&store.airpods_enabled();
     let mut published_airpods=false;
+    let watch=ConnectionWatch::start();
+    let mut scan=Discovery::default();
     while !stop.load(Ordering::Relaxed){
         let now=Instant::now();
         let due=schedule.due(now);
-        let mut fresh_nodes=if due {pnp_nodes()}else{None};
-        if let Some(found)=&fresh_nodes {nodes=found.clone();}
+        // 无连接时不用扫描全机 PnP；发现新设备和读取电量时共用本轮新快照。
+        let fresh_nodes=std::cell::OnceCell::new();
+        let device_nodes=|new_device:bool|->&[PnpNode]{
+            if due||new_device {fresh_nodes.get_or_init(pnp_nodes);}
+            fresh_nodes.get().and_then(Option::as_deref).unwrap_or(&nodes)
+        };
         let enhanced=airpods_enabled();
-        if let Some(found)=discover(state.endpoints(),&nodes,&stop,enhanced){
-            state.discover(found,now);let targets=state.targets();
+        let changed=watch.as_ref().is_none_or(ConnectionWatch::needs_scan);
+        let ready=if scan.needed(now,changed||due,enhanced) {
+            discover(state.endpoints(),device_nodes,&stop,enhanced).map(|found|{
+                state.discover(found,now);
+                scan.success(now,enhanced);
+            }).is_some()
+        }else{true};
+        if ready {
+            let targets=state.targets();
             let ids:Vec<_>=targets.iter().map(|t|(t.endpoint.id.clone(),t.session)).collect();
             if schedule.begin_read(now,ids) {
                 // 新连接需要重新查询，不能把上轮缓存重新打上当前时间。
-                if !due {fresh_nodes=pnp_nodes();}
-                if let Some(fresh)=fresh_nodes{
-                    for sample in windows_samples(&targets,&fresh,Instant::now()) {state.ingest(sample);}
-                    nodes=fresh;
+                if !targets.is_empty() {
+                    if let Some(fresh)=fresh_nodes.get_or_init(pnp_nodes){
+                        for sample in windows_samples(&targets,fresh,Instant::now()) {state.ingest(sample);}
+                    }
                 }
                 let _=jobs.try_send(targets.clone());
             }
+            if let Some(Some(fresh))=fresh_nodes.into_inner(){nodes=fresh;}
             while let Ok(reading)=readings.try_recv(){state.ingest(reading);}
             let now=Instant::now();
             let mut devices=state.devices(now);
@@ -294,6 +358,23 @@ pub(super) fn run(tx:SyncSender<Vec<super::Device>>,stop:Arc<AtomicBool>,store:c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_connections_skip_enumeration_until_a_change_or_fallback() {
+        let now=Instant::now();
+        let later=now+Duration::from_secs(2);
+        let mut scan=Discovery::default();
+        assert!(scan.needed(now,false,false), "首次必须有完整快照");
+        scan.success(now,false);
+        assert!(!scan.needed(later,false,false), "设备无变化时复用连接状态");
+        assert!(scan.needed(later,true,false), "任一传输变化或监听中断时恢复枚举");
+        assert!(scan.needed(later,false,false), "枚举失败不能吞掉变化");
+        scan.success(later,false);
+        assert!(scan.needed(later,false,true), "增强功能变化时重新获取型号");
+        scan.success(later,true);
+        assert!(!scan.needed(later,false,true));
+        assert!(scan.needed(later+Duration::from_secs(30),false,true), "漏报时定期校正");
+    }
 
     #[test]
     fn bluetooth_discovery_requires_both_pairing_and_connection() {

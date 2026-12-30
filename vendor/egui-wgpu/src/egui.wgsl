@@ -55,6 +55,10 @@ fn gamma_from_linear_rgb(rgb: vec3<f32>) -> vec3<f32> {
 
 // 0-1 sRGBA gamma  from  0-1 linear
 fn gamma_from_linear_rgba(linear_rgba: vec4<f32>) -> vec4<f32> {
+    // 纯色图形采样白色纹素，省去逐像素的幂运算。保留原公式的 f32 舍入和透明度。
+    if all(linear_rgba.rgb == vec3<f32>(1.0)) {
+        return vec4<f32>(vec3<f32>(1.055f * 1.0f - 0.055f), linear_rgba.a);
+    }
     return vec4<f32>(gamma_from_linear_rgb(linear_rgba.rgb), linear_rgba.a);
 }
 

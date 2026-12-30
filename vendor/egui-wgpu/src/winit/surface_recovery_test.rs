@@ -95,6 +95,7 @@ pub fn verify_dx12_surface_recovery() {
     for count in [1, 2, 0, 1] {
         painter.surface_error_for_test = Some(wgpu::SurfaceError::Timeout);
         draw(&mut painter, texture.id(), false);
+        assert!(!painter.last_presented(), "超时的子窗口必须重试，不能复用这帧");
         assert_eq!(painter.surfaces[&ViewportId::ROOT].timeouts.count, count);
     }
     let timeouts = &mut painter.surfaces.get_mut(&ViewportId::ROOT).unwrap().timeouts;
@@ -169,6 +170,67 @@ pub fn verify_dx12_surface_recovery() {
     let [width, height] = image.size;
     let pixel = image.pixels[(height / 2) * width + width / 2];
     assert_eq!(pixel, Color32::GREEN, "恢复首帧应显示跳帧期间更新的纹理");
+    assert!(painter.last_presented());
+    // 收起时不再靠绘制下一张图推动队列，当前帧必须能独立交付，且不能唤醒额外一帧。
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = wakes.clone();
+    ctx.set_request_repaint_callback(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    draw(&mut painter, texture.id(), true);
+    wakes.store(0, std::sync::atomic::Ordering::Relaxed);
+    let mut events = Vec::new();
+    let start = std::time::Instant::now();
+    while events.is_empty() && start.elapsed().as_secs() < 3 {
+        painter.handle_screenshots(&mut events);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(matches!(events.as_slice(), [Event::Screenshot { .. }]), "没有后续绘制也要交付");
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    // 取一块未按行对齐的半透明内容，对照同一张整图逐像素核对边缘和原点。
+    let region = crate::capture::ReadbackRegion { surface: [64, 64], origin: [13, 9], size: [37, 41] };
+    let mut frames = vec![];
+    for (direct, crop, layer) in [
+        (false, None, false), (true, None, false), (true, Some(region), false),
+        (true, Some(region), true), (true, None, false),
+    ] {
+        let surface=&painter.surfaces[&ViewportId::ROOT];
+        if direct {
+            Painter::configure_surface(ViewportId::ROOT, surface, &state, &painter.configuration).unwrap();
+        } else {
+            let mut config=surface.surface.get_default_config(&state.adapter, 64, 64).unwrap();
+            config.format=state.target_format;
+            config.usage=wgpu::TextureUsages::RENDER_ATTACHMENT;
+            surface.surface.configure(&state.device, &config);
+        }
+        let output = ctx.run(RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            ctx.layer_painter(egui::LayerId::background()).circle_filled(
+                egui::pos2(29.25, 27.5), 15.25, Color32::from_rgba_unmultiplied(30, 150, 240, 182),
+            );
+        });
+        painter.paint_and_update_textures_with_readback_region(
+            ViewportId::ROOT, output.pixels_per_point, [0.; 4],
+            &mut ctx.tessellate(output.shapes, output.pixels_per_point),
+            &output.textures_delta, vec![UserData::default()], crop, layer,
+        );
+        state.device.poll(wgpu::Maintain::Wait);
+        let (_, data, frame) = painter.capture_rx.try_recv().unwrap();
+        assert_eq!(data[0].data.as_ref().and_then(|d| d.downcast_ref::<crate::capture::ReadbackRegion>()), crop.as_ref());
+        assert_eq!(painter.screen_capture_state.as_ref().unwrap().direct(), direct);
+        assert_eq!(painter.last_presented(), !layer, "分层窗口已接管时不再呈现整张主窗");
+        frames.push(frame);
+    }
+    assert!(frames[0]==frames[1],"直接读回和中间纹理应逐像素相同");
+    assert_eq!(frames[2].size, [37, 41]);
+    assert!(frames[2] == frames[3], "小画布与整窗截取结果不一致");
+    assert!(frames[0] == frames[4], "切回普通窗口后首帧应正常呈现");
+    assert!(frames[2].pixels.iter().any(|p| p.a() != 0 && p.a() != 255));
+    for y in 0..41 {
+        for x in 0..37 {
+            assert_eq!(frames[0][(x + 13, y + 9)], frames[2][(x, y)]);
+        }
+    }
     println!(
         "{}：连续跳过 512 帧，缓冲数 {} → {}，恢复首帧纹理正常",
         state.adapter.get_info().name,
