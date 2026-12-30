@@ -21,7 +21,7 @@ pub fn parse(v:&Value)->Result<Snapshot,String>{
     let unified=v["isUnified"].as_bool()==Some(true);
     let plan_keys=if unified{["cursorPlanName","grokPlanLabel"]}else{["grokPlanLabel","cursorPlanName"]};
     let plan=plan_keys.iter().find_map(|key|v[key].as_str().filter(|s|!s.trim().is_empty())).unwrap_or_default().to_owned();
-    Ok(Snapshot{plan,at:chrono::Utc::now().timestamp(),windows:vec![Window{label:if unified{"共享周额度"}else{"本周"}.into(),seconds,remaining:(100.0-used) as f32,reset,amount:None}],extra:vec![],..Default::default()})
+    Ok(Snapshot{plan,at:chrono::Utc::now().timestamp(),windows:vec![Window{starts_on_use:false,label:if unified{"共享周额度"}else{"本周"}.into(),seconds,remaining:(100.0-used) as f32,reset,amount:None}],extra:vec![],..Default::default()})
 }
 
 pub fn native_path()->Option<PathBuf>{std::env::var_os("APPDATA").map(|p|PathBuf::from(p).join("Grok Bot/sand-secrets.json")).filter(|p|p.is_file())}
@@ -119,7 +119,7 @@ fn http_error(error:ureq::Error)->(String,u64){match error{
     ureq::Error::Status(code,_)=>(format!("Grok Bot 额度服务暂不可用（{code}）"),60),
     _=>("无法连接 Grok Bot，请检查网络或代理".into(),30),
 }}
-fn checksum(machine:&str,millis:i64)->String{
+pub(crate) fn checksum(machine:&str,millis:i64)->String{
     let stamp=(millis/1_000_000) as u32;
     // 与客户端 JavaScript 的移位规则一致：移位数按 32 取模。
     let mut bytes=[(stamp>>8) as u8,stamp as u8,(stamp>>24) as u8,(stamp>>16) as u8,(stamp>>8) as u8,stamp as u8];
@@ -161,7 +161,7 @@ pub fn fetch(agent:&ureq::Agent,account:&Account)->Result<Snapshot,(String,u64)>
 }
 
 pub struct Connected {pub slot:String,pub label:String}
-fn uuid()->String{
+pub(crate) fn uuid()->String{
     // 请求标识无需保密，以纳秒时间和进程号生成，避免依赖系统随机源。
     let input=format!("{}:{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default());
     let hash=digest::digest(&digest::SHA256,input.as_bytes());let mut bytes=[0u8;16];bytes.copy_from_slice(&hash.as_ref()[..16]);

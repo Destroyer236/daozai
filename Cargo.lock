@@ -528,6 +528,7 @@ dependencies = [
  "eframe",
  "egui-wgpu",
  "egui_extras",
+ "encoding_rs",
  "flate2",
  "iana-time-zone",
  "image",

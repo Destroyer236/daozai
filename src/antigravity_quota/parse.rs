@@ -132,6 +132,7 @@ pub(super) fn usage(report: &Value) -> Result<Usage, String> {
                     seconds,
                     remaining,
                     reset,
+                    starts_on_use: false,
                     amount: None,
                 });
             }

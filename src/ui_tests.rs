@@ -1273,8 +1273,8 @@ fn v0649_settings_and_mail_accounts_survive_upgrade(){
         crate::model::Settings::load().save();
         let saved=std::fs::read_to_string(directory.join("settings.txt")).unwrap();
         for line in legacy.lines().filter(|line|!line.starts_with("visible_pages=")&&!line.starts_with("page_order=")){assert!(saved.lines().any(|value|value==line),"升级保存不能改变旧设置：{line}");}
-        assert!(saved.lines().any(|value|value=="visible_pages=1011111110110"),"旧页面开关应保留，并默认开启天气和时光岛：{saved}");
-        assert!(saved.lines().any(|value|value=="page_order=12,5,2,0,1,3,4,6,7,8,11,9,10"),"保留旧顺序，时光岛接在天气之后");
+assert!(saved.lines().any(|value|value=="visible_pages=10111111101101"),"旧页面开关应保留，并默认开启天气、时光岛和验证器：{saved}");
+        assert!(saved.lines().any(|value|value=="page_order=12,5,2,0,1,3,4,6,7,8,11,9,10,13"),"保留旧顺序，工作台排最前，时光岛接在天气之后，验证器排在末尾");
     }
     std::fs::write(directory.join("mail-accounts.json"),br#"[{"email":"OldUser@qq.com","provider":"qq","enabled":true},{"email":"old@icloud.com","provider":"icloud","enabled":false}]"#).unwrap();
     let accounts=crate::mail::load_accounts();
@@ -1852,7 +1852,7 @@ fn oled_shift_waits_for_side_panels_to_finish_closing() {
     }
 }
 
-struct H {
+pub(crate) struct H {
     ctx: egui::Context,
     app: App,
     t: f64,
@@ -1866,6 +1866,7 @@ struct H {
     top_bar_notice:Option<Rect>,
     animating:bool,
     interactive_transition:bool,
+    repaint_after:std::time::Duration,
     shapes:Vec<egui::epaint::ClippedShape>,
     bt: Vec<crate::bt::Device>,
     receivers: Vec<crate::bt::Device>,
@@ -1903,7 +1904,7 @@ impl H {
         std::env::set_var("DAOZAI_DATA_DIR", &dir);
         let ctx = egui::Context::default();
         let app = App::new(&ctx, Options { fetch_lyrics: false, pet_idle: 1e9 });
-        Self { ctx, app, t: 0.0, cursor_icon:Default::default(),cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,watch_outside_hover:false,click_through:false,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,fullscreen_game:false,calendar_date:("2026-10-28","10月28日 周三"),island_hotkey_pressed:false,office_hotkey_pressed:false,browser_at_top:None,shown:None,opaque_surface:false,handoff_hidden:false,has_glass:false,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![] }
+Self { ctx, app, t: 0.0, cursor_icon:Default::default(),cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,watch_outside_hover:false,click_through:false,top_bar_notice:None,animating:false,interactive_transition:false,repaint_after:std::time::Duration::ZERO,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,fullscreen_game:false,calendar_date:("2026-10-28","10月28日 周三"),island_hotkey_pressed:false,office_hotkey_pressed:false,browser_at_top:None,shown:None,opaque_surface:false,handoff_hidden:false,has_glass:false,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![] }
     }
     fn frame(&mut self, events: Vec<egui::Event>) {
         self.frame_at_refresh(events, 60.0);
@@ -2028,7 +2029,7 @@ impl H {
         for i in 0..count {
             let id=format!("preview-{i}");
             self.app.quota.config.accounts.push(Account{id:id.clone(),provider:Provider::ALL[i%3],alias:format!("账号 {}",i+1),source:format!("preview-{i}.json").into(),slot:None,enabled:true,pinned:true});
-            self.app.quota_event(crate::quota::Event{id,result:Ok(Snapshot{windows:vec![Window{label:"本周".into(),seconds:Some(604800),remaining:100.0,reset:None,amount:None}],..Default::default()})});
+            self.app.quota_event(crate::quota::Event{id,result:Ok(Snapshot{windows:vec![Window{starts_on_use:false,label:"本周".into(),seconds:Some(604800),remaining:100.0,reset:None,amount:None}],..Default::default()})});
         }
     }
     fn quota_centers(&self)->Vec<f32> {
@@ -4776,7 +4777,7 @@ fn hold_open_header_controls_do_not_overlap_during_page_transitions() {
 fn music_header_shortcut_returns_from_every_page_without_controlling_playback() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     for playing in [true,false] {
-        let mut h=H::new();h.app.settings.page_order=[5,2,0,1,3,4,6,7,8,11,9,10,12];
+let mut h=H::new();h.app.settings.page_order=[5,2,0,1,3,4,6,7,8,11,9,10,12,13];
         h.media=crate::smtc::NowPlaying{source:"cloudmusic.exe".into(),title:"Track".into(),artist:"Artist".into(),playing,duration:120.0,..Default::default()};
         h.app.set_page_visible(crate::app::PERFORMANCE_PAGE,true);h.app.set_page_visible(crate::app::OFFICE_PAGE,true);
         for page in 1..crate::app::PAGE_NAMES.len() {
@@ -4840,7 +4841,7 @@ fn wheel_navigation_reaches_every_page_in_both_directions(){
     h.app.shelf.items.clear();h.app.todos.items.clear();
     h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
     h.hover(H::local(210.0,18.0),0.3);
-    for (delta,pages) in [(-40.0,[1,2,3,4,5,6,7,8,11,10,0]),(40.0,[10,11,8,7,6,5,4,3,2,1,0])] {
+for (delta,pages) in [(-40.0,[1,2,3,4,5,6,7,8,11,10,13,0]),(40.0,[13,10,11,8,7,6,5,4,3,2,1,0])] {
         for page in pages {
             h.wheel(delta);
             assert_eq!(h.app.page,page,"滚轮翻页不能被空的置物架或待办卡住");
@@ -5260,7 +5261,7 @@ fn wheel_handles_small_deltas_without_skipping_pages_on_bursts(){
 #[test]
 fn navigation_wraps_between_default_pages_and_notification_settings_remain_accessible() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
-    h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);h.click(H::local(21.0,68.0));assert_eq!(h.app.page,crate::app::BLUETOOTH_PAGE);
+    h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);h.click(H::local(21.0,68.0));assert_eq!(h.app.page,crate::app::TWOFA_PAGE);
     h.hover(H::local(300.0,60.0),0.8);h.click(H::local(398.0,68.0));assert_eq!(h.app.page,0);
     h.app.open_settings_category(3);assert!(h.app.settings_open);assert_eq!(h.app.settings_tab,6);
 }
@@ -5403,7 +5404,7 @@ fn resident_layout_gallery(){
         for (i,a) in h.app.quota.config.accounts.iter().enumerate(){
             if let Some(Ok(snapshot))=h.app.quota.rows.get_mut(&a.id){
                 snapshot.windows[0].remaining=82.0-i as f32*11.0;
-                if i%2==0 {snapshot.windows.push(crate::quota::Window{label:"5 小时".into(),seconds:Some(18000),remaining:58.0,reset:None,amount:None});}
+                if i%2==0 {snapshot.windows.push(crate::quota::Window{starts_on_use:false,label:"5 小时".into(),seconds:Some(18000),remaining:58.0,reset:None,amount:None});}
             }
         }
         if music {h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),playing:true,duration:120.0,..Default::default()};}
@@ -5441,8 +5442,8 @@ fn quota_text_stays_inside_the_inner_ring_at_zero_and_full_usage() {
     for dual in [true,false] {for remaining in [72.0,0.0,100.0] {
         let mut h=H::new();h.quota_accounts(1);
         let reset=Some((chrono::Local::now()+chrono::Duration::days(400)).timestamp());
-        let mut windows=vec![Window{label:"本周".into(),seconds:Some(604800),remaining,reset,amount:None}];
-        if dual {windows.insert(0,Window{label:"5 小时".into(),seconds:Some(18000),remaining,reset,amount:None});}
+        let mut windows=vec![Window{starts_on_use:false,label:"本周".into(),seconds:Some(604800),remaining,reset,amount:None}];
+        if dual {windows.insert(0,Window{starts_on_use:false,label:"5 小时".into(),seconds:Some(18000),remaining,reset,amount:None});}
         h.app.quota_event(Event{id:"preview-0".into(),result:Ok(Snapshot{windows,..Default::default()})});
         h.app.show_page(6);h.hover(H::local(300.0,60.0),1.0);
         let center=H::local(103.0,105.0);
@@ -5526,7 +5527,7 @@ fn kiro_logo_and_point_details_fit_the_card(){
     h.app.quota.config.selected="kiro".into();
     let reset=Some((chrono::Local::now()+chrono::Duration::days(20)).timestamp());
     h.app.quota_event(Event{id:"kiro".into(),result:Ok(Snapshot{kiro:kiro_snapshot(904.09,1000.0).kiro,plan:"KIRO PRO".into(),at:chrono::Utc::now().timestamp(),
-        windows:vec![Window{label:"月度额度".into(),seconds:None,remaining:90.4,reset,amount:Some(Amount::new(904.09,1000.0))}],..Default::default()})});
+        windows:vec![Window{starts_on_use:false,label:"月度额度".into(),seconds:None,remaining:90.4,reset,amount:Some(Amount::new(904.09,1000.0))}],..Default::default()})});
     h.app.show_page(6);h.hover(H::local(300.0,60.0),1.0);
     let center=H::local(103.0,105.0);
     let inner=h.shapes.iter().filter_map(|shape|match &shape.shape{
@@ -5564,7 +5565,7 @@ fn kiro_credits_follow_the_ring_on_the_resident_bar(){
     h.app.quota.config.accounts.push(crate::quota::Account{id:"kiro".into(),provider:Provider::Kiro,alias:"Kiro".into(),source:"kiro.json".into(),slot:None,enabled:true,pinned:true});
     h.app.quota.config.selected="kiro".into();
     h.app.quota_event(Event{id:"kiro".into(),result:Ok(Snapshot{kiro:kiro_snapshot(904.09,1000.0).kiro,plan:"KIRO PRO".into(),at:chrono::Utc::now().timestamp(),
-        windows:vec![Window{label:"月度额度".into(),seconds:None,remaining:90.4,reset:None,amount:Some(Amount::new(904.09,1000.0))}],..Default::default()})});
+        windows:vec![Window{starts_on_use:false,label:"月度额度".into(),seconds:None,remaining:90.4,reset:None,amount:Some(Amount::new(904.09,1000.0))}],..Default::default()})});
     for _ in 0..60{h.frame(vec![]);}
     assert_eq!(h.app.quota_bar_indices().len(),1,"点数的 Kiro 账号应常驻");
     let slot=crate::bar_layout::quota_slot(0);
@@ -5609,7 +5610,7 @@ fn kiro_resident_bar_preview(){
     let mut h=H::new();h.app.settings.pet=false;h.app.settings.show_battery=true;h.quota_accounts(1);
     h.app.quota.config.accounts.push(crate::quota::Account{id:"kiro".into(),provider:Provider::Kiro,alias:"Kiro".into(),source:"kiro.json".into(),slot:None,enabled:true,pinned:true});
     h.app.quota_event(Event{id:"kiro".into(),result:Ok(Snapshot{kiro:kiro_snapshot(904.09,1000.0).kiro,plan:"KIRO PRO".into(),at:chrono::Utc::now().timestamp(),
-        windows:vec![Window{label:"月度额度".into(),seconds:None,remaining:90.4,reset:None,amount:Some(Amount::new(904.09,1000.0))}],..Default::default()})});
+        windows:vec![Window{starts_on_use:false,label:"月度额度".into(),seconds:None,remaining:90.4,reset:None,amount:Some(Amount::new(904.09,1000.0))}],..Default::default()})});
     let wb=h.app.quota.config.connect_workbuddy("preview".into(),"WorkBuddy".into());
     h.app.quota_event(Event{id:wb,result:crate::quota::parse(Provider::WorkBuddy,&serde_json::json!({"code":0,"data":{"Packages":[{"CycleRemainCapacity":"1970"}],"CreditGroups":[{"Kind":"plan_base","CycleRemainCapacity":"1970"}]}}))});
     let mut raster=crate::preview_raster::Raster::new(1280,380);
@@ -5744,7 +5745,7 @@ fn quota_update_status_is_visible_for_every_provider_and_keeps_failed_data(){
             Provider::Kiro=>kiro_snapshot(720.0,1000.0),
             Provider::DeepSeek=>crate::quota::parse(provider,&serde_json::json!({"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"4.18","granted_balance":"0","topped_up_balance":"4.18"}]})).unwrap(),
             Provider::WorkBuddy=>crate::quota::parse(provider,&serde_json::json!({"code":0,"data":{"Packages":[{"CycleRemainCapacity":"2000"}]}})).unwrap(),
-            _=>Snapshot{windows:vec![Window{label:"5 小时".into(),seconds:Some(18000),remaining:72.0,reset:None,amount:None},Window{label:"本周".into(),seconds:Some(604800),remaining:44.0,reset:None,amount:None}],..Default::default()},
+            _=>Snapshot{windows:vec![Window{starts_on_use:false,label:"5 小时".into(),seconds:Some(18000),remaining:72.0,reset:None,amount:None},Window{starts_on_use:false,label:"本周".into(),seconds:Some(604800),remaining:44.0,reset:None,amount:None}],..Default::default()},
         };
         if provider==Provider::Antigravity{snapshot.antigravity=Some(Default::default());}
         snapshot.at=at;h.app.quota_event(Event{id:"preview-0".into(),result:Ok(snapshot)});
@@ -5801,7 +5802,7 @@ fn quota_update_status_marks_previous_dates_and_never_shows_epoch_time(){
     use crate::quota::{Event,Snapshot,Window};
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();h.quota_accounts(1);
     let at=chrono::Local::now()-chrono::Duration::days(1);
-    let snapshot=Snapshot{at:at.timestamp(),windows:vec![Window{label:"本周".into(),seconds:Some(604800),remaining:44.0,reset:None,amount:None}],..Default::default()};
+    let snapshot=Snapshot{at:at.timestamp(),windows:vec![Window{starts_on_use:false,label:"本周".into(),seconds:Some(604800),remaining:44.0,reset:None,amount:None}],..Default::default()};
     h.app.quota_event(Event{id:"preview-0".into(),result:Ok(snapshot.clone())});h.app.show_page(6);h.hover(H::local(300.0,60.0),0.6);
     let expected=format!("{} 更新",at.format("%m/%d %H:%M"));
     assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==expected)),"跨天记录应包含日期");
@@ -5813,7 +5814,7 @@ fn quota_update_status_marks_previous_dates_and_never_shows_epoch_time(){
 fn claude_local_quota_shows_the_record_time_and_does_not_invent_resets(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();h.quota_accounts(1);h.app.quota.config.accounts[0].provider=crate::quota::Provider::Claude;
     let at=chrono::Utc::now().timestamp()-60;h.app.quota_event(crate::quota::Event{id:"preview-0".into(),result:Ok(crate::quota::Snapshot{at,windows:vec![
-        crate::quota::Window{label:"5 小时".into(),seconds:Some(18000),remaining:89.0,reset:None,amount:None},crate::quota::Window{label:"本周".into(),seconds:Some(604800),remaining:24.0,reset:None,amount:None}],..Default::default()})});
+        crate::quota::Window{starts_on_use:false,label:"5 小时".into(),seconds:Some(18000),remaining:89.0,reset:None,amount:None},crate::quota::Window{starts_on_use:false,label:"本周".into(),seconds:Some(604800),remaining:24.0,reset:None,amount:None}],..Default::default()})});
     h.app.show_page(6);let mut raster=feature_raster();let mut shapes=Vec::new();
     for _ in 0..90{
         h.t+=1.0/60.0;let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(crate::app::CANVAS_W,WIN_H))),time:Some(h.t),viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(2.0),..Default::default()})).collect(),..Default::default()};
@@ -5851,7 +5852,7 @@ fn quota_accounts_switch_independently_and_hide_with_the_page() {
 fn page_visibility_is_saved_and_sets_the_starting_page() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
-    assert_eq!(h.app.settings.visible_pages,[true,true,true,true,true,true,true,true,true,false,true,true,false]);
+assert_eq!(h.app.settings.visible_pages,[true,true,true,true,true,true,true,true,true,false,true,true,false,true]);
     assert!(h.app.settings.show_battery);
     h.app.settings.show_battery=false;
     h.app.set_page_visible(0,false);
@@ -5859,19 +5860,19 @@ fn page_visibility_is_saved_and_sets_the_starting_page() {
     h.app.settings.save();
     let settings=crate::model::Settings::load();
     assert!(!settings.show_battery);
-    assert_eq!(settings.visible_pages,[false,true,true,false,true,true,true,true,true,false,true,true,false]);
+assert_eq!(settings.visible_pages,[false,true,true,false,true,true,true,true,true,false,true,true,false,true]);
     let restarted=App::new(&h.ctx,Options{fetch_lyrics:false,pet_idle:1e9});
     assert_eq!(restarted.page(),1);
     assert_eq!(restarted.settings.visible_pages,settings.visible_pages);
     assert!(!restarted.settings.show_battery);
     std::fs::write(crate::model::config_dir().join("settings.txt"),"visible_pages=000000\n").unwrap();
-    assert_eq!(crate::model::Settings::load().visible_pages,[false,false,false,false,false,false,false,false,false,false,true,false,false],"旧版存档全关时，保留原本仅开启的无线设备页");
+assert_eq!(crate::model::Settings::load().visible_pages,[false,false,false,false,false,false,false,false,false,false,true,false,false,true],"旧版存档全关时，保留原本仅开启的无线设备页，验证器默认开启");
     std::fs::write(crate::model::config_dir().join("settings.txt"),"visible_pages=1000000\n").unwrap();
     let legacy=crate::model::Settings::load();
-    assert_eq!(legacy.visible_pages,[true,false,false,false,false,false,false,true,true,false,true,true,false],"旧版页面开关应保留，并开启新增的日程、天气与时光岛");
+    assert_eq!(legacy.visible_pages,[true,false,false,false,false,false,false,true,true,false,true,true,false,true],"旧版页面开关应保留，并开启新增的日程、天气、时光岛与验证器");
     assert_eq!(legacy.hidden_settings_pages,[false;crate::app::PAGE_NAMES.len()],"旧版关闭的页面应保留设置入口");
     std::fs::write(crate::model::config_dir().join("settings.txt"),"visible_pages=invalid\n").unwrap();
-    assert_eq!(crate::model::Settings::load().visible_pages,[true,true,true,true,true,true,true,true,true,false,true,true,false]);
+    assert_eq!(crate::model::Settings::load().visible_pages,[true,true,true,true,true,true,true,true,true,false,true,true,false,true]);
 }
 
 #[test]
@@ -5929,7 +5930,7 @@ fn battery_module_can_disable_only_the_power_warning() {
 fn page_visibility_skips_hidden_pages_in_every_navigation_control() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
-    for page in [1,3,4,6,7,8,9,10,11] {h.app.set_page_visible(page,false);}
+    for page in [1,3,4,6,7,8,9,10,11,12,13] {h.app.set_page_visible(page,false);}
     h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
     for expected in [2,5,0] {
         h.click(H::local(398.0,68.0));
@@ -5959,7 +5960,7 @@ fn page_visibility_moves_away_from_hidden_page_and_keeps_one_page() {
     h.app.set_page_visible(4,false);
     assert_eq!(h.app.page,0);
     assert!(!h.app.is_editing());
-    for page in [0,1,3,5,6,7,8,9,10,11] {h.app.set_page_visible(page,false);}
+    for page in [0,1,3,5,6,7,8,9,10,11,12,13] {h.app.set_page_visible(page,false);}
     assert_eq!(h.app.page,2);
     h.app.set_page_visible(2,false);
     assert!(h.app.settings.visible_pages[2],"不能关闭最后一个页面");
@@ -6153,7 +6154,8 @@ fn mail_page_shows_code_and_copies_on_click() {
         new: true,
     });
     assert!(h.app.notification_bell().is_some(), "新邮件应点亮铃铛");
-    assert!(h.app.alerts.iter().any(|a|a.title=="新邮件"&&a.page==5),"新邮件应进入通知队列，不能只有收起时才可见的铃铛");
+    assert_eq!(h.app.page,5,"验证码邮件到达后岛仔要自动切到邮件页");
+    assert!(h.app.alerts.is_empty(),"已经自动弹出时不再重复排新邮件提醒");
     h.app.show_page(5);
     h.hover(Pos2::new(WIN_W / 2.0, 12.0), 0.6);
     h.hover(H::local(300.0, 60.0), 0.4);
@@ -6275,6 +6277,7 @@ fn mail_code_banner_harness() -> H {
     let mut h = H::new();
     h.app.settings.browser_minimal = true;
     h.app.settings.mail_code_popup = true;
+    h.app.settings.mail_auto_open = false;
     h.browser_at_top = Some(true);
     h.app.mail.accounts = vec![Account {
         email: "test@example.com".into(), provider: Provider::Qq,
@@ -9791,6 +9794,79 @@ fn code_copy_confirmation_stays_below_the_island_and_does_not_capture_hover() {
 }
 
 #[test]
+fn mail_verification_link_shows_a_card_and_opens_the_browser(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.mail.accounts=vec![crate::mail::Account {custom: None, email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,use_windows_proxy:false,enabled:true}];
+    h.app.mail.recent=vec![crate::mail::Item {received_unix: None, account:"a@qq.com".into(),from:"Z.ai".into(),subject:"邮箱验证".into(),time:"09:41".into(),code:None,html: String::new().into(),
+        summary:"感谢您注册 Z.ai！请点击下方按钮验证您的电子邮箱地址。".into(),
+        links:vec![crate::mail::Link{label:"验证邮箱".into(),url:"https://z.ai/verify?token=abc".into()}],meeting:None,uid:42}];
+    h.app.settings.mail_code=true;
+    h.app.show_page(5);h.hover(H::local(300.0,60.0),4.2);
+    let texts:Vec<String>=h.shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t)=>Some(t.galley.text().to_string()),_=>None}).collect();
+    assert!(texts.iter().any(|t|t=="验证链接"),"没有验证码的验证邮件要显示验证链接卡片：{texts:?}");
+    assert!(texts.iter().any(|t|t=="点开完成验证"));
+    let card=h.shapes.iter().find_map(|shape|match &shape.shape{egui::Shape::Text(text)if text.galley.text()=="点开完成验证"=>Some(text.visual_bounding_rect()),_=>None}).expect("验证链接卡片应有可点的入口");
+    h.click(card.center());
+    assert!(h.cmds.iter().any(|cmd|matches!(cmd,crate::app::Cmd::OpenUrl(url) if url=="https://z.ai/verify?token=abc")),"点击卡片应交给默认浏览器打开验证链接");
+}
+
+#[test]
+#[ignore="按需导出验证链接卡片的实际画面"]
+fn mail_verification_link_gallery(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_MAIL_LINK_PREVIEW_DIR").expect("需指定预览目录"));std::fs::create_dir_all(&dest).unwrap();
+    let mut h=H::new();
+    h.app.mail.accounts=vec![crate::mail::Account {custom: None, email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,use_windows_proxy:false,enabled:true}];
+    h.app.mail.recent=vec![crate::mail::Item {received_unix: None, account:"a@qq.com".into(),from:"Z.ai".into(),subject:"邮箱验证".into(),time:"11-18 19:05".into(),code:None,html: String::new().into(),
+        summary:"感谢您注册 Z.ai！请点击下方按钮验证您的电子邮箱地址。".into(),
+        links:vec![crate::mail::Link{label:"验证邮箱".into(),url:"https://z.ai/verify?token=abc".into()}],meeting:None,uid:42}];
+    h.app.settings.mail_code=true;h.app.show_page(5);
+    let mut r=feature_raster();
+    shoot_feature(&mut h,&mut r,&dest,"mail-link-card",90,Some(H::local(120.0,60.0)),"2026-11-18");
+}
+
+#[test]
+fn mail_verification_link_stays_off_ordinary_mail(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.mail.accounts=vec![crate::mail::Account {custom: None, email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,use_windows_proxy:false,enabled:true}];
+    h.app.mail.recent=vec![crate::mail::Item {received_unix: None, account:"a@qq.com".into(),from:"产品团队".into(),subject:"本周更新".into(),time:"09:41".into(),code:None,html: String::new().into(),
+        summary:"这周上线了三个新功能，详情见文档。".into(),
+        links:vec![crate::mail::Link{label:"查看文档".into(),url:"https://example.com/docs".into()}],meeting:None,uid:42}];
+    h.app.settings.mail_code=true;
+    h.app.show_page(5);h.hover(H::local(300.0,60.0),4.2);
+    let texts:Vec<String>=h.shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t)=>Some(t.galley.text().to_string()),_=>None}).collect();
+    assert!(!texts.iter().any(|t|t.contains("验证链接")),"普通邮件不能显示验证链接卡片：{texts:?}");
+    assert!(h.cmds.iter().all(|cmd|!matches!(cmd,crate::app::Cmd::OpenUrl(_))));
+}
+
+#[test]
+fn verification_mail_pops_the_mail_page_and_can_be_switched_off(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let verification=|code:Option<&str>,links:Vec<crate::mail::Link>|crate::mail::Item {received_unix: None, account:"a@qq.com".into(),from:"Z.ai".into(),subject:"邮箱验证".into(),time:"09:41".into(),code:code.map(Into::into),html: String::new().into(),
+        summary:"请点击下方按钮验证您的电子邮箱地址。".into(),links,meeting:None,uid:7};
+    for auto in [true,false] {
+        for link_mail in [false,true] {
+            let mut h=H::new();
+            h.app.settings.mail_enabled=true;h.app.settings.mail_code=true;h.app.settings.mail_auto_open=auto;
+            h.app.mail.accounts=vec![crate::mail::Account {custom: None, email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,use_windows_proxy:false,enabled:true}];
+            let links=if link_mail{vec![crate::mail::Link{label:"验证邮箱".into(),url:"https://z.ai/verify?token=abc".into()}]}else{vec![]};
+            h.app.mail_event(crate::mail::Event::Mail{item:verification((!link_mail).then_some("482913"),links),new:true});
+            if auto {
+                assert_eq!(h.app.page,5,"验证邮件到达应自动切到邮件页（auto={auto} link={link_mail}）");
+                assert!(h.app.open,"自动弹出要求岛是展开的");
+                assert!(h.app.notice.is_none(),"已经自动弹出时不再叠一条重复提醒");
+                assert!(h.app.alerts.is_empty(),"自动弹出时不再排一条新邮件提醒");
+            } else {
+                assert_ne!(h.app.page,5,"关掉自动弹出后停留在原来的页面");
+                assert!(!h.app.alerts.is_empty(),"关掉自动弹出时仍保留新邮件提醒");
+            }
+        }
+    }
+}
+
+#[test]
 #[cfg(windows)]
 fn smart_shelf_receipt_alert_requires_one_matching_task_and_click() {
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
@@ -9818,6 +9894,24 @@ fn smart_shelf_receipt_alert_requires_one_matching_task_and_click() {
 }
 
 #[test]
+fn verification_popup_retracts_after_the_configured_time(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for secs in [15u32,60]{
+        let mut h=H::new();
+        h.app.settings.mail_enabled=true;h.app.settings.mail_code=true;h.app.settings.mail_auto_open=true;h.app.settings.mail_code_hide_seconds=secs;
+        h.app.mail.accounts=vec![crate::mail::Account{custom:None,email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,use_windows_proxy:false,enabled:true}];
+        h.app.mail_event(crate::mail::Event::Mail{item:crate::mail::Item{received_unix:None,account:"a@qq.com".into(),from:"Z.ai".into(),subject:"邮箱验证".into(),time:"09:41".into(),code:Some("482913".into()),html:String::new().into(),summary:"验证码 482913".into(),links:vec![],meeting:None,uid:7},new:true});
+        assert_eq!(h.app.page,5,"验证邮件到达应弹出邮件页");
+        assert!(h.app.open,"卡片出现时岛是展开的");
+        let away=Pos2::new(600.0,WIN_H+30.0);
+        h.hover(away,secs as f64-1.0);
+        assert!(h.app.open,"{secs} 秒档位：时长没到不应提前收起");
+        h.hover(away,2.0);
+        assert!(!h.app.open,"{secs} 秒档位：到点应自动收回");
+    }
+}
+
+#[test]
 #[cfg(windows)]
 fn smart_shelf_errors_clear_when_changing_tabs() {
     use crate::shelf_smart::SmartShelf;
@@ -9840,6 +9934,103 @@ fn smart_shelf_errors_clear_when_changing_tabs() {
         assert_eq!(h.app.shelf_tab,1-tab);
         assert!(matches!(h.app.smart_shelf,SmartShelf::Idle));
     }
+}
+
+#[test]
+fn verification_link_card_hides_after_the_configured_time(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for secs in [15u32,60]{
+        let mut h=H::new();
+        h.app.settings.mail_enabled=true;h.app.settings.mail_code=true;h.app.settings.mail_auto_open=false;h.app.settings.mail_code_hide_seconds=secs;
+        h.app.mail.accounts=vec![crate::mail::Account{custom:None,email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,use_windows_proxy:false,enabled:true}];
+        h.app.mail_event(crate::mail::Event::Mail{item:crate::mail::Item{received_unix:None,account:"a@qq.com".into(),from:"Oxylabs".into(),subject:"邮箱验证".into(),time:"12:16".into(),code:None,html:String::new().into(),
+            summary:"请点击下方按钮验证您的电子邮箱地址。".into(),
+            links:vec![crate::mail::Link{label:"验证邮箱".into(),url:"https://oxylabs.io/verify?token=abc".into()}],meeting:None,uid:9},new:true});
+        h.app.show_page(5);
+        let card=|h:&H|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()=="验证链接"));
+        h.hover(H::local(300.0,60.0),1.0);
+        assert!(card(&h),"{secs} 秒档位：新验证链接邮件应先显示卡片");
+        h.hover(H::local(300.0,60.0),secs as f64);
+        assert!(!card(&h),"{secs} 秒档位：到点后验证链接卡片应收起");
+    }
+}
+
+#[test]
+fn code_only_alerts_still_pop_verification_link_mail(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.mail_enabled=true;h.app.settings.mail_code=true;h.app.settings.mail_auto_open=true;
+    h.app.settings.mail_code_only_notifications=true;
+    h.app.mail.accounts=vec![crate::mail::Account{use_windows_proxy:false,custom:None,email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,enabled:true}];
+    h.app.mail_event(crate::mail::Event::Mail{item:crate::mail::Item{received_unix:None,account:"a@qq.com".into(),from:"Oxylabs".into(),subject:"邮箱验证".into(),time:"12:16".into(),code:None,html:String::new().into(),
+        summary:"请点击下方按钮验证您的电子邮箱地址。".into(),
+        links:vec![crate::mail::Link{label:"验证邮箱".into(),url:"https://oxylabs.io/verify?token=abc".into()}],meeting:None,uid:9},new:true});
+    assert_eq!(h.app.page,5,"只提醒验证邮件时，验证链接邮件仍应自动弹出邮件页");
+    assert!(h.app.open,"验证链接邮件到达应展开岛");
+    assert!(h.app.mail.bell_at.is_some(),"验证链接邮件也要亮铃铛");
+}
+
+#[test]
+fn verification_mail_waits_for_fullscreen_to_end(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.mail_enabled=true;h.app.settings.mail_code=true;h.app.settings.mail_auto_open=true;
+    h.app.settings.hide_fullscreen=true;
+    h.app.mail.accounts=vec![crate::mail::Account{use_windows_proxy:false,custom:None,email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,enabled:true}];
+    h.fullscreen=true;
+    h.frame(vec![]);
+    h.app.mail_event(crate::mail::Event::Mail{item:crate::mail::Item{received_unix:None,account:"a@qq.com".into(),from:"Z.ai".into(),subject:"邮箱验证".into(),time:"09:41".into(),code:Some("482913".into()),html:String::new().into(),summary:"验证码 482913".into(),links:vec![],meeting:None,uid:7},new:true});
+    assert_ne!(h.app.page,5,"全屏被藏起来时不能空弹");
+    h.fullscreen=false;
+    h.frame(vec![]);
+    assert_eq!(h.app.page,5,"退出全屏后应补弹邮件页");
+    assert!(h.app.open,"退出全屏后岛应展开");
+}
+
+#[test]
+fn verification_link_card_counts_from_arrival_not_first_view(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.mail_enabled=true;h.app.settings.mail_code=true;h.app.settings.mail_auto_open=false;
+    h.app.settings.mail_code_hide_seconds=15;
+    h.app.mail.accounts=vec![crate::mail::Account{use_windows_proxy:false,custom:None,email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,enabled:true}];
+    h.app.mail_event(crate::mail::Event::Mail{item:crate::mail::Item{received_unix:None,account:"a@qq.com".into(),from:"Oxylabs".into(),subject:"邮箱验证".into(),time:"12:16".into(),code:None,html:String::new().into(),
+        summary:"请点击下方按钮验证您的电子邮箱地址。".into(),
+        links:vec![crate::mail::Link{label:"验证邮箱".into(),url:"https://oxylabs.io/verify?token=abc".into()}],meeting:None,uid:9},new:true});
+    // 20 秒后才打开邮件页：卡片按到达时间算，早就该收了。
+    h.hover(Pos2::new(600.0,WIN_H+30.0),20.0);
+    h.app.show_page(5);
+    h.hover(H::local(300.0,60.0),0.5);
+    let card=h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()=="验证链接"));
+    assert!(!card,"超过停留时长后再打开邮件页，不应重新出现验证链接卡片");
+}
+
+#[test]
+fn verification_link_card_ignores_the_code_highlight_switch(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.mail_enabled=true;h.app.settings.mail_code=false;
+    h.app.mail.accounts=vec![crate::mail::Account{use_windows_proxy:false,custom:None,email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,enabled:true}];
+    h.app.mail_event(crate::mail::Event::Mail{item:crate::mail::Item{received_unix:None,account:"a@qq.com".into(),from:"Oxylabs".into(),subject:"邮箱验证".into(),time:"12:16".into(),code:None,html:String::new().into(),
+        summary:"请点击下方按钮验证您的电子邮箱地址。".into(),
+        links:vec![crate::mail::Link{label:"验证邮箱".into(),url:"https://oxylabs.io/verify?token=abc".into()}],meeting:None,uid:9},new:true});
+    h.app.show_page(5);
+    h.hover(H::local(300.0,60.0),0.5);
+    let card=h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()=="验证链接"));
+    assert!(card,"关掉验证码高亮不应连带关掉验证链接卡片");
+}
+
+#[test]
+fn ordinary_mail_never_pops_the_mail_page(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.mail_enabled=true;h.app.settings.mail_code=true;h.app.settings.mail_auto_open=true;
+    h.app.mail.accounts=vec![crate::mail::Account {custom: None, email:"a@qq.com".into(),provider:crate::mail::Provider::Qq,use_windows_proxy:false,enabled:true}];
+    h.app.mail_event(crate::mail::Event::Mail{item:crate::mail::Item {received_unix: None, account:"a@qq.com".into(),from:"产品团队".into(),subject:"本周更新".into(),time:"09:41".into(),code:None,html: String::new().into(),
+        summary:"这周上线了三个新功能，详情见文档。".into(),
+        links:vec![crate::mail::Link{label:"查看文档".into(),url:"https://example.com/docs".into()}],meeting:None,uid:7},new:true});
+    assert_ne!(h.app.page,5,"普通邮件不能抢页面");
+    assert!(!h.app.alerts.is_empty(),"普通邮件依旧按新邮件提醒展示");
 }
 
 #[test]
@@ -10170,7 +10361,7 @@ fn mail_html_headings_scale_with_the_body_font(){
 }
 
 #[test]
-fn mail_microsoft_settings_only_explains_unsupported_access(){
+fn mail_microsoft_settings_offer_browser_sign_in(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
     h.app.open_mail_settings();h.ctx.set_embed_viewports(false);
     h.app.mail.accounts.clear();h.app.mail.form.provider=crate::mail::Provider::Microsoft;
@@ -10183,16 +10374,17 @@ fn mail_microsoft_settings_only_explains_unsupported_access(){
     for _ in 0..3{let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));}
     let child=output.lock().unwrap().take().unwrap();
     let texts=child.shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t)=>Some(t.galley.text()),_=>None}).collect::<Vec<_>>();
-    assert!(texts.iter().any(|t|t.contains("OAuth")&&t.contains("暂不支持")),"应明确说明微软邮箱的支持状态");
-    for absent in ["使用 Microsoft 登录","可留空，在浏览器选择账号","输入邮箱授权码","测试连接","保存并开始监控","应用 ID"]{
-        assert!(!texts.iter().any(|t|t.contains(absent)),"暂不支持时不应出现误导入口：{absent}");
+    assert!(texts.iter().any(|t|t.contains("用浏览器登录 Microsoft")),"微软邮箱应给出浏览器登录入口");
+    assert!(texts.iter().any(|t|t.contains("不需要授权码")),"应说明微软邮箱不需要授权码");
+    for absent in ["输入邮箱授权码","暂不支持"]{
+        assert!(!texts.iter().any(|t|t.contains(absent)),"浏览器登录流程里不应出现旧提示：{absent}");
     }
     assert!(h.app.mail.accounts.is_empty());
-    assert!(!h.app.pending.iter().any(|cmd|matches!(cmd,crate::app::Cmd::MailTest(..)|crate::app::Cmd::OpenUrl(_))));
+    assert!(!h.app.pending.iter().any(|cmd|matches!(cmd,crate::app::Cmd::MailTest(..)|crate::app::Cmd::OpenUrl(_))),"没有点击登录前不应打开浏览器");
 }
 
 #[test]
-fn mail_microsoft_custom_host_and_address_disable_password_actions(){
+fn mail_microsoft_custom_host_is_guided_to_browser_sign_in(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
     h.app.open_mail_settings();h.ctx.set_embed_viewports(false);h.app.mail.accounts.clear();
     let output=std::sync::Arc::new(Mutex::new(None));let capture=output.clone();
@@ -10209,22 +10401,89 @@ fn mail_microsoft_custom_host_and_address_disable_password_actions(){
         h.app.mail.form.password.clear();h.app.mail.note.clear();
         for _ in 0..3{let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));}
         let child=output.lock().unwrap().take().unwrap();
-        assert!(child.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==crate::mail::MICROSOFT_UNSUPPORTED)));
-        for label in ["测试连接","保存并开始监控"]{
-            let point=child.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()==label=>Some(t.visual_bounding_rect().center()),_=>None}).unwrap();
-            for pressed in [true,false]{
-                *events.lock().unwrap()=vec![egui::Event::PointerMoved(point),egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}];
-                let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));
-            }
-            assert!(h.app.mail.note.is_empty(),"微软云连接的按钮应停用，点击不应再提示填写授权码");
+        assert!(child.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==crate::mail::MICROSOFT_AS_PASSWORD)),"微软云邮箱应引导到浏览器登录");
+        let point=child.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()=="测试连接"=>Some(t.visual_bounding_rect().center()),_=>None}).unwrap();
+        for pressed in [true,false]{
+            *events.lock().unwrap()=vec![egui::Event::PointerMoved(point),egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}];
+            let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));
         }
+        assert_eq!(h.app.mail.note,crate::mail::MICROSOFT_AS_PASSWORD,"点击测试应先说明要改用浏览器登录，而不是要求填授权码");
         assert!(h.app.mail.accounts.is_empty());
         assert!(!h.app.pending.iter().any(|cmd|matches!(cmd,crate::app::Cmd::MailTest(..)|crate::app::Cmd::MailSync)));
     }
 }
 
 #[test]
-#[ignore="按需导出微软邮箱暂不支持提示的实际画面"]
+fn mail_test_result_appears_inside_the_add_dialog(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
+    h.app.open_mail_settings();h.ctx.set_embed_viewports(false);h.app.mail.accounts.clear();
+    let output=std::sync::Arc::new(Mutex::new(None));let capture=output.clone();
+    let events=std::sync::Arc::new(Mutex::new(Vec::new()));let input=events.clone();
+    egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
+        let id=viewport.ids.this;
+        let raw=egui::RawInput{viewport_id:id,focused:true,events:std::mem::take(&mut *input.lock().unwrap()),
+            screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(690.0,1300.0))),
+            viewports:std::iter::once((id,egui::ViewportInfo::default())).collect(),..Default::default()};
+        *capture.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
+    });
+    h.app.mail.form.provider=crate::mail::Provider::Qq;
+    h.app.mail.form.email="wish0930@foxmail.com".into();
+    h.app.mail.form.password="code".into();
+    h.app.mail.note.clear();
+    for _ in 0..3{let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));}
+    let child=output.lock().unwrap().take().unwrap();
+    let point=child.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()=="测试连接"=>Some(t.visual_bounding_rect().center()),_=>None}).unwrap();
+    for pressed in [true,false]{
+        *events.lock().unwrap()=vec![egui::Event::PointerMoved(point),egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}];
+        let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));
+    }
+    assert!(h.app.mail.form.open,"点测试连接不应关掉弹窗");
+    assert!(h.app.pending.iter().any(|cmd|matches!(cmd,crate::app::Cmd::MailTest(..))),"点测试连接应真的发出测试请求");
+    // 提示必须落在弹窗里：在「测试连接」按钮下方、弹窗最后一行说明上方，且与说明左对齐。
+    let inside_dialog=|shapes:&[egui::epaint::ClippedShape],note:&str|{
+        let button=shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()=="测试连接"=>Some(t.visual_bounding_rect()),_=>None}).expect("弹窗里应有测试连接按钮");
+        let hint=shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()=="图片中的验证码请在邮箱查看。"=>Some(t.visual_bounding_rect()),_=>None}).expect("弹窗里应有最后一行说明");
+        shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()==note=>Some(t.visual_bounding_rect()),_=>None}).any(|rect|rect.min.y>button.max.y-1.0&&rect.max.y<hint.min.y+1.0&&(rect.min.x-hint.min.x).abs()<1.5)
+    };
+    let testing="wish0930@foxmail.com：正在测试连接…";
+    assert_eq!(h.app.mail.note,testing);
+    let child=output.lock().unwrap().take().unwrap();
+    assert!(inside_dialog(&child.shapes,testing),"测试中的提示要显示在添加邮箱弹窗内，不能被遮罩挡住");
+    // 后台测试回来后的结果同样要留在弹窗里。
+    h.app.mail.testing=None;h.app.mail.note="wish0930@foxmail.com：连接成功".into();
+    let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));
+    let child=output.lock().unwrap().take().unwrap();
+    assert!(inside_dialog(&child.shapes,"wish0930@foxmail.com：连接成功"),"测试结果要显示在添加邮箱弹窗内");
+}
+
+#[test]
+#[ignore="按需导出添加邮箱弹窗里显示测试结果的画面"]
+fn mail_add_dialog_test_result_gallery(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_MAIL_GALLERY_DIR").expect("需指定预览目录"));std::fs::create_dir_all(&dest).unwrap();
+    let mut h=H::new();h.app.open_mail_settings();h.ctx.set_embed_viewports(false);h.app.mail.accounts.clear();
+    h.app.mail.form.provider=crate::mail::Provider::Qq;
+    h.app.mail.form.email="wish0930@foxmail.com".into();
+    h.app.mail.note="wish0930@foxmail.com：连接失败——IMAP 登录被拒绝（AuthFailed），请检查授权码是否过期".into();
+    let output=std::sync::Arc::new(Mutex::new(None));let capture=output.clone();
+    egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
+        let id=viewport.ids.this;let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(690.0,1300.0))),
+            viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(1.5),..Default::default()})).collect(),..Default::default()};
+        *capture.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
+    });
+    let mut raster=crate::preview_raster::Raster::new(1035,1950);
+    for frame in 0..4{
+        let root=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));raster.update_textures(&root.textures_delta);
+        let child=output.lock().unwrap().take().unwrap();raster.update_textures(&child.textures_delta);
+        if frame==3{
+            raster.buf.fill([0.08,0.08,0.09,1.0]);raster.draw(&h.ctx.tessellate(child.shapes,child.pixels_per_point),child.pixels_per_point);
+            let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);image::save_buffer(dest.join("mail-add-dialog-test-result.png"),&rgba,1035,1950,image::ColorType::Rgba8).unwrap();
+        }raster.free_textures(&child.textures_delta);
+    }
+}
+
+#[test]
+#[ignore="按需导出微软邮箱登录页的实际画面"]
 fn mail_microsoft_settings_gallery(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_MAIL_GALLERY_DIR").expect("需指定预览目录"));std::fs::create_dir_all(&dest).unwrap();
@@ -10245,7 +10504,7 @@ fn mail_microsoft_settings_gallery(){
             let child=output.lock().unwrap().take().unwrap();raster.update_textures(&child.textures_delta);
             if frame==3{
                 raster.buf.fill([0.08,0.08,0.09,1.0]);raster.draw(&h.ctx.tessellate(child.shapes,child.pixels_per_point),child.pixels_per_point);
-                let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);image::save_buffer(dest.join(if custom{"microsoft-custom-unsupported.png"}else{"microsoft-unsupported.png"}),&rgba,1035,1950,image::ColorType::Rgba8).unwrap();
+                let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);image::save_buffer(dest.join(if custom{"microsoft-custom-guidance.png"}else{"microsoft-login.png"}),&rgba,1035,1950,image::ColorType::Rgba8).unwrap();
             }raster.free_textures(&child.textures_delta);
         }
     }
@@ -10342,7 +10601,7 @@ fn ui_alignment_layout_gallery(){
             raster.free_textures(&out.textures_delta);
         }
     }}
-    for width in [600.0,690.0]{for tab in 0..12{
+    for width in [600.0,690.0]{for tab in 0..13{
         let mut h=fixture();h.app.settings_tab=tab;h.app.open_settings();h.ctx.set_embed_viewports(false);
         let size=egui::vec2(width,if width==600.0{450.0}else{560.0});let ppp=1.25;
         let output=std::sync::Arc::new(Mutex::new(None));let capture=output.clone();
@@ -10695,7 +10954,7 @@ fn page_management_resident_switches_follow_their_modules(){
     h.app.settings.show_clock=true;
     h.app.settings.show_battery=true;
     h.app.settings.show_weather=true;
-    h.app.settings.visible_pages.fill(true);
+h.app.settings.visible_pages.fill(true);
     h.app.settings.show_bluetooth=false;
     h.app.quota.config.compact=true;
     h.app.quota.config.save();
@@ -10712,6 +10971,8 @@ fn page_management_resident_switches_follow_their_modules(){
     // 逐项使用页面管理的开关，检查退出当前页面、保存以及重新进入。
     for (page,name) in PAGE_NAMES.iter().enumerate() {
         h.app.show_page(page);
+        // 列表比一屏长：把当前页排到第一行，开关必然可见；顺序在循环结束后恢复。
+        h.app.settings.page_order=std::array::from_fn(|i|(page+i)%PAGE_NAMES.len());
         draw_page_management(&mut h,vec![]);
         let point=page_management_switch(&h,name,true).0.center();
         click_page_management(&mut h,point);
@@ -10725,6 +10986,7 @@ fn page_management_resident_switches_follow_their_modules(){
         assert_eq!(h.app.page(),page,"重新开启后应能进入 {name}");
     }
 
+    h.app.settings.page_order=std::array::from_fn(|i|i);
     let residents=[(WEATHER_PAGE,"天气",true),(BLUETOOTH_PAGE,"无线设备电量",false),(QUOTA_PAGE,"AI 额度",true)];
     draw_page_management(&mut h,vec![]);
     let active_fills=residents.map(|(_,label,_)|page_management_switch(&h,label,false).1);
@@ -10937,13 +11199,13 @@ fn calendar_sync_result_does_not_enqueue_another_sync() {
 fn page_order_persists_and_controls_navigation() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
-    h.app.settings.page_order=[5,2,0,1,3,4,6,7,8,11,9,10,12];
+h.app.settings.page_order=[5,2,0,1,3,4,6,7,8,11,9,10,12,13];
     h.app.settings.save();
     let settings=crate::model::Settings::load();
-    assert_eq!(settings.page_order,[5,2,0,1,3,4,6,7,8,11,9,10,12]);
+    assert_eq!(settings.page_order,[5,2,0,1,3,4,6,7,8,11,9,10,12,13]);
     let restarted=App::new(&h.ctx,Options{fetch_lyrics:false,pet_idle:1e9});
     assert_eq!(restarted.page(),5);
-    for page in [1,3,4,6,7,8,9,10,11] {h.app.set_page_visible(page,false);}
+    for page in [1,3,4,6,7,8,9,10,11,12,13] {h.app.set_page_visible(page,false);}
     h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
     for expected in [5,2,0] {
         h.click(H::local(398.0,68.0));
@@ -10956,7 +11218,7 @@ fn page_order_persists_and_controls_navigation() {
     assert_eq!(h.app.page,5);
     for invalid in ["0,0,1,2,3,4,5,6","8,1,2,3,4,5,6,7","0,1","invalid"] {
         std::fs::write(crate::model::config_dir().join("settings.txt"),format!("page_order={invalid}\n")).unwrap();
-        assert_eq!(crate::model::Settings::load().page_order,[12,0,1,2,3,4,5,6,7,8,11,9,10]);
+assert_eq!(crate::model::Settings::load().page_order,[12,0,1,2,3,4,5,6,7,8,11,9,10,13]);
     }
 }
 
@@ -10983,9 +11245,9 @@ fn page_order_drag_applies_on_release_and_saves() {
     draw(&mut h,vec![egui::Event::PointerMoved(from),button(from,true)]);
     draw(&mut h,vec![egui::Event::PointerMoved(from+egui::vec2(0.0,10.0))]);
     draw(&mut h,vec![egui::Event::PointerMoved(to)]);
-    assert_eq!(h.app.settings.page_order,[12,0,1,2,3,4,5,6,7,8,11,9,10]);
+assert_eq!(h.app.settings.page_order,[12,0,1,2,3,4,5,6,7,8,11,9,10,13]);
     draw(&mut h,vec![button(to,false)]);
-    assert_eq!(h.app.settings.page_order,[12,1,2,0,3,4,5,6,7,8,11,9,10]);
+    assert_eq!(h.app.settings.page_order,[12,1,2,0,3,4,5,6,7,8,11,9,10,13]);
     assert_eq!(crate::model::Settings::load().page_order,h.app.settings.page_order);
 }
 
@@ -11057,7 +11319,7 @@ fn settings_theme_follows_system_and_preserves_island_style() {
                 viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(1.0),..Default::default()})).collect(),..Default::default()};
             *capture.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
         });
-        for tab in (0..12).chain([crate::extras::SETTINGS_TAB_APPEARANCE,crate::extras::SETTINGS_TAB_POSITION]) {
+        for tab in (0..12).chain([crate::extras::SETTINGS_TAB_APPEARANCE,crate::extras::SETTINGS_TAB_POSITION,crate::extras::SETTINGS_TAB_TIME_ISLAND,crate::extras::SETTINGS_TAB_TWOFA]) {
             h.app.settings_tab=tab;
             // AI 额度的添加账号表单默认收起，点「＋ 添加账号」才展开；展开后再检查表单行对齐。
             h.app.quota.connect_open=tab==11;
@@ -11115,6 +11377,153 @@ fn settings_theme_follows_system_and_preserves_island_style() {
             }
         }
     }
+}
+
+#[test]
+fn mail_check_interval_offers_a_realtime_option() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.app.settings_tab=7;h.app.settings.mail_interval=120;
+    h.app.open_settings();h.ctx.set_embed_viewports(false);
+    fn draw(h:&mut H,events:Vec<egui::Event>)->Vec<egui::epaint::ClippedShape>{
+        let output=std::sync::Arc::new(Mutex::new(None));let capture=output.clone();
+        egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
+            let id=viewport.ids.this;
+            let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(690.0,900.0))),
+                viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(1.0),focused:Some(true),..Default::default()})).collect(),
+                focused:true,events:events.clone(),..Default::default()};
+            *capture.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
+        });
+        let _=h.ctx.run(egui::RawInput::default(),|ctx|h.app.settings_ui(ctx,false));
+        let shapes=output.lock().unwrap().take().unwrap().shapes;
+        shapes
+    }
+    let text_rect=|shapes:&[egui::epaint::ClippedShape],text:&str|shapes.iter().find_map(|shape|match &shape.shape{
+        egui::Shape::Text(t)if t.galley.text()==text=>Some(t.visual_bounding_rect()),_=>None,
+    }).unwrap_or_else(||panic!("设置里缺少文字 {text}"));
+    let click=|h:&mut H,pos:Pos2|{
+        let button=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
+        draw(h,vec![egui::Event::PointerMoved(pos),button(true)]);
+        draw(h,vec![button(false)]);
+    };
+    for _ in 0..3{draw(&mut h,vec![]);}
+    let advanced=text_rect(&draw(&mut h,vec![]),"高级").center();
+    click(&mut h,advanced);
+    let shapes=draw(&mut h,vec![]);
+    // 四个档位在默认窗口宽度下也要排在同一行：换行会让分段控件看起来断成两块。
+    // 「验证码隐藏」那行也有 60 / 300 秒，按同一行的纵坐标找，别拿到邻居行的同名文字。
+    let rects_of=|label:&str|->Vec<egui::Rect>{shapes.iter().filter_map(|shape|match &shape.shape{
+        egui::Shape::Text(t)if t.galley.text()==label=>Some(t.visual_bounding_rect()),_=>None,
+    }).collect()};
+    let realtime=rects_of("实时");
+    assert_eq!(realtime.len(),1,"检查间隔里应只有一个「实时」档");
+    let row=realtime[0].center().y;
+    for label in ["实时","60 秒","120 秒","300 秒"]{
+        assert!(rects_of(label).iter().any(|r|(r.center().y-row).abs()<1.0),"检查间隔的 {label} 不在同一行：{row} vs {:?}",rects_of(label));
+    }
+    let realtime=realtime[0].center();
+    click(&mut h,realtime);
+    assert_eq!(h.app.settings.mail_interval,10,"点「实时」应存 10 秒，由邮件线程按 10 秒轮询");
+}
+
+#[test]
+fn clicking_a_mail_address_in_settings_copies_it() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.app.settings_tab=7;
+    h.app.mail.accounts.push(crate::mail::Account{email:"wish0930@126.com".into(),provider:crate::mail::Provider::Mail126,custom:None,use_windows_proxy:false,enabled:true});
+    h.app.open_settings();h.ctx.set_embed_viewports(false);
+    fn draw(h:&mut H,events:Vec<egui::Event>)->Vec<egui::epaint::ClippedShape>{
+        let output=std::sync::Arc::new(Mutex::new(None));let capture=output.clone();
+        egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
+            let id=viewport.ids.this;
+            let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(690.0,900.0))),
+                viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(1.0),focused:Some(true),..Default::default()})).collect(),
+                focused:true,events:events.clone(),..Default::default()};
+            *capture.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
+        });
+        let _=h.ctx.run(egui::RawInput::default(),|ctx|h.app.settings_ui(ctx,false));
+        let shapes=output.lock().unwrap().take().unwrap().shapes;
+        shapes
+    }
+    let text_rect=|shapes:&[egui::epaint::ClippedShape],text:&str|shapes.iter().find_map(|shape|match &shape.shape{
+        egui::Shape::Text(t)if t.galley.text()==text=>Some(t.visual_bounding_rect()),_=>None,
+    }).unwrap_or_else(||panic!("设置里缺少文字 {text}"));
+    for _ in 0..3{draw(&mut h,vec![]);}
+    let address=text_rect(&draw(&mut h,vec![]),"wish0930@126.com").center();
+    let button=|pos,pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
+    draw(&mut h,vec![egui::Event::PointerMoved(address),button(address,true)]);
+    draw(&mut h,vec![button(address,false)]);
+    assert!(h.app.pending.contains(&crate::app::Cmd::Copy("wish0930@126.com".into())),"点击邮箱地址应提交复制命令");
+    let copied=draw(&mut h,vec![]);
+    text_rect(&copied,"已复制");
+}
+
+#[test]
+fn exporting_mail_accounts_needs_one_confirmation_then_writes_the_file() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.app.settings_tab=7;
+    h.app.mail.accounts.push(crate::mail::Account{email:"export-test@example.com".into(),provider:crate::mail::Provider::Mail126,custom:None,use_windows_proxy:false,enabled:true});
+    h.app.open_settings();h.ctx.set_embed_viewports(false);
+    fn draw(h:&mut H,events:Vec<egui::Event>)->Vec<egui::epaint::ClippedShape>{
+        let output=std::sync::Arc::new(Mutex::new(None));let capture=output.clone();
+        egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
+            let id=viewport.ids.this;
+            let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(690.0,900.0))),
+                viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(1.0),focused:Some(true),..Default::default()})).collect(),
+                focused:true,events:events.clone(),..Default::default()};
+            *capture.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
+        });
+        let _=h.ctx.run(egui::RawInput::default(),|ctx|h.app.settings_ui(ctx,false));
+        let shapes=output.lock().unwrap().take().unwrap().shapes;
+        shapes
+    }
+    let text_rect=|shapes:&[egui::epaint::ClippedShape],text:&str|shapes.iter().find_map(|shape|match &shape.shape{
+        egui::Shape::Text(t)if t.galley.text()==text=>Some(t.visual_bounding_rect()),_=>None,
+    }).unwrap_or_else(||panic!("设置里缺少文字 {text}"));
+    let click=|h:&mut H,pos:Pos2|{
+        let button=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
+        draw(h,vec![egui::Event::PointerMoved(pos),button(true)]);
+        draw(h,vec![button(false)]);
+    };
+    for _ in 0..3{draw(&mut h,vec![]);}
+    let export_button=text_rect(&draw(&mut h,vec![]),"导出邮箱与授权码").center();
+    click(&mut h,export_button);
+    assert!(h.app.pending.is_empty(),"导出前必须先确认，不能点一下就写明文凭据");
+    text_rect(&draw(&mut h,vec![]),"确认导出");
+    assert!(!crate::model::config_dir().join("exports").exists(),"确认之前不应落盘");
+    let confirm_button=text_rect(&draw(&mut h,vec![]),"确认导出").center();
+    click(&mut h,confirm_button);
+    let path=h.app.pending.iter().find_map(|cmd|if let crate::app::Cmd::Reveal(path)=cmd{Some(path.clone())}else{None}).expect("导出后应定位到文件");
+    assert!(path.starts_with(crate::model::config_dir().join("exports")),"导出文件必须落在数据目录的 exports 里");
+    let content=std::fs::read_to_string(&path).unwrap();
+    assert!(content.starts_with('\u{feff}'),"带 BOM 才能让 Excel 直接认出 UTF-8");
+    assert!(content.contains("export-test@example.com") && content.contains("126 邮箱"),"账号与服务商应出现在导出文件里");
+    let done=draw(&mut h,vec![]);
+    assert!(done.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)if t.galley.text().starts_with("已导出"))),"确认后应显示导出结果");
+}
+
+#[test]
+fn outlook_only_accounts_have_no_export_button_and_say_so() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.app.settings_tab=7;
+    h.app.mail.accounts.push(crate::mail::Account{email:"wish0930@outlook.com".into(),provider:crate::mail::Provider::Microsoft,custom:None,use_windows_proxy:false,enabled:true});
+    h.app.open_settings();h.ctx.set_embed_viewports(false);
+    let output=std::sync::Arc::new(Mutex::new(None));let capture=output.clone();
+    egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
+        let id=viewport.ids.this;
+        let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(690.0,900.0))),
+            viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(1.0),focused:Some(true),..Default::default()})).collect(),
+            focused:true,..Default::default()};
+        *capture.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
+    });
+    let mut texts=Vec::new();
+    for _ in 0..3{
+        let _=h.ctx.run(egui::RawInput::default(),|ctx|h.app.settings_ui(ctx,false));
+        let shapes=output.lock().unwrap().take().unwrap().shapes;
+        texts=shapes.iter().filter_map(|shape|match &shape.shape{egui::Shape::Text(t)=>Some(t.galley.text().to_string()),_=>None}).collect();
+    }
+    assert!(!texts.iter().any(|t|t=="导出邮箱与授权码"),"Outlook 用浏览器登录、本机没有授权码，不该给导出按钮");
+    assert!(texts.iter().any(|t|t.contains("都用浏览器登录，本机没有授权码，不需要导出")),"要说明为什么不需要导出");
+    assert!(h.app.pending.is_empty(),"没有导出按钮，就不该产生任何落盘动作");
 }
 
 #[test]
@@ -11184,6 +11593,114 @@ fn about_support_preview() {
     } }
 }
 
+
+#[test]
+fn twofa_page_shows_the_current_code_and_clicking_copies_it() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.t=5.0;
+    h.app.twofa.accounts.push(crate::twofa::Account{id:"totp-test".into(),issuer:"GitHub".into(),label:"zephyr".into()});
+    h.app.twofa.remember("totp-test","JBSWY3DPEHPK3PXP");
+    h.app.show_page(crate::app::TWOFA_PAGE);
+    h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
+    for _ in 0..20 {h.frame(vec![]);}
+    assert_eq!(h.app.page,crate::app::TWOFA_PAGE,"验证器应是独立的功能页");
+    assert_eq!(h.app.expanded_height(),crate::app::TWOFA_H);
+    // 动态码按真实时钟计算：先找出岛上展示的 `123 456`，再和当前 Unix 时间对齐。
+    let shown=h.shapes.iter().filter_map(|shape|match &shape.shape{egui::Shape::Text(t)=>Some(t.galley.text().to_string()),_=>None})
+        .find(|text|{let bytes=text.as_bytes();text.len()==7&&bytes[3]==b' '&&text[..3].chars().all(|c|c.is_ascii_digit())&&text[4..].chars().all(|c|c.is_ascii_digit())})
+        .expect("岛上应显示当前动态码");
+    let digits:String=shown.chars().filter(|c|!c.is_whitespace()).collect();
+    let at=crate::twofa::now();
+    assert!([-1.0,0.0,1.0].iter().any(|offset|crate::twofa::code("JBSWY3DPEHPK3PXP",at+offset).as_deref()==Some(digits.as_str())),
+        "动态码应对真实时钟计算（取到 {shown}，当前 Unix 时间 {at}）");
+    assert_ne!(digits,crate::twofa::code("JBSWY3DPEHPK3PXP",h.t).unwrap(),"不能用进程运行时长当 TOTP 时间");
+    h.cmds.clear();
+    h.click_text(&shown);
+    assert!(h.cmds.iter().any(|cmd|matches!(cmd,crate::app::Cmd::Copy(text)if text==&digits)),"点击动态码应复制连续 6 位：{:?}",h.cmds);
+}
+
+#[test]
+fn twofa_page_scrolls_beyond_three_accounts() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.t=5.0;
+    for (index,name) in ["GitHub","Google","Microsoft","AWS"].iter().enumerate() {
+        h.app.twofa.accounts.push(crate::twofa::Account{id:format!("totp-{index}"),issuer:(*name).into(),label:"zephyr".into()});
+        h.app.twofa.remember(&format!("totp-{index}"),"JBSWY3DPEHPK3PXP");
+    }
+    h.app.show_page(crate::app::TWOFA_PAGE);
+    h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
+    let texts=|h:&H|->Vec<String>{h.shapes.iter().filter_map(|shape|match &shape.shape{
+        egui::Shape::Text(t)=>Some(t.galley.text().to_string()),_=>None}).collect()};
+    let shown=texts(&h);
+    assert!(shown.iter().any(|t|t=="Microsoft"),"首屏应显示前 3 个账号：{shown:?}");
+    assert!(!shown.iter().any(|t|t=="AWS"),"一屏只放 3 行，第 4 个不该直接出现");
+    assert!(shown.iter().any(|t|t=="共 4 个 · 滚轮切换 · 点击复制"),"账号多于 3 个时应提示滚轮：{shown:?}");
+    let wheel=|h:&mut H|h.frame(vec![egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.0,-60.0),modifiers:Default::default()}]);
+    h.hover(H::local(300.0,60.0),0.3);
+    wheel(&mut h);
+    assert_eq!(h.app.twofa_first,1,"鼠标停在列表上滚轮应换到第 2~4 行");
+    let scrolled=texts(&h);
+    assert!(scrolled.iter().any(|t|t=="AWS"),"滚动后应看到第 4 个账号：{scrolled:?}");
+    assert!(!scrolled.iter().any(|t|t=="GitHub"),"滚动后第 1 个账号应移出屏幕");
+    h.hover(H::local(300.0,60.0),0.3);
+    wheel(&mut h);
+    assert_eq!((h.app.twofa_first,h.app.page),(1,crate::app::TWOFA_PAGE),"滚到末尾应停住，不能翻到别的页");
+}
+
+#[test]
+fn twofa_time_bar_recedes_continuously_inside_a_second() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.twofa.accounts.push(crate::twofa::Account{id:"totp-test".into(),issuer:"GitHub".into(),label:"zephyr".into()});
+    h.app.twofa.remember("totp-test","JBSWY3DPEHPK3PXP");
+    h.app.show_page(crate::app::TWOFA_PAGE);
+    h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
+    for _ in 0..20 {h.frame(vec![]);}
+    let bar=|h:&H|->f32{h.shapes.iter().filter_map(|shape|match &shape.shape{
+        egui::Shape::Rect(rect) if rect.rect.width()>1.0 && rect.rect.width()<=340.0 && (rect.rect.height()-1.5).abs()<0.6 => Some(rect.rect.width()),_=>None}).next().expect("验证器页应画出剩余时间条")};
+    h.app.twofa_clock=Some(29.0);h.frame(vec![]);let start=bar(&h);
+    h.app.twofa_clock=Some(29.4);h.frame(vec![]);let middle=bar(&h);
+    h.app.twofa_clock=Some(29.8);h.frame(vec![]);let end=bar(&h);
+    assert!(start>middle&&middle>end,"时间条应连续后退：{start} {middle} {end}");
+    assert!((start-end-339.0*(0.8/30.0)).abs()<2.0,"0.8 秒应退约 9 像素，而不是整秒跳一格：{start} → {end}");
+    assert!(h.repaint_after<=std::time::Duration::from_millis(34),"验证器页应按 30fps 重绘，实际 {:?}",h.repaint_after);
+}
+
+#[test]
+fn twofa_settings_explain_storage_and_page_management_lists_it() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.twofa.accounts.push(crate::twofa::Account{id:"totp-test".into(),issuer:"GitHub".into(),label:"zephyr".into()});
+    h.app.twofa.remember("totp-test","JBSWY3DPEHPK3PXP");
+    h.app.settings_tab=crate::extras::SETTINGS_TAB_TWOFA;h.app.open_settings();h.ctx.set_embed_viewports(false);
+    fn draw(h:&mut H,events:Vec<egui::Event>)->Vec<egui::epaint::ClippedShape>{
+        let output=std::sync::Arc::new(Mutex::new(None));let capture=output.clone();
+        egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
+            let id=viewport.ids.this;
+            let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(690.0,2200.0))),
+                viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(1.0),focused:Some(true),..Default::default()})).collect(),
+                focused:true,events:events.clone(),..Default::default()};
+            *capture.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
+        });
+        let _=h.ctx.run(egui::RawInput::default(),|ctx|h.app.settings_ui(ctx,false));
+        let shapes=output.lock().unwrap().take().unwrap().shapes;
+        shapes
+    }
+    let texts=|shapes:&[egui::epaint::ClippedShape]|->Vec<String>{shapes.iter().filter_map(|shape|match &shape.shape{egui::Shape::Text(t)=>Some(t.galley.text().to_string()),_=>None}).collect()};
+    for _ in 0..3 {draw(&mut h,vec![]);}
+    let labels=texts(&draw(&mut h,vec![]));
+    for expected in ["已添加的验证器","GitHub","密钥已保存在系统凭据管理器","保存并开始验证","从 otpauth 链接导入","支持 6 位、30 秒一步的 SHA1 动态码"] {
+        assert!(labels.iter().any(|text|text==expected),"验证器设置缺少「{expected}」");
+    }
+    assert_eq!(crate::extras::settings_tab_module(crate::extras::SETTINGS_TAB_TWOFA),Some(crate::app::TWOFA_PAGE),"验证器设置对应第 10 个功能页");
+    h.app.settings_tab=10;
+    for _ in 0..3 {draw(&mut h,vec![]);}
+    let labels=texts(&draw(&mut h,vec![]));
+    assert!(labels.iter().any(|text|text=="验证器"),"页面管理要列出验证器");
+    assert!(labels.iter().any(|text|text=="两步验证动态码，点击复制"),"页面管理要说明验证器的用途");
+}
 
 #[test]
 fn mail_report_open_settings_matrix() {
@@ -11979,7 +12496,7 @@ fn compact_font_atlas_preserves_settings_pixels_at_multiple_scales(){
             *capture.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
         });
         let mut raster=crate::preview_raster::Raster::new((690.0*scale)as usize,(560.0*scale)as usize);let mut result=Vec::new();
-        for tab in 0..12 {h.app.settings_tab=tab;
+        for tab in 0..13 {h.app.settings_tab=tab;
             for frame in 0..3 {
                 let root=h.ctx.run(egui::RawInput{max_texture_side:Some(limit),viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(scale),..Default::default()})).collect(),..Default::default()},|ctx|h.app.settings_ui(ctx,false));
                 let mut child=output.lock().unwrap().take().unwrap();
@@ -12494,7 +13011,7 @@ fn quota_cards_settings_gallery(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_DEEPSEEK_PREVIEW_DIR").expect("需指定预览目录"));
     for (name,width,light,dialog) in [("dark",690.0,false,false),("light",690.0,true,false),("wide",900.0,false,false),("connect",690.0,false,true),("narrow",600.0,false,false)]{
         let mut h=H::new();h.quota_accounts(2);h.app.quota.config.accounts[0].alias="本机账号".into();h.app.quota.config.accounts[1].alias="桌面版 1".into();
-        for (i,remaining) in [54.0,72.0].into_iter().enumerate(){let account_id=h.app.quota.config.accounts[i].id.clone();h.app.quota_event(crate::quota::Event{id:account_id,result:Ok(crate::quota::Snapshot{windows:vec![crate::quota::Window{label:"5 小时".into(),seconds:Some(18000),remaining:remaining+20.0,reset:None,amount:None},crate::quota::Window{label:"本周".into(),seconds:Some(604800),remaining,reset:None,amount:None}],at:chrono::Utc::now().timestamp(),..Default::default()})});}
+        for (i,remaining) in [54.0,72.0].into_iter().enumerate(){let account_id=h.app.quota.config.accounts[i].id.clone();h.app.quota_event(crate::quota::Event{id:account_id,result:Ok(crate::quota::Snapshot{windows:vec![crate::quota::Window{starts_on_use:false,label:"5 小时".into(),seconds:Some(18000),remaining:remaining+20.0,reset:None,amount:None},crate::quota::Window{starts_on_use:false,label:"本周".into(),seconds:Some(604800),remaining,reset:None,amount:None}],at:chrono::Utc::now().timestamp(),..Default::default()})});}
         let id=h.app.quota.config.connect_deepseek("preview".into(),"DeepSeek".into());h.app.quota_event(crate::quota::Event{id,result:Err("API Key 验证失败，请重新连接账号".into())});
         h.app.quota.connect_open=dialog;h.app.quota.provider=crate::quota::Provider::DeepSeek;
         h.app.settings.settings_theme=if light{crate::settings_theme::SettingsTheme::Light}else{crate::settings_theme::SettingsTheme::Dark};h.app.settings_tab=11;h.app.open_settings();h.ctx.set_embed_viewports(false);
@@ -12632,6 +13149,15 @@ fn feature_gallery(){
     shoot_feature(&mut h,&mut r,&dest,"shelf-confirm",5,Some(H::local(120.0,60.0)),today);
     h.app.settings.clipboard_history=false;h.app.shelf_tab=1;
     shoot_feature(&mut h,&mut r,&dest,"clip-off",30,Some(H::local(120.0,60.0)),today);
+    // 验证器
+    let mut h=H::new();let mut r=feature_raster();
+    h.app.twofa.accounts.push(crate::twofa::Account{id:"demo-1".into(),issuer:"GitHub".into(),label:"zephyr".into()});
+    h.app.twofa.remember("demo-1","JBSWY3DPEHPK3PXP");
+    h.app.twofa.accounts.push(crate::twofa::Account{id:"demo-2".into(),issuer:"Microsoft".into(),label:"zephyr@example.com".into()});
+    h.app.twofa.remember("demo-2","GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    h.t=5.0;
+    h.app.show_page(crate::app::TWOFA_PAGE);
+    shoot_feature(&mut h,&mut r,&dest,"twofa-page",60,Some(H::local(360.0,190.0)),today);
 }
 
 static SIDE_MUSIC:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
@@ -12955,6 +13481,8 @@ fn new_mail_notification_masks_codes_in_sender_and_history(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
     h.app.mail.accounts=vec![crate::mail::Account{email:"a@example.com".into(),provider:crate::mail::Provider::Qq,custom:None,enabled:true,use_windows_proxy:false}];
     let item=crate::mail::Item{received_unix:None,account:"a@example.com".into(),from:"登录验证码 123456".into(),subject:"验证码 123456".into(),time:"09:41".into(),code:Some("123456".into()),html: String::new().into(), summary:"验证码 123456".into(),links:vec![],meeting:None,uid:42};
+    // 这条测的是通知文案脱敏：关掉「验证时自动弹出」，让邮件走原来的新邮件提醒路径。
+    h.app.settings.mail_auto_open=false;
     h.app.mail_event(crate::mail::Event::Mail{item,new:true});
     assert!(!h.app.history.is_empty());
     for alert in h.app.alerts.iter().chain(h.app.history.iter()) {
@@ -13038,9 +13566,19 @@ fn settings_gallery(){
     let (w,hgt)=(width,2400.0f32);
     let scale=1.5f32;
     for (mode,dark) in [(SettingsTheme::Dark,true),(SettingsTheme::Light,false)] {
-        for tab in [0usize,13,14,10,1,2,4,6,7,8,11,12,9] {
+        for tab in [0usize,13,14,10,1,2,4,6,7,8,11,12,9,15] {
             let mut h=H::new();h.app.open_settings();h.ctx.set_embed_viewports(false);
             h.quota_accounts(2);
+            if tab==7{
+                h.app.mail.accounts.push(crate::mail::Account{email:"demo@126.com".into(),provider:crate::mail::Provider::Mail126,custom:None,use_windows_proxy:false,enabled:true});
+                h.app.mail.accounts.push(crate::mail::Account{email:"demo@qq.com".into(),provider:crate::mail::Provider::Qq,custom:None,use_windows_proxy:false,enabled:false});
+            }
+            if tab==13{
+                h.app.twofa.accounts.push(crate::twofa::Account{id:"demo-1".into(),issuer:"GitHub".into(),label:"zephyr".into()});
+                h.app.twofa.remember("demo-1","JBSWY3DPEHPK3PXP");
+                h.app.twofa.accounts.push(crate::twofa::Account{id:"demo-2".into(),issuer:"Microsoft".into(),label:"zephyr@example.com".into()});
+                h.app.twofa.remember("demo-2","GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+            }
             h.app.settings.settings_theme=mode;h.app.settings_tab=tab;
             if tab==6 {
                 h.app.settings.wechat_notifications=true;
@@ -13544,7 +14082,7 @@ fn side_dock_file_drag_opens_the_shelf_and_drop_saves_it(){
         let mut h=H::new();h.app.settings.dock=dock;
         let edge=if dock==crate::model::Dock::Left{10.0}else{w-10.0};
         let at=Pos2::new(edge,hgt/2.0);
-        let mut frame=|h:&mut H,hovered:bool,dropped:bool|{
+        let frame=|h:&mut H,hovered:bool,dropped:bool|{
             h.t+=1.0/60.0;
             let env=Env{t:h.t,clock:"09:41:00".into(),cursor:Some(at),..Default::default()};
             let mut raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(w,hgt))),time:Some(h.t),focused:true,..Default::default()};
@@ -14012,7 +14550,7 @@ fn claude_local_only_settings_show_notice_without_manual_reset_controls(){
         let mut h=H::new();h.ctx.set_visuals(if dark{egui::Visuals::dark()}else{egui::Visuals::light()});
         let account=crate::quota::Account{id:"local-test".into(),provider:crate::quota::Provider::Claude,alias:"Claude 本地账号".into(),source:"fixture/config.json".into(),slot:Some("fixture".into()),enabled:true,pinned:true};
         h.app.quota.config.accounts.push(account.clone());
-        let snapshot=crate::quota::Snapshot{at:chrono::Utc::now().timestamp(),windows:vec![crate::quota::Window{label:"5 小时".into(),seconds:Some(18000),remaining:37.5,reset:None,amount:None},crate::quota::Window{label:"本周".into(),seconds:Some(604800),remaining:62.0,reset:None,amount:None}],..Default::default()};
+        let snapshot=crate::quota::Snapshot{at:chrono::Utc::now().timestamp(),windows:vec![crate::quota::Window{starts_on_use:false,label:"5 小时".into(),seconds:Some(18000),remaining:37.5,reset:None,amount:None},crate::quota::Window{starts_on_use:false,label:"本周".into(),seconds:Some(604800),remaining:62.0,reset:None,amount:None}],..Default::default()};
         h.app.quota.rows.insert(account.id.clone(),Ok(snapshot.clone()));open_quota_details(&h);let mut raster=crate::preview_raster::Raster::new(640,760);
         for connection in [false,true]{
             h.app.quota.provider=crate::quota::Provider::Claude;h.app.quota.connect_open=connection;
@@ -14169,7 +14707,7 @@ fn weather_icon_atlas_preview(){
         for frame in 0..4 {
             let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(924.0,700.0))),time:Some(frame as f64),
                 viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(ppp),..Default::default()})).collect(),..Default::default()};
-            let mut output=h.ctx.run(raw,|ctx|{egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx,|ui|{
+            let output=h.ctx.run(raw,|ctx|{egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx,|ui|{
                 let c=Card::new(ui,Pos2::ZERO,ui.max_rect());c.fill(0.0,0.0,924.0,700.0,0.0,egui::Color32::from_rgb(14,15,19));
                 c.text(20.0,38.0,"常驻天气图标",22.0,W::Bold,theme::WHITE,Align::Left);
                 c.text(20.0,61.0,"11类图标 · 顶部横排与侧边竖排 · 当前实际绘制样式",11.5,W::Regular,theme::GRAY,Align::Left);
@@ -14556,9 +15094,9 @@ fn quota_acceptance_period_colors_match_the_drawn_rings() {
     let outer=egui::Color32::from_rgb(255,43,132);let inner=crate::paint::mix(outer,egui::Color32::WHITE,0.16);
     for seconds in [[None,None],[Some(18000),Some(604800)]] {
         h.app.quota.rows.insert(id.into(),Ok(Snapshot{windows:vec![
-            Window{label:"当前周期".into(),seconds:seconds[0],remaining:62.0,reset:None,amount:None},
-            Window{label:"本周".into(),seconds:seconds[1],remaining:35.0,reset:None,amount:None},
-        ],extra:vec![Window{label:"工具".into(),seconds:None,remaining:80.0,reset:None,amount:None}],..Default::default()}));
+            Window{starts_on_use:false,label:"当前周期".into(),seconds:seconds[0],remaining:62.0,reset:None,amount:None},
+            Window{starts_on_use:false,label:"本周".into(),seconds:seconds[1],remaining:35.0,reset:None,amount:None},
+        ],extra:vec![Window{starts_on_use:false,label:"工具".into(),seconds:None,remaining:80.0,reset:None,amount:None}],..Default::default()}));
         let output=h.ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(400.0,200.0))),..Default::default()},|ctx|{
             egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx,|ui|{
                 let c=crate::paint::Card::new(ui,Pos2::ZERO,ui.max_rect());h.app.page_quota(&c,&c);
@@ -14733,14 +15271,15 @@ fn background_services_follow_the_module_switch(){
 
 #[test]
 fn every_module_settings_tab_maps_to_its_page(){
-    let titles=["通用","音乐","专注","健康","待办","置物","消息提醒","邮箱","日程","关于","页面管理","AI 额度","天气","外观","位置","系统性能","无线设备","插件","插件详情","时光岛"];
+let titles=["通用","音乐","专注","健康","待办","置物","消息提醒","邮箱","日程","关于","页面管理","AI 额度","天气","外观","位置","系统性能","无线设备","插件","插件详情","时光岛","验证器"];
     let mut pages:Vec<_>=(0..titles.len()).filter_map(crate::extras::settings_tab_module).collect();
     for tab in 0..titles.len() {
         if let Some(page)=crate::extras::settings_tab_module(tab) {assert!(crate::app::PAGE_NAMES[page].chars().next()==titles[tab].chars().next(),"{} ↔ {}",titles[tab],crate::app::PAGE_NAMES[page]);}
     }
-    pages.sort();assert_eq!(pages,(0..crate::app::OFFICE_PAGE).collect::<Vec<_>>(),"工作台的选项在通用里，其余页面各有一个设置分页");
+    pages.sort();assert_eq!(pages,(0..crate::app::PAGE_NAMES.len()).filter(|&page|page!=crate::app::OFFICE_PAGE).collect::<Vec<_>>(),"工作台的选项在通用里，其余页面各有一个设置分页");
     assert_eq!(crate::app::PAGE_SETTINGS_TABS[crate::app::BLUETOOTH_PAGE],crate::extras::SETTINGS_TAB_WIRELESS);
     assert_eq!(crate::app::PAGE_SETTINGS_TABS[crate::app::TIME_ISLAND_PAGE],crate::extras::SETTINGS_TAB_TIME_ISLAND);
+    assert_eq!(crate::app::PAGE_SETTINGS_TABS[crate::app::TWOFA_PAGE],crate::extras::SETTINGS_TAB_TWOFA);
 }
 
 
@@ -15103,6 +15642,26 @@ fn performance_gallery() {
             settings_raster.free_textures(&root.textures_delta);settings_raster.free_textures(&child.textures_delta);
         }
     }
+}
+
+#[test]
+#[ignore="按需导出两步验证空状态的实际画面"]
+fn twofa_empty_state_gallery(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_TWOFA_PREVIEW_DIR").expect("需指定预览目录"));std::fs::create_dir_all(&dest).unwrap();
+    let mut h=H::new();h.app.twofa.accounts.clear();
+    let ppp=2.0f32;let (w,ht)=(PW,crate::app::TWOFA_H);
+    let mut raster=crate::preview_raster::Raster::new((w*ppp) as usize,(ht*ppp) as usize);
+    let mut rgba=Vec::new();
+    for frame in 0..3 {
+        let env=Env{t:frame as f64/60.0,clock:"09:41:00".into(),today:"2026-11-18".into(),date:"11月18日 周三".into(),battery:h.power.0,charging:h.power.1,media:h.media.clone(),bt_ready:true,..Default::default()};
+        let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(w,ht))),time:Some(frame as f64/60.0),viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(ppp),..Default::default()})).collect(),..Default::default()};
+        let output=h.ctx.run(raw,|ctx|{egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx,|ui|{let clip=ui.max_rect();let card=crate::paint::Card::new(ui,clip.min,clip);card.fill(0.0,0.0,w,ht,18.0,crate::theme::CARD);let mut cmds=Vec::new();h.app.page_twofa(&card,&env,&mut cmds);});});
+        raster.update_textures(&output.textures_delta);
+        if frame==2 {raster.buf.fill([0.09,0.11,0.18,1.0]);raster.draw(&h.ctx.tessellate(output.shapes,output.pixels_per_point),output.pixels_per_point);raster.to_rgba8(&mut rgba);}
+        raster.free_textures(&output.textures_delta);
+    }
+    image::save_buffer(dest.join("twofa-page.png"),&rgba,(w*ppp) as u32,(ht*ppp) as u32,image::ColorType::Rgba8).unwrap();
 }
 
 /// 设置页的 AI 额度账号默认收起成一行；需要检查明细的测试先把所有账号展开。
@@ -16291,7 +16850,7 @@ fn touch_tap_expands_first_page_from_page_management() {
     use egui::TouchPhase::*;
     // 1. 页面管理把邮箱（5）排在第一位，当前页停在音乐（0）：点击岛仔应切到第一个页面。
     let mut h = H::new();
-    h.app.settings.page_order = [5, 2, 0, 1, 3, 4, 6, 7, 8, 11, 9, 10,12];
+    h.app.settings.page_order = [5, 2, 0, 1, 3, 4, 6, 7, 8, 11, 9, 10, 12, 13];
     h.frame(vec![]);
     assert_eq!(h.app.page(), 0);
     assert!(!h.app.open);
@@ -16320,7 +16879,7 @@ fn touch_tap_expands_first_page_from_page_management() {
 
     // 2. 第一个页面被关闭后，点击展开落到页面管理里下一个可用页面（专注=2）。
     let mut h = H::new();
-    h.app.settings.page_order = [5, 2, 0, 1, 3, 4, 6, 7, 8, 11, 9, 10,12];
+    h.app.settings.page_order = [5, 2, 0, 1, 3, 4, 6, 7, 8, 11, 9, 10, 12, 13];
     h.app.settings.visible_pages[5] = false;
     h.frame(vec![]);
     assert_eq!(h.app.page(), 0);
@@ -16332,7 +16891,7 @@ fn touch_tap_expands_first_page_from_page_management() {
 
     // 3. 全屏隐藏时点击唤出同样进入页面管理的第一个页面。
     let mut h = H::new();
-    h.app.settings.page_order = [5, 2, 0, 1, 3, 4, 6, 7, 8, 11, 9, 10,12];
+    h.app.settings.page_order = [5, 2, 0, 1, 3, 4, 6, 7, 8, 11, 9, 10, 12, 13];
     h.frame(vec![]);
     let pill = h.hit.center();
     h.fullscreen = true;
@@ -16344,7 +16903,7 @@ fn touch_tap_expands_first_page_from_page_management() {
 
     // 4. 原生轻点兜底路径同样进入第一个页面。
     let mut h = H::new();
-    h.app.settings.page_order = [5, 2, 0, 1, 3, 4, 6, 7, 8, 11, 9, 10,12];
+    h.app.settings.page_order = [5, 2, 0, 1, 3, 4, 6, 7, 8, 11, 9, 10, 12, 13];
     h.app.touch_gesture(crate::touch::Gesture::NativeTap);
     h.frame(vec![]);
     assert!(h.app.open);
@@ -16442,7 +17001,7 @@ fn touch_fullscreen_hidden_tap_reveal_swipe_up_collapse_stays_hidden_and_blank_t
 fn click_or_tap_time_area_opens_time_island_with_first_page_fallback() {
     use crate::app::{MAIL_PAGE, TIME_ISLAND_PAGE};
     use egui::TouchPhase::*;
-    let order = [5, 2, 0, 1, 3, 4, 6, 7, 8, 11, 9, 10, 12];
+    let order = [5, 2, 0, 1, 3, 4, 6, 7, 8, 11, 9, 10, 12, 13];
 
     // 1. 收起状态触摸轻点顶部时间区域：开启时光岛时直接打开时光岛。
     let mut h = H::new();

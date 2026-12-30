@@ -149,6 +149,7 @@ impl Snapshot {
     }
 }
 
+#[allow(dead_code)]
 pub fn read(title:&str,artist:&str,duration:f64)->Option<String>{read_detail(title,artist,duration).ok()}
 
 pub fn read_detail(title:&str,artist:&str,duration:f64)->Result<String,Miss>{

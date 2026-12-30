@@ -31,6 +31,7 @@ pub(crate) struct State {
     pub stale:HashMap<String,String>,
     pub gemini_connecting:Option<quota::gemini::Connect>,pub gemini_email:String,pub gemini_cookie:String,
     pub doubao_connecting:Option<quota::doubao::Connect>,pub doubao_cookie:String,
+    pub cursor_connecting:Option<quota::cursor::Connect>,pub cursor_token:String,
 }
 impl State {
     fn shows_balance(&self,a:&Account)->bool{
@@ -124,7 +125,7 @@ impl State {
 }
 fn accent_color(accent:Accent,provider:Provider)->Color32{
     if accent==Accent::Brand&&provider==Provider::DeepSeek{return Color32::from_rgb(77,107,254);}
-    let accent=if accent==Accent::Brand{match provider{Provider::Codex|Provider::OpenCodeGo|Provider::Kiro=>Accent::Violet,Provider::Claude=>Accent::Orange,Provider::Kimi=>Accent::Blue,Provider::GrokBot=>Accent::Green,Provider::Gemini=>Accent::Cyan,Provider::ZCode|Provider::Glm|Provider::Doubao=>Accent::Blue,Provider::WorkBuddy=>Accent::Green,Provider::DeepSeek=>Accent::Blue,Provider::MiniMax=>Accent::Pink,_=>Accent::Cyan}}else{accent};
+    let accent=if accent==Accent::Brand{match provider{Provider::Codex|Provider::OpenCodeGo|Provider::Kiro=>Accent::Violet,Provider::Claude=>Accent::Orange,Provider::Kimi=>Accent::Blue,Provider::GrokBot=>Accent::Green,Provider::Gemini=>Accent::Cyan,Provider::ZCode|Provider::Glm|Provider::Doubao=>Accent::Blue,Provider::WorkBuddy=>Accent::Green,Provider::DeepSeek=>Accent::Blue,Provider::MiniMax=>Accent::Pink,Provider::Cursor=>Accent::Gold,_=>Accent::Cyan}}else{accent};
     let (r,g,b)=match accent{Accent::Brand|Accent::Violet=>(142,67,255),Accent::Orange=>(255,116,26),Accent::Blue=>(40,126,255),Accent::Cyan=>(0,213,242),Accent::Pink=>(255,43,132),Accent::Gold=>(255,190,0),Accent::Green=>(52,221,145)};
     Color32::from_rgb(r,g,b)
 }
@@ -294,12 +295,19 @@ fn ring(c:&Card,a:&Account,snapshot:Option<&Snapshot>,x:f32,y:f32,size:f32,confi
         quota_ring_number(c,x,y,&value);
     }else{c.centered_text(x,y,"—",24.0,W::Semibold,theme::DIM,H::Center);}
 }
-fn reset_text(at:Option<i64>,now:&chrono::DateTime<chrono::Local>)->String {
-    let Some(at)=at.and_then(|at|chrono::DateTime::from_timestamp(at,0)) else{return crate::tr!("重置时间未知", "Reset time unknown").into();};
+fn reset_text(at:Option<i64>,now:&chrono::DateTime<chrono::Local>)->String { reset_text_as("重置",at,now) }
+fn reset_text_as(verb:&str,at:Option<i64>,now:&chrono::DateTime<chrono::Local>)->String {
+    let Some(at)=at.and_then(|at|chrono::DateTime::from_timestamp(at,0)) else{return format!("{verb}时间未知")};
     let at=at.with_timezone(&chrono::Local);
-    if at.timestamp()<=now.timestamp(){return crate::tr!("等待刷新", "Waiting to refresh").into();}
-    let format=if at.date_naive()==now.date_naive(){crate::tr!("今天 %H:%M 重置", "Resets today at %H:%M")}else if at.year()==now.year(){crate::tr!("%-m月%-d日 %H:%M 重置", "Resets %b %-d at %H:%M")}else{crate::tr!("%Y/%-m/%-d %H:%M 重置", "Resets %Y/%-m/%-d at %H:%M")};
-    at.format(format).to_string()
+    if at.timestamp()<=now.timestamp(){return "等待刷新".into();}
+    let format=if at.date_naive()==now.date_naive(){format!("今天 %H:%M {verb}")}else if at.year()==now.year(){format!("%-m月%-d日 %H:%M {verb}")}else{format!("%Y/%-m/%-d %H:%M {verb}")};
+    at.format(&format).to_string()
+}
+/// 有周期的额度会“重置”，活动赠送这类没有周期的额度只会“到期”，不能混用同一个措辞。
+/// 接口表示“开始使用后计时”的额度（例如豆包近 7 天还没启用）没有固定时间，就照官网说法呈现。
+fn window_reset_text(window:&quota::Window,now:&chrono::DateTime<chrono::Local>)->String{
+    if window.starts_on_use{return "开始使用后计时".into();}
+    reset_text_as(if window.seconds.is_none(){"到期"}else{"重置"},window.reset,now)
 }
 
 fn antigravity_value(window: &quota::antigravity::UsageWindow) -> String {
@@ -390,8 +398,9 @@ fn snapshot_details(snapshot:&Snapshot)->String{
     let mut lines=Vec::new();let now=chrono::Local::now();
     if snapshot.antigravity.as_ref().is_none_or(|details| details.groups.is_empty()) {
         for w in snapshot.windows.iter().chain(snapshot.extra.iter()){
-            let value=if snapshot.antigravity.is_some()||w.amount.is_some(){w.value_text()}else{format!("{:.1}%",w.remaining)};
-            lines.push(crate::tr!("{}：剩余 {} · {}", "{}: {} left · {}";w.display_label(),value,reset_text(w.reset,&now)));
+let value=if snapshot.antigravity.is_some()||w.amount.is_some(){w.value_text()}else{format!("{:.1}%",w.remaining)};
+            // 没有周期的额度只会「到期」，开始使用后计时的额度不写具体时间。
+            lines.push(crate::tr!("{}：剩余 {} · {}", "{}: {} left · {}";w.display_label(),value,window_reset_text(w,&now)));
         }
     }
     if let Some(details)=&snapshot.antigravity{
@@ -434,14 +443,14 @@ fn kiro_details(snapshot:&Snapshot)->String{
         }else if p.reset.is_some(){reset_text(p.reset,&chrono::Local::now())}else{String::new()};
         crate::tr!("{}：{} 点{}", "{}: {} credits{}";quota::display_label(&p.label),p.amount.full(),if time.is_empty(){String::new()}else{format!(" · {time}")})
     }).collect::<Vec<_>>();
-    for window in snapshot.windows.iter().skip(1){lines.push(crate::tr!("{}：{} 点 · {}", "{}: {} credits · {}";window.display_label(),window.value_text(),reset_text(window.reset,&chrono::Local::now())));}
+    for window in snapshot.windows.iter().skip(1){lines.push(format!("{}：{} 点 · {}",window.label,window.value_text(),window_reset_text(window,&chrono::Local::now())));}
     lines.join("\n")
 }
 fn quota_reset_text(snapshot:&Snapshot,window:&quota::Window,now:&chrono::DateTime<chrono::Local>)->String{
     if window.label=="可用点数"{
         if let Some(details)=&snapshot.kiro{return details.pools.first().map(|p|crate::tr!("月度 · {}", "Monthly · {}";reset_text(p.reset,now))).unwrap_or_default();}
     }
-    reset_text(window.reset,now)
+    window_reset_text(window,now)
 }
 fn claude_disclaimer(ui:&mut egui::Ui){
     ui.separator();
@@ -463,10 +472,12 @@ impl App {
         self.quota.gemini_connecting=None;
         self.quota.deepseek_key.clear();self.quota.gemini_cookie.clear();
         self.quota.doubao_connecting=None;self.quota.doubao_cookie.clear();
+        self.quota.cursor_connecting=None;self.quota.cursor_token.clear();
     }
     pub(crate) fn quota_tick(&mut self){
         if (!self.settings_open||!self.quota.connect_open)&&self.quota.gemini_connecting.is_some(){self.quota.gemini_connecting=None;self.quota.gemini_cookie.clear();}
         if (!self.settings_open||!self.quota.connect_open)&&self.quota.doubao_connecting.is_some(){self.quota_close_connection();}
+        if (!self.settings_open||!self.quota.connect_open)&&self.quota.cursor_connecting.is_some(){self.quota.cursor_connecting=None;self.quota.cursor_token.clear();}
         if !self.settings_open && self.quota.api_connecting.is_some(){self.quota_close_connection();}
         if let Some(result)=self.quota.api_connecting.as_ref().and_then(|c|c.poll()){
             self.quota.api_connecting=None;
@@ -508,6 +519,13 @@ impl App {
                 let id=if let Some(target)=self.quota.connect_target.as_deref(){match self.quota.config.reconnect_deepseek(target,connected.slot.clone(),connected.label){Ok(id)=>id,Err(error)=>{self.quota.note=error;return;}}}else{self.quota.config.connect_deepseek(connected.slot.clone(),connected.label)};
                 if let Some(old)=old.filter(|a|a.slot.as_deref()!=Some(&connected.slot)){quota::deepseek::forget(&old);}
                 self.quota.connect_target=None;self.quota.stale.remove(&id);self.quota.rows.insert(id,Ok(connected.snapshot));self.quota.save_snapshots();self.quota.config.save();self.quota.note=crate::tr!("DeepSeek 已连接", "DeepSeek connected").into();self.pending.push(Cmd::QuotaConnected);},Err(error)=>self.quota.note=error}
+        }
+        if let Some(result)=self.quota.cursor_connecting.as_ref().and_then(|connect|connect.poll()){
+            self.quota.cursor_connecting=None;
+            match result{Ok(connected)=>{let old=self.quota.connect_target.as_ref().and_then(|id|self.quota.config.accounts.iter().find(|a|&a.id==id)).cloned();
+                let id=self.quota.config.connect_cursor(connected.slot.clone(),connected.label);
+                if let Some(old)=old.filter(|a|a.slot.as_deref()!=Some(&connected.slot)){quota::cursor::forget(&old);}
+                self.quota.connect_target=None;self.quota.stale.remove(&id);self.quota.rows.insert(id,Ok(connected.snapshot));self.quota.save_snapshots();self.quota.config.save();self.quota.cursor_token.clear();self.quota.note="Cursor 已连接".into();self.pending.push(Cmd::QuotaConnected);},Err(error)=>self.quota.note=error}
         }
         let result=self.quota.gemini_connecting.as_ref().and_then(|connect|connect.poll());
         if let Some(result)=result{
@@ -894,8 +912,8 @@ impl App {
         }else{let message=if self.quota.busy.contains(&a.id){crate::tr!("正在更新额度…", "Updating quota…")}else{result.and_then(|r|r.as_ref().err()).map(String::as_str).unwrap_or(crate::tr!("等待更新额度", "Waiting for quota"))};for(i,line)in c.wrap(message,11.0,W::Regular,197.0,2).iter().enumerate(){c.text(157.0,103.0+i as f32*17.0,line,11.0,W::Regular,theme::GRAY,H::Left);}}
     }
     fn quota_open_connection(&mut self,id:Option<String>){
-        if self.quota.kiro_connecting.is_some()||self.quota.api_connecting.is_some()||self.quota.workbuddy_connecting.is_some()||self.quota.deepseek_connecting.is_some()||self.quota.gemini_connecting.is_some()||self.quota.doubao_connecting.is_some()||self.quota.login.is_some(){self.quota.connect_open=true;return;}
-        self.quota.note.clear();self.quota.api_key.clear();self.quota.deepseek_key.clear();self.quota.gemini_cookie.clear();self.quota.doubao_cookie.clear();self.quota.source.clear();self.quota.alias.clear();
+        if self.quota.kiro_connecting.is_some()||self.quota.api_connecting.is_some()||self.quota.workbuddy_connecting.is_some()||self.quota.deepseek_connecting.is_some()||self.quota.gemini_connecting.is_some()||self.quota.doubao_connecting.is_some()||self.quota.cursor_connecting.is_some()||self.quota.login.is_some(){self.quota.connect_open=true;return;}
+        self.quota.note.clear();self.quota.api_key.clear();self.quota.deepseek_key.clear();self.quota.gemini_cookie.clear();self.quota.doubao_cookie.clear();self.quota.cursor_token.clear();self.quota.source.clear();self.quota.alias.clear();
         self.quota.gemini_email.clear();
         self.quota.relay_manual=id.is_some();
         self.quota.relay_user_token=false;self.quota.relay_user_id.clear();
@@ -921,7 +939,7 @@ impl App {
             self.plugins.revoke_removed_quota_account(id);
             self.quota.note=match if a.provider==Provider::Doubao{quota::doubao::forget(&a)}else{quota::api::cleanup_pending(&self.quota.config)}{Ok(())=>crate::tr!("账号已移除", "Account removed").into(),Err(error)=>error};return;
         }
-        if let Some(a)=self.quota.config.accounts.iter().find(|a|a.id==id){match a.provider{Provider::GrokBot=>quota::grok::forget(a),Provider::Gemini=>quota::gemini::forget(a),Provider::DeepSeek=>quota::deepseek::forget(a),Provider::WorkBuddy=>quota::workbuddy::forget(a),_=>{}}}
+        if let Some(a)=self.quota.config.accounts.iter().find(|a|a.id==id){match a.provider{Provider::GrokBot=>quota::grok::forget(a),Provider::Gemini=>quota::gemini::forget(a),Provider::DeepSeek=>quota::deepseek::forget(a),Provider::WorkBuddy=>quota::workbuddy::forget(a),Provider::Cursor=>quota::cursor::forget(a),_=>{}}}
         self.quota.config.accounts.retain(|a|a.id!=id);self.quota.config.colors.remove(id);self.quota.rows.remove(id);self.quota.stale.remove(id);self.quota.busy.remove(id);self.quota.save_snapshots();
         #[cfg(feature = "sdk-js")]
         self.plugins.revoke_removed_quota_account(id);
@@ -985,7 +1003,7 @@ impl App {
                         ui.label(egui::RichText::new(crate::tr!("名称", "Name")).size(12.0));
                         // 从右往左排：按钮先靠右放好，名称输入框占用剩余宽度，按钮再宽也不会顶出卡片。
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                            if ui.add_enabled(self.quota.api_connecting.is_none()&&self.quota.workbuddy_connecting.is_none()&&self.quota.deepseek_connecting.is_none()&&self.quota.gemini_connecting.is_none()&&self.quota.doubao_connecting.is_none()&&self.quota.login.is_none(),egui::Button::new(crate::tr!("移除", "Remove"))).clicked(){remove=Some(a.id.clone());}
+                            if ui.add_enabled(self.quota.api_connecting.is_none()&&self.quota.workbuddy_connecting.is_none()&&self.quota.deepseek_connecting.is_none()&&self.quota.gemini_connecting.is_none()&&self.quota.doubao_connecting.is_none()&&self.quota.cursor_connecting.is_none()&&self.quota.login.is_none(),egui::Button::new(crate::tr!("移除", "Remove"))).clicked(){remove=Some(a.id.clone());}
                             if ui.selectable_label(self.quota.config.selected==a.id,crate::tr!("当前", "Current")).clicked(){
                                 #[cfg(feature = "sdk-js")]
                                 {self.quota.selected_plugin=None;}
@@ -1075,18 +1093,22 @@ impl App {
             egui::ScrollArea::vertical().max_height(if self.quota.provider==Provider::RelayCustom{(ctx.screen_rect().height()-140.0).clamp(260.0,640.0)}else{460.0}).show(ui,|ui|{
             let previous_provider=self.quota.provider;
             let mut group=connection_group(self.quota.provider);
-            ui.add_enabled_ui(self.quota.connect_target.is_none()&&self.quota.api_connecting.is_none()&&self.quota.kiro_connecting.is_none()&&self.quota.workbuddy_connecting.is_none()&&self.quota.deepseek_connecting.is_none()&&self.quota.gemini_connecting.is_none()&&self.quota.doubao_connecting.is_none()&&self.quota.login.is_none(),|ui|{
+            ui.add_enabled_ui(self.quota.connect_target.is_none()&&self.quota.api_connecting.is_none()&&self.quota.kiro_connecting.is_none()&&self.quota.workbuddy_connecting.is_none()&&self.quota.deepseek_connecting.is_none()&&self.quota.gemini_connecting.is_none()&&self.quota.doubao_connecting.is_none()&&self.quota.cursor_connecting.is_none()&&self.quota.login.is_none(),|ui|{
                 settings_control_row(ui,crate::tr!("服务", "Service"),56.0,|ui|{egui::ComboBox::from_id_salt("quota-provider").selected_text(connection_name(group)).show_ui(ui,|ui|{
                     for p in Provider::ALL.into_iter().filter(|p|connection_group(*p)==*p){ui.selectable_value(&mut group,p,connection_name(p));}
                 }).response});
             });
             if group!=connection_group(previous_provider){self.quota.provider=group;}
-            ui.add_enabled_ui((self.quota.connect_target.is_none()||group==Provider::NewApi)&&self.quota.api_connecting.is_none()&&self.quota.kiro_connecting.is_none(),|ui|{
-                if group==Provider::NewApi&&!self.quota.relay_user_token{
-                    ui.collapsing(crate::tr!("高级设置", "Advanced"),|ui|{
-                        settings_control_row(ui,crate::tr!("站点类型", "Site type"),76.0,|ui|{egui::ComboBox::from_id_salt("relay-protocol").selected_text(if self.quota.relay_manual{self.quota.provider.display_name()}else{crate::tr!("自动识别（推荐）", "Auto-detect (recommended)")}).show_ui(ui,|ui|{
-                            ui.selectable_value(&mut self.quota.relay_manual,false,crate::tr!("自动识别（推荐）", "Auto-detect (recommended)"));
-                            for p in [Provider::RelayGeneral,Provider::NewApi,Provider::Sub2Api,Provider::RelayCustom,Provider::OneApi]{if ui.selectable_label(self.quota.relay_manual&&self.quota.provider==p,p.display_name()).clicked(){self.quota.relay_manual=true;self.quota.provider=p;}}
+            ui.add_enabled_ui((self.quota.connect_target.is_none()||group==Provider::NewApi)&&self.quota.api_connecting.is_none()&&self.quota.kiro_connecting.is_none()&&self.quota.cursor_connecting.is_none(),|ui|{
+                if group==Provider::ZCode{
+                    let mut use_key=self.quota.provider==Provider::Glm;
+                    ui.horizontal(|ui|{ui.label("连接方式");ui.selectable_value(&mut use_key,false,"本机 ZCode");ui.selectable_value(&mut use_key,true,"套餐 API Key");});
+                    self.quota.provider=if use_key{Provider::Glm}else{Provider::ZCode};
+                }else if group==Provider::NewApi&&!self.quota.relay_user_token{
+                    ui.collapsing("高级设置",|ui|{
+                        settings_control_row(ui,"站点类型",76.0,|ui|{egui::ComboBox::from_id_salt("relay-protocol").selected_text(if self.quota.relay_manual{self.quota.provider.name()}else{"自动识别（推荐）"}).show_ui(ui,|ui|{
+                            ui.selectable_value(&mut self.quota.relay_manual,false,"自动识别（推荐）");
+                            for p in [Provider::RelayGeneral,Provider::NewApi,Provider::Sub2Api,Provider::RelayCustom,Provider::OneApi]{if ui.selectable_label(self.quota.relay_manual&&self.quota.provider==p,p.name()).clicked(){self.quota.relay_manual=true;self.quota.provider=p;}}
                         }).response});
                     });
                 }
@@ -1187,11 +1209,11 @@ impl App {
                     }
                     if ui.button(crate::tr!("打开豆包额度", "Open Doubao quota")).clicked(){self.pending.push(Cmd::OpenUrl("https://www.doubao.com/member/quota-management".into()));}
                 });
-                ui.add(egui::Label::new(crate::tr!("无需浏览器扩展，在独立窗口完成豆包官网登录。也可导入本机豆包客户端当前账号；登录状态加密保存在本机。", "Sign in to Doubao in a separate window or import the account from its local app. The session is encrypted locally.")).wrap());
-                ui.collapsing(crate::tr!("使用 Cookie 连接", "Connect using cookies"),|ui|{
-                    ui.label(crate::tr!("在豆包网页按 F12，打开网络，复制额度请求的完整 Cookie 请求头。", "On Doubao, open DevTools with F12. In Network, copy the full Cookie header from the quota request."));
-                    ui.add_sized([ui.available_width(),27.0],egui::TextEdit::singleline(&mut self.quota.doubao_cookie).password(true).hint_text(crate::tr!("粘贴 Cookie 请求头", "Paste Cookie request header")));
-                    if ui.add_enabled(self.quota.doubao_connecting.is_none()&&!self.quota.doubao_cookie.trim().is_empty(),egui::Button::new(crate::tr!("验证并连接", "Verify and connect"))).clicked(){
+                ui.add(egui::Label::new("无需浏览器扩展，在独立窗口完成豆包官网登录。也可导入本机豆包客户端当前账号（客户端运行时会锁定登录库，此时需一次管理员授权生成只读快照）；登录状态加密保存在本机。").wrap());
+                ui.collapsing("使用 Cookie 连接",|ui|{
+                    ui.label("在豆包网页按 F12，打开网络，复制额度请求的完整 Cookie 请求头。");
+                    ui.add_sized([ui.available_width(),27.0],egui::TextEdit::singleline(&mut self.quota.doubao_cookie).password(true).hint_text("粘贴 Cookie 请求头"));
+                    if ui.add_enabled(self.quota.doubao_connecting.is_none()&&!self.quota.doubao_cookie.trim().is_empty(),egui::Button::new("验证并连接")).clicked(){
                         self.quota.note.clear();self.quota.doubao_connecting=Some(quota::doubao::Connect::start(self.quota.alias.clone(),quota::doubao::LoginSource::Cookie(std::mem::take(&mut self.quota.doubao_cookie)),expected.clone()));
                     }
                 });
@@ -1199,6 +1221,23 @@ impl App {
                     ui.horizontal(|ui|{ui.spinner();ui.label(crate::tr!("正在连接豆包…", "Connecting to Doubao…"));if ui.button(crate::tr!("取消", "Cancel")).clicked(){self.quota.doubao_connecting=None;self.quota.doubao_cookie.clear();self.quota.note=crate::tr!("已取消，未保存豆包登录", "Canceled. The Doubao session was discarded.").into();}});
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                 }
+            }else if self.quota.provider==Provider::Cursor{
+                ui.label("查询 Cursor 会员的周额度；Cursor 与 Grok 共享同一个用量池。");
+                ui.horizontal_wrapped(|ui|{
+                    if ui.add_enabled(self.quota.cursor_connecting.is_none(),egui::Button::new("读取本机 Cursor 账号")).clicked(){
+                        self.quota.note.clear();self.quota.cursor_connecting=Some(quota::cursor::Connect::start_local(self.quota.alias.clone()));
+                    }
+                    if ui.button("打开 Cursor 用量页").clicked(){self.pending.push(Cmd::OpenUrl("https://cursor.com/dashboard".into()));}
+                });
+                ui.add(egui::Label::new(egui::RichText::new("直接读取本机 Cursor 客户端已登录的账号和令牌（%APPDATA%\\Cursor），不解密浏览器数据、不需要粘贴。").size(11.0).color(ui.visuals().weak_text_color())).wrap());
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("也可以粘贴令牌").size(12.0).color(ui.visuals().weak_text_color()));
+                ui.add_sized([ui.available_width(),27.0],egui::TextEdit::singleline(&mut self.quota.cursor_token).vertical_align(egui::Align::Center).password(true).hint_text("accessToken 或 WorkosCursorSessionToken"));
+                if ui.add_enabled(self.quota.cursor_connecting.is_none()&&!self.quota.cursor_token.trim().is_empty(),egui::Button::new("验证并连接")).clicked(){
+                    self.quota.note.clear();self.quota.cursor_connecting=Some(quota::cursor::Connect::start_token(self.quota.alias.clone(),std::mem::take(&mut self.quota.cursor_token)));
+                }
+                ui.add(egui::Label::new(egui::RichText::new("令牌仅保存在 Windows 凭据管理器。若本机 hosts 把 api2.cursor.sh 指向 127.1.1.5，需先解除屏蔽或让请求走代理，否则额度查询会失败。").size(11.0).color(ui.visuals().weak_text_color())).wrap());
+                if self.quota.cursor_connecting.is_some(){ui.horizontal(|ui|{ui.spinner();ui.label("正在读取 Cursor 账号…");ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));});}
             }else if self.quota.provider==Provider::GrokBot{
                 ui.horizontal(|ui|{
                     if ui.add_enabled(self.quota.login.is_none(),egui::Button::new(crate::tr!("浏览器登录", "Sign in with browser"))).clicked(){self.quota_login(self.quota.alias.clone());}
@@ -1327,16 +1366,16 @@ mod tests {
         assert!(details.contains("重置"));
     }
     #[test] fn api_details_include_third_window_tools_and_resets(){
-        let w=|label:&str|quota::Window{label:label.into(),seconds:None,remaining:0.0,reset:Some(4102444800),amount:None};
+        let w=|label:&str|quota::Window{starts_on_use:false,label:label.into(),seconds:None,remaining:0.0,reset:Some(4102444800),amount:None};
         let snapshot=Snapshot{windows:vec![w("滚动"),w("本周"),w("本月")],extra:vec![w("工具额度")],..Default::default()};
-        let detail=snapshot_details(&snapshot);for label in ["滚动","本周","本月","工具额度"]{assert!(detail.contains(label));}assert!(detail.contains("重置"));
+        let detail=snapshot_details(&snapshot);for label in ["滚动","本周","本月","工具额度"]{assert!(detail.contains(label));}assert!(detail.contains("到期"),"没有周期的额度只会到期，不能写成重置");assert!(!detail.contains("重置时间未知"));
     }
     #[test]
     fn claude_local_quota_displays_only_recorded_reset_times(){
         let now=chrono::Local::now();let id="local-fixture".to_string();
         let account=Account{id:id.clone(),provider:Provider::Claude,alias:"离线账号".into(),source:"fixture/config.json".into(),slot:Some("fixture-slot".into()),enabled:true,pinned:true};
         let mut state=State::default();state.config.accounts.push(account.clone());
-        let window=quota::Window{label:"5 小时".into(),seconds:Some(18000),remaining:37.5,reset:None,amount:None};
+        let window=quota::Window{starts_on_use:false,label:"5 小时".into(),seconds:Some(18000),remaining:37.5,reset:None,amount:None};
         let snapshot=Snapshot{at:now.timestamp(),windows:vec![window.clone()],..Default::default()};
         state.receive(quota::Event{id:id.clone(),result:Ok(snapshot.clone())});
         assert_eq!(reset_text(window.reset,&now),"重置时间未知");
@@ -1353,7 +1392,7 @@ mod tests {
     fn claude_local_records_do_not_restore_old_online_snapshots_or_claim_a_new_update(){
         let path=std::env::temp_dir().join(format!("daozai-claude-cache-{}.json",std::process::id()));
         let mut config=Config::default();let id="claude-local".to_string();config.accounts.push(Account{id:id.clone(),provider:Provider::Claude,alias:"Claude".into(),source:"desktop/config.json".into(),slot:Some("fixture".into()),enabled:true,pinned:true});
-        let at=chrono::Utc::now().timestamp()-3600;let snapshot=Snapshot{at,windows:vec![quota::Window{label:"5 小时".into(),seconds:Some(18000),remaining:72.0,reset:None,amount:None}],..Default::default()};
+        let at=chrono::Utc::now().timestamp()-3600;let snapshot=Snapshot{at,windows:vec![quota::Window{starts_on_use:false,label:"5 小时".into(),seconds:Some(18000),remaining:72.0,reset:None,amount:None}],..Default::default()};
         std::fs::write(&path,serde_json::json!({&id:{"provider":"Claude","slot":"fixture","snapshot":snapshot}}).to_string()).unwrap();
         let mut state=State::restore(config.clone(),path.clone());assert!(state.rows.is_empty(),"迁移后不能把旧联网缓存显示为本地数据");
         state.receive(quota::Event{id:id.clone(),result:Ok(snapshot)});assert!(state.stale[&id].contains("本地记录较旧"));
@@ -1362,7 +1401,7 @@ mod tests {
     #[test]
     fn claude_verified_history_survives_client_exit_and_island_restart(){
         let path=std::env::temp_dir().join(format!("daozai-claude-exit-{}.json",std::process::id()));let mut config=Config::default();let id="claude-closed".to_string();config.accounts.push(Account{id:id.clone(),provider:Provider::Claude,alias:"Claude".into(),source:"desktop/config.json".into(),slot:Some("verified-owner".into()),enabled:true,pinned:true});
-        let at=chrono::Utc::now().timestamp()-60;let snapshot=Snapshot{at,windows:vec![quota::Window{label:"本周".into(),seconds:Some(604800),remaining:16.0,reset:Some(at+86400),amount:None}],..Default::default()};
+        let at=chrono::Utc::now().timestamp()-60;let snapshot=Snapshot{at,windows:vec![quota::Window{starts_on_use:false,label:"本周".into(),seconds:Some(604800),remaining:16.0,reset:Some(at+86400),amount:None}],..Default::default()};
         let mut state=State::restore(config.clone(),path.clone());state.receive(quota::Event{id:id.clone(),result:Ok(snapshot.clone())});state.receive(quota::Event{id:id.clone(),result:Err("客户端已关闭，等待新记录".into())});assert_eq!(state.rows[&id].as_ref().unwrap().windows,snapshot.windows);assert!(state.stale.contains_key(&id));
         let mut restarted=State::restore(config,path.clone());assert_eq!(restarted.rows[&id].as_ref().unwrap().windows,snapshot.windows);restarted.receive(quota::Event{id:id.clone(),result:Err("等待新记录".into())});assert_eq!(restarted.rows[&id].as_ref().unwrap().windows,snapshot.windows);assert_eq!(restarted.rows[&id].as_ref().unwrap().at,at);std::fs::remove_file(path).unwrap();
     }
@@ -1497,7 +1536,7 @@ mod tests {
     fn antigravity_quota_details_keep_inactive_windows_and_ai_credits(){
         use quota::antigravity::{UsageGroup, UsageWindow};
         let window=|label:&str,remaining:f32,seconds:i64|quota::Window{
-            label:label.into(),seconds:Some(seconds),remaining,reset:None,amount:None,
+            label:label.into(),seconds:Some(seconds),remaining,reset:None,starts_on_use:false,amount:None,
         };
         let mut snapshot=Snapshot{
             windows:vec![window("Gemini · 5 小时",76.0,18000),window("Gemini · 每周",0.1,604800)],
@@ -1555,6 +1594,21 @@ mod tests {
         assert_eq!(reset_text(Some(i64::MAX),&now),"重置时间未知");
         assert_eq!(reset_text(Some(now.timestamp()),&now),"等待刷新");
         assert_eq!(reset_text(Some(now.timestamp()-1),&now),"等待刷新");
+    }
+    #[test]
+    fn activity_windows_expire_instead_of_resetting(){
+        let now=chrono::Local.with_ymd_and_hms(2026,10,31,22,0,0).unwrap();
+        let at=chrono::Local.with_ymd_and_hms(2026,11,1,9,0,0).unwrap().timestamp();
+        let activity=quota::Window{starts_on_use:false,label:"活动额度".into(),seconds:None,remaining:96.0,reset:Some(at),amount:None};
+        assert_eq!(window_reset_text(&activity,&now),"11月1日 09:00 到期","没有周期的额度只会到期");
+        let week=quota::Window{starts_on_use:false,label:"本周".into(),seconds:Some(604800),remaining:96.0,reset:Some(at),amount:None};
+        assert_eq!(window_reset_text(&week,&now),"11月1日 09:00 重置");
+        let unknown=quota::Window{starts_on_use:false,label:"活动额度".into(),seconds:None,remaining:96.0,reset:None,amount:None};
+        assert_eq!(window_reset_text(&unknown,&now),"到期时间未知");
+        let trial=quota::Window{starts_on_use:true,label:"本周".into(),seconds:Some(604800),remaining:100.0,reset:None,amount:None};
+        assert_eq!(window_reset_text(&trial,&now),"开始使用后计时","滚动窗口没有固定重置时间，按官网说法呈现");
+        let late_week=quota::Window{starts_on_use:false,label:"本周".into(),seconds:Some(604800),remaining:40.0,reset:Some(now.timestamp()+86400),amount:None};
+        assert_eq!(window_reset_text(&late_week,&now),"11月1日 22:00 重置");
     }
 }
 

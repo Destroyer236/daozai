@@ -48,7 +48,7 @@ fn antigravity_panel_draws_both_groups_without_opening_settings() {
         for (period, label, seconds) in [("5h", "5 小时", 18_000), ("weekly", "本周", 604_800)] {
             let label = format!("{name} {label}");
             let reset = Some(1_900_000_000);
-            windows.push(Window { label: label.clone(), seconds: Some(seconds), remaining, reset, amount: None });
+            windows.push(Window { label: label.clone(), seconds: Some(seconds), remaining, reset, amount: None, starts_on_use: false });
             entries.push(UsageWindow { id: format!("{group}-{period}"), label, seconds: Some(seconds), reset,
                 remaining_pct: Some(remaining), remaining_amount: None, disabled: false });
         }

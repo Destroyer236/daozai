@@ -445,10 +445,10 @@ pub struct Settings {
     pub mcp: crate::mcp::Permissions,
     pub avoid_browsers: bool,
     pub avoid_apps: Vec<(String,String)>,
-    pub music_apps: Vec<(String,String)>,
-    pub visible_pages: [bool; 13],
-    pub hidden_settings_pages: [bool; 13],
-    pub page_order: [usize; 13],
+pub music_apps: Vec<(String,String)>,
+    pub visible_pages: [bool; 14],
+    pub hidden_settings_pages: [bool; 14],
+    pub page_order: [usize; 14],
     // 以插件 ID 保存位置。数字表示该插件前面的内置页面数量。
     pub(crate) plugin_page_order: Vec<(String, usize)>,
     pub show_page_shortcuts: bool,
@@ -546,6 +546,8 @@ pub struct Settings {
     pub mail_code: bool,
     pub mail_code_popup: bool,
     pub mail_code_hide_seconds:u32,
+    /// 收到验证码或验证链接时自动把岛切到邮件页。
+    pub mail_auto_open: bool,
     pub mail_interval: u32,
     pub mail_ics: u32,
     pub ignored_mail_events: Vec<String>,
@@ -572,7 +574,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { display_id: String::new(), language: Language::default(), auto_update: false, skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, taskbar_spot: TaskbarSpot::default(), taskbar: false, taskbar_pill: false, settings_theme: Default::default(), pet: true, minimal: false, mouse_passthrough_enabled: false, mouse_passthrough_key: Default::default(), island_hotkey_enabled: false, island_hotkey_minimal: false, expand_on_click: false, hover_switch_pages: false, wide_minimal_hover: false, island_hotkey: DEFAULT_ISLAND_HOTKEY.into(), browser_minimal: false, expand_speed: ExpandSpeed::Standard, #[cfg(windows)] mcp: Default::default(), avoid_browsers: true, avoid_apps: Vec::new(), music_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true,true,false], hidden_settings_pages: [false; 13], page_order: [12,0,1,2,3,4,5,6,7,8,11,9,10], plugin_page_order: Vec::new(), show_page_shortcuts: true, time_island_shortcut: Some(crate::app::FOCUS_PAGE), hide_page_arrows: false, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_rings: 0, performance_temperature: false, performance_metric_order: Vec::new(), performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, clock_timezone: String::new(), resident_order: Vec::new(), system_hud: true, input_language_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, wechat_wake_method:Default::default(), wechat_wake_shortcut:String::new(), qq_only:false, notification_preview:false, notification_duration_ds:45, message_light:true, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, browser_audio:false, island_lyrics:false, island_lyric_style:true, expanded_lyric_style:true, lyric_delay_ms:-350, hide_fullscreen: true, fullscreen_game_guard: true, show_tray_shortcut: false, exclude_from_capture: false, office_merged: [false; 3], office_size: Default::default(), office_auto_protect: true, office_wrap: true, office_off_work: 1080, office_wrap_day: String::new(), office_hotkey: crate::office::DEFAULT_HOTKEY.into(), avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, calendar_read_tasks: false, todo_sort_by_due: false, calendar_tasks_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
+Self { display_id: String::new(), language: Language::default(), auto_update: false, skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, taskbar_spot: TaskbarSpot::default(), taskbar: false, taskbar_pill: false, settings_theme: Default::default(), pet: true, minimal: false, mouse_passthrough_enabled: false, mouse_passthrough_key: Default::default(), island_hotkey_enabled: false, island_hotkey_minimal: false, expand_on_click: false, hover_switch_pages: false, wide_minimal_hover: false, island_hotkey: DEFAULT_ISLAND_HOTKEY.into(), browser_minimal: false, expand_speed: ExpandSpeed::Standard, #[cfg(windows)] mcp: Default::default(), avoid_browsers: true, avoid_apps: Vec::new(), music_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true,true,false,true], hidden_settings_pages: [false; 14], page_order: [12,0,1,2,3,4,5,6,7,8,11,9,10,13], plugin_page_order: Vec::new(), show_page_shortcuts: true, time_island_shortcut: Some(crate::app::FOCUS_PAGE), hide_page_arrows: false, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_rings: 0, performance_temperature: false, performance_metric_order: Vec::new(), performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, clock_timezone: String::new(), resident_order: Vec::new(), system_hud: true, input_language_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, wechat_wake_method:Default::default(), wechat_wake_shortcut:String::new(), qq_only:false, notification_preview:false, notification_duration_ds:45, message_light:true, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, browser_audio:false, island_lyrics:false, island_lyric_style:true, expanded_lyric_style:true, lyric_delay_ms:-350, hide_fullscreen: true, fullscreen_game_guard: true, show_tray_shortcut: false, exclude_from_capture: false, office_merged: [false; 3], office_size: Default::default(), office_auto_protect: true, office_wrap: true, office_off_work: 1080, office_wrap_day: String::new(), office_hotkey: crate::office::DEFAULT_HOTKEY.into(), avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_auto_open:true, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, calendar_read_tasks: false, todo_sort_by_due: false, calendar_tasks_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
     }
 }
 
@@ -632,6 +634,11 @@ impl Settings {
     }
 
     pub fn load() -> Self {
+        Self::from_pairs(read_kv(&config_dir().join("settings.txt")))
+    }
+
+    /// 由 `settings.txt` 的键值对还原设置：未知键忽略，非法值回落到默认。
+    fn from_pairs(pairs: Vec<(String, String)>) -> Self {
         use crate::app::{OFFICE_PAGE, TIME_ISLAND_PAGE, WEATHER_PAGE};
         let mut s = Self::default();
         let mut legacy_page_order = true;
@@ -639,7 +646,7 @@ impl Settings {
         let mut resident_custom_seen=false;
         let mut performance_temperature = None;
         let mut tasks_auto_sync = None;
-        for (k, v) in read_kv(&config_dir().join("settings.txt")) {
+        for (k, v) in pairs {
             match k.as_str() {
                 "language" => s.language = Language::parse(&v),
                 "auto_update" => s.auto_update = v == "1",
@@ -692,7 +699,7 @@ impl Settings {
                 "page_order" => {
                     if let Ok(order)=v.split(',').map(str::parse::<usize>).collect::<Result<Vec<_>,_>>() {
                         if (8..=s.page_order.len()).contains(&order.len()) && (0..order.len()).all(|page|order.contains(&page)) {
-                            legacy_page_order = order.len() <= TIME_ISLAND_PAGE;
+legacy_page_order = order.len() <= TIME_ISLAND_PAGE;
                             before_office = order.len() <= OFFICE_PAGE;
                             // 早期配置缺失的页面按原编号补齐，再将新增页插在天气之后。
                             s.page_order = std::array::from_fn(|i|order.get(i).copied().unwrap_or(i));
@@ -736,16 +743,18 @@ impl Settings {
                         .collect();
                 }
                 "performance_view" => s.performance_view = crate::performance::View::parse(&v),
-                "visible_pages" if (6..=s.visible_pages.len()).contains(&v.len()) && v.bytes().all(|b| b==b'0' || b==b'1') => {
-                    for (enabled,value) in s.visible_pages.iter_mut().zip(v.bytes()) { *enabled=value==b'1'; }
-                    for enabled in s.visible_pages[..9].iter_mut().skip(v.len()){*enabled=v.bytes().any(|b|b==b'1');}
-                    if v.len() <= TIME_ISLAND_PAGE {
+"visible_pages" if (6..=s.visible_pages.len()).contains(&v.len()) && v.bytes().all(|b| b==b'0' || b==b'1') => {
+                    let bits: Vec<bool> = v.bytes().map(|b| b == b'1').collect();
+                    for (enabled, value) in s.visible_pages.iter_mut().zip(&bits) { *enabled=*value; }
+                    for enabled in s.visible_pages[..9].iter_mut().skip(bits.len()){*enabled=bits.iter().any(|&on|on);}
+                    if bits.len() <= TIME_ISLAND_PAGE {
                         // 保留只用一页的配置，其余旧用户可直接使用时光岛，天气开关独立。
                         s.visible_pages[TIME_ISLAND_PAGE] = s.visible_pages[..TIME_ISLAND_PAGE].iter().filter(|&&on|on).count() > 1;
                     }
                 }
                 "hidden_settings_pages" if v.len()<=s.hidden_settings_pages.len() && v.bytes().all(|b| b==b'0' || b==b'1') => {
-                    for (hidden,value) in s.hidden_settings_pages.iter_mut().zip(v.bytes()) { *hidden=value==b'1'; }
+                    let bits: Vec<bool> = v.bytes().map(|b| b == b'1').collect();
+                    for (hidden,value) in s.hidden_settings_pages.iter_mut().zip(&bits) { *hidden=*value; }
                 }
                 "read_notifications" => s.read_notifications=v=="1",
                 "wechat_notifications" => s.wechat_notifications=v=="1",
@@ -810,9 +819,11 @@ impl Settings {
                 "mail_sync_operations" => s.mail_sync_operations=v=="1",
                 "mail_code_only_notifications" => s.mail_code_only_notifications = v == "1",
                 "mail_code" => s.mail_code = v != "0",
+                // 旧版的可选值是 30/60/300；时长档位改成 15/60/300 后，老配置里的 30 归到最短档。
+                "mail_code_hide_seconds" => s.mail_code_hide_seconds={let v=v.parse::<u32>().unwrap_or(60).clamp(15,300); if v==30{15}else{v}},
                 "mail_code_popup" => s.mail_code_popup = v == "1",
-                "mail_code_hide_seconds" => s.mail_code_hide_seconds=v.parse::<u32>().unwrap_or(60).clamp(15,300),
-                "mail_interval" => s.mail_interval = match v.parse::<u32>().unwrap_or(120) { 60 => 60, 300 => 300, _ => 120 },
+                "mail_auto_open" => s.mail_auto_open=v!="0",
+                "mail_interval" => s.mail_interval = match v.parse::<u32>().unwrap_or(120) { 10 => 10, 60 => 60, 300 => 300, _ => 120 },
                 "ignored_mail_events" => s.ignored_mail_events = serde_json::from_str(&v).unwrap_or_default(),
                 "mail_ics" => s.mail_ics = match v.parse::<u32>().unwrap_or(15) { 5 => 5, 30 => 30, _ => 15 },
                 "calendar_prompt" => s.calendar_prompt = v != "0",
@@ -838,7 +849,9 @@ impl Settings {
         }
         if before_office {
             // 工作台默认排在最前，插件跟着后移一格。
-            s.page_order.rotate_right(1);
+            let office = s.page_order.iter().position(|&page|page==OFFICE_PAGE).unwrap();
+            s.page_order.copy_within(0..office, 1);
+            s.page_order[0] = OFFICE_PAGE;
             for (_,slot) in &mut s.plugin_page_order { *slot = (*slot + 1).min(s.page_order.len()); }
         }
         s.visible_pages[OFFICE_PAGE] |= legacy_office;
@@ -982,6 +995,7 @@ impl Settings {
                 ("mail_code".into(), (self.mail_code as u8).to_string()),
                 ("mail_code_popup".into(), (self.mail_code_popup as u8).to_string()),
                 ("mail_code_hide_seconds".into(), self.mail_code_hide_seconds.to_string()),
+                ("mail_auto_open".into(),(self.mail_auto_open as u8).to_string()),
                 ("mail_interval".into(), self.mail_interval.to_string()),
                 ("mail_ics".into(), self.mail_ics.to_string()),
                 ("ignored_mail_events".into(), serde_json::to_string(&self.ignored_mail_events).unwrap()),
@@ -1664,17 +1678,17 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
 
-        assert_eq!(Settings::default().page_order,[12,0,1,2,3,4,5,6,7,8,11,9,10]);
+assert_eq!(Settings::default().page_order,[12,0,1,2,3,4,5,6,7,8,11,9,10,13]);
         assert!(Settings::default().visible_pages[11]);
-        assert_eq!(migrated.page_order,[12,2,8,11,0,1,3,4,5,6,7,9,10]);
+        assert_eq!(migrated.page_order,[12,2,8,11,0,1,3,4,5,6,7,9,10,13]);
         assert_eq!(migrated.plugin_page_order,[("a".into(),1),("b".into(),2),("c".into(),4),("d".into(),4),("e".into(),13)]);
         assert!(migrated.visible_pages[11] && !migrated.visible_pages[8] && migrated.hidden_settings_pages[8]);
         assert_eq!(customized.plugin_page_order,migrated.plugin_page_order);
         assert_eq!(customized.page_order,restored.page_order);
         assert!(!customized.visible_pages[11] && customized.hidden_settings_pages[11]);
-        assert_eq!(early.page_order,[12,5,2,0,1,3,4,6,7,8,11,9,10]);
+assert_eq!(early.page_order,[12,5,2,0,1,3,4,6,7,8,11,9,10,13]);
         assert!(early.visible_pages[11] && early.visible_pages[8]);
-        assert_eq!(single.visible_pages,[true,false,false,false,false,false,false,false,false,false,false,false,false]);
+        assert_eq!(single.visible_pages,[true,false,false,false,false,false,false,false,false,false,false,false,false,true]);
     }
 
     #[test]
@@ -1778,6 +1792,15 @@ mod tests {
         assert_eq!((s.skin, s.glass_blur, s.island_scale(), s.island_offset_ratio()), (Skin::Classic, true, 1.0, 0.0));
         s.island_size = 125; s.island_offset = -250;
         assert_eq!((s.island_scale(), s.island_offset_ratio()), (1.25, -1.0));
+    }
+
+    #[test]
+    fn mail_check_interval_accepts_realtime_and_rejects_unknown_values() {
+        let load=|value:&str| Settings::from_pairs(vec![("mail_interval".into(),value.into())]).mail_interval;
+        assert_eq!(load("10"),10,"10 秒是「实时」档，必须原样保存");
+        assert_eq!((load("60"),load("120"),load("300")),(60,120,300));
+        assert_eq!((load("7"),load("0"),load("abc")),(120,120,120),"未知值回落到默认 120，不改成别的档位");
+        assert_eq!(Settings::default().mail_interval,120);
     }
 
     #[test]

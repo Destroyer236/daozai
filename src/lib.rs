@@ -6,6 +6,11 @@
 //! - `native` / `tray`：仅 Windows 的窗口区域、命中穿透与托盘
 //! - `touch`：触摸手势（纵向拖动展开、左右滑动翻页）
 
+// egui 的尺寸/描边 API 接收 f32，上游界面代码沿用 f64 字面量（如 `Stroke::new(1.5, …)`），
+// Rust 1.100 起报 future-incompatible（未来会变硬错误）。彻底修法是给字面量加 `_f32`，
+// 这里先压住，避免每次合并后都被同一类噪音淹没。
+#![allow(float_literal_f32_fallback)]
+
 #[cfg(any(feature="sdk-js",feature="sdk-wasm"))]
 #[path="../spike/mod.rs"]
 pub mod sdk_spike;
@@ -61,6 +66,7 @@ pub(crate) mod meeting_link;
 pub mod office;
 mod weather_skin;
 pub mod mail;
+pub mod microsoft_oauth;
 pub mod mail_format;
 mod mail_reader;
 pub mod mail_manage;
@@ -78,6 +84,8 @@ pub mod renderer;
 #[cfg(all(windows, feature = "sdk-material"))]
 pub mod material;
 pub mod otp;
+pub mod twofa;
+mod twofa_ui;
 pub mod quota;
 #[cfg(feature = "sdk-js")]
 mod quota_plugin;

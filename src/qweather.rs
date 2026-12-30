@@ -29,6 +29,7 @@ impl Config {
     pub fn save(&self)->Result<(),Error> {let dir=crate::model::config_dir();std::fs::create_dir_all(&dir).map_err(|_|Error::Storage)?;crate::model::atomic_write(&dir.join("weather-provider.json"),&serde_json::to_vec(self).map_err(|_|Error::Storage)?).map_err(|_|Error::Storage)}
 }
 
+#[allow(dead_code)]
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Error {Invalid,Auth,Rate,Limit,Network,Response,Storage,Disabled}
 impl Error {

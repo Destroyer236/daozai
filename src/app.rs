@@ -48,12 +48,15 @@ pub const PERFORMANCE_PAGE: usize = 9;
 pub const BLUETOOTH_PAGE: usize = 10;
 pub const TIME_ISLAND_PAGE: usize = 11;
 pub const OFFICE_PAGE: usize = 12;
+/// v0.6.64：两步验证（TOTP）动态码页。上游工作台占用 12 后，验证器页顺延为 13。
+pub const TWOFA_PAGE: usize = 13;
 
 pub(crate) fn test_scenes_enabled()->bool {
     cfg!(test) || option_env!("DAOZAI_TEST_BUILD")==Some("1")
 }
 pub(crate) const WEATHER_H: f32 = 232.0;
 pub(crate) const CALENDAR_H: f32 = 216.0;
+pub(crate) const TWOFA_H: f32 = 196.0;
 pub const BAR_W: f32 = 163.0; // 收起药丸宽
 pub const BAR_H: f32 = 30.0; // 收起药丸高
 pub(crate) const HUD_W: f32 = 260.0;
@@ -99,13 +102,13 @@ fn pill_shadow(painter:&egui::Painter,rect:Rect,radius:f32,strength:f32){
         painter.rect_filled(r,radius+grow*0.8,Color32::from_black_alpha((255.0*a*strength) as u8));
     }
 }
-pub(crate) const PAGE_NAMES: [&str; 13] = ["音乐", "专注", "健康", "置物架", "待办", "邮箱", "AI 额度", "日程", "天气", "系统性能", "无线设备", "时光岛", "工作台"];
-const PAGE_NAMES_ENGLISH: [&str; PAGE_NAMES.len()] = ["Music", "Focus", "Health", "Shelf", "Tasks", "Mail", "AI Usage", "Calendar", "Weather", "Performance", "Wireless", "Time Isle", "Workbench"];
+pub(crate) const PAGE_NAMES: [&str; 14] = ["音乐", "专注", "健康", "置物架", "待办", "邮箱", "AI 额度", "日程", "天气", "系统性能", "无线设备", "时光岛", "工作台", "验证器"];
+const PAGE_NAMES_ENGLISH: [&str; PAGE_NAMES.len()] = ["Music", "Focus", "Health", "Shelf", "Tasks", "Mail", "AI Usage", "Calendar", "Weather", "Performance", "Wireless", "Time Isle", "Workbench", "Two-factor"];
 pub(crate) const PAGE_SHORTCUT_KEYS: [&str; PAGE_NAMES.len()] = [
     "music", "focus", "health", "shelf", "tasks", "mail", "quota", "calendar", "weather",
-    "performance", "wireless", "time-island", "workbench",
+    "performance", "wireless", "time-island", "workbench", "twofa",
 ];
-pub(crate) const PAGE_SETTINGS_TABS: [usize; PAGE_NAMES.len()] = [1,2,3,5,4,7,11,8,12,15,crate::extras::SETTINGS_TAB_WIRELESS,crate::extras::SETTINGS_TAB_TIME_ISLAND,0];
+pub(crate) const PAGE_SETTINGS_TABS: [usize; PAGE_NAMES.len()] = [1,2,3,5,4,7,11,8,12,15,crate::extras::SETTINGS_TAB_WIRELESS,crate::extras::SETTINGS_TAB_TIME_ISLAND,0,crate::extras::SETTINGS_TAB_TWOFA];
 
 // ---------- 动效参数 ----------
 /// 移开后等待多久开始收起；这段时间内回来不会收。
@@ -697,6 +700,8 @@ pub(crate) struct MailState {
     pub recent: Vec<mail::Item>,
     /// 等当前帧确认避让状态后再决定通知样式。
     code_alerts: Vec<(String, u32, String)>,
+    /// 全屏避让、锁屏时画面看不见：先记下这封验证邮件，等能显示时再弹。新的在前。
+    deferred: Vec<(String, u32)>,
     /// 设置页里「测试连接」的结果。
     pub note: String,
     pub testing: Option<String>,
@@ -718,8 +723,21 @@ pub(crate) struct MailForm {
     pub email: String,
     pub password: String,
     pub show: bool,
+    /// Microsoft 浏览器登录的等待通道：登录结果由后台线程送回，界面每帧取一次。
+    pub signin: Option<std::sync::mpsc::Receiver<Result<crate::microsoft_oauth::SignedIn,String>>>,
     /// 设置页的「添加邮箱」弹窗是否打开。
     pub open: bool,
+}
+
+/// 验证器设置里的手动添加表单；`uri` 用于粘贴 otpauth 链接，`note` 显示上一次的结果。
+#[derive(Default)]
+pub(crate) struct TwofaForm {
+    pub issuer: String,
+    pub label: String,
+    pub secret: String,
+    pub uri: String,
+    pub note: String,
+    pub show_secret: bool,
 }
 
 impl MailState {
@@ -1069,7 +1087,7 @@ pub struct App {
     page_from_title_opacity: f32,
     page_scroll_area: Option<Rect>,
     page_to_offset: f32,
-    pub(crate) page_t0: f64,
+pub(crate) page_t0: f64,
     dots: [Spring; PAGE_NAMES.len()],
     wheel_delta: f32,
     pub(crate) content_scroll: Option<(egui::Id, f32)>,
@@ -1211,6 +1229,9 @@ pub struct App {
     pub(crate) pending: Vec<Cmd>,
     pub(crate) todo_first: usize,
     pub(crate) todo_scroll_max: usize,
+    pub(crate) todo_choosing: bool,
+    /// 验证器页滚到第几条：一屏固定 3 行，滚轮逐行切换。
+    pub(crate) twofa_first: usize,
     pub(crate) todo_input_rect: Option<Rect>,
     pub(crate) pet: crate::pet::Pet,
     pub(crate) last_drink: Option<(u32, usize)>,
@@ -1269,6 +1290,12 @@ pub struct App {
     pub(crate) office: crate::office::State,
     pub(crate) time_island: crate::time_island::State,
     pub(crate) weather_source: crate::weather_source_ui::State,
+    /// 两步验证：账号清单与密钥缓存（密钥来自 Windows 凭据管理器）。
+    pub(crate) twofa: crate::twofa::Vault,
+    /// 验证器设置里的添加表单。
+    pub(crate) twofa_form: TwofaForm,
+    /// 验证器页的取码时刻；`None` 用真实时钟，测试里固定它来逐帧比对进度条。
+    pub(crate) twofa_clock: Option<f64>,
     pub(crate) updates: crate::updates::State,
     pub(crate) supporters: crate::supporters::State,
     pub(crate) resident: bar::Motion,
@@ -1305,6 +1332,7 @@ impl App {
         let weather_source=crate::weather_source_ui::State::load();
         let mut weather=crate::weather::State::load(&settings.weather_city,settings.weather_position.as_ref());
         if weather_source.displayed==crate::weather_source_ui::Provider::Qweather {weather.snapshot=weather_source.runtime.snapshot();}
+        let twofa=crate::twofa::Vault::load();
         Self {
             #[cfg(windows)]
             wireless_enhancement: crate::bt::halo_component::Component::load(model::config_dir().join("wireless-battery")),
@@ -1482,7 +1510,7 @@ impl App {
             plugin_notice_ui: Default::default(),
             #[cfg(windows)]
             plugin_notice_host: Default::default(),
-            todo_first: 0, todo_scroll_max: 0, todo_input_rect: None, pet: Default::default(), last_drink: None,
+            todo_first: 0, todo_scroll_max: 0, todo_choosing: false, twofa_first: 0, todo_input_rect: None, pet: Default::default(), last_drink: None,
             toast: None, toast_below: false,
             last_input: 0.0, system_idle: None,
             last_cursor: None,
@@ -1513,6 +1541,9 @@ impl App {
             quota: crate::quota_ui::State::load(),
             weather,
             weather_source,
+twofa,
+            twofa_form: TwofaForm::default(),
+            twofa_clock: None,
             time_island: Default::default(),
             updates,
             supporters: crate::supporters::State::new(model::config_dir().join("supporters")),
@@ -1570,8 +1601,17 @@ impl App {
         self.toast_below = true;
     }
 
+    pub(crate) fn verify_link_opened(&mut self) {
+        self.say("已在浏览器打开验证链接");
+        self.toast_below = true;
+    }
+
     pub(crate) fn mail_code_hidden(&self,item:&mail::Item)->bool {
         self.mail.privacy.hidden(item,self.t,self.settings.mail_code_hide_seconds)
+    }
+    /// 验证链接卡片与验证码同一个时长：到点自动收起，岛体同时收回。
+    pub(crate) fn mail_link_hidden(&self,item:&mail::Item)->bool {
+        self.mail.privacy.link_hidden(item,self.t,self.settings.mail_code_hide_seconds)
     }
     pub(crate) fn reveal_mail_code(&mut self,item:&mail::Item){self.mail.privacy.reveal(item,self.t);}
     fn update_mail_code_alerts(&mut self, env: &Env) {
@@ -1579,10 +1619,9 @@ impl App {
         let enabled = self.settings.mail_code_popup && self.settings.mail_code && self.settings.notifications && self.mail_active();
         let quiet = env.fullscreen_hidden || env.screen_locked;
         let avoiding = self.browser_minimal_active && !self.open && !self.hold_open && self.position_drag.is_none();
-        let pending = std::mem::take(&mut self.mail.code_alerts);
-        let mail = &self.mail;
         let now = self.t;
         let hide_seconds = self.settings.mail_code_hide_seconds;
+        let mail = &self.mail;
         let allowed = |a: &Alert| match &a.source {
             MailCode(account, uid) => enabled && !quiet && avoiding && now - a.at < a.duration
                 && mail.alert_code_item(account, *uid, now, hide_seconds).is_some(),
@@ -1591,13 +1630,51 @@ impl App {
         self.alerts.retain(&allowed);
         if self.notice.as_ref().is_some_and(|a| !allowed(a)) { self.notice = None; }
         if self.hud_notice.as_ref().is_some_and(|a| !allowed(a)) { self.hud_notice = None; }
+        // 全屏或锁屏时岛上什么都看不见：队列原样留着，等画面恢复再弹，不能直接丢掉。
         if quiet { return; }
+        self.flush_deferred_mail();
+        let pending = std::mem::take(&mut self.mail.code_alerts);
         for (account, uid, body) in pending {
+            // 已经不在列表里（被删除或清空）的邮件不再补弹；还在的照旧按避让状态选样式。
+            let known = self.mail.recent.iter().any(|item| item.uid == uid
+                && item.account.eq_ignore_ascii_case(&account));
+            if !known { continue; }
             if enabled && avoiding && self.mail.alert_code_item(&account, uid, now, hide_seconds).is_some() {
                 self.mail_code_alert(account, uid, body);
             } else {
                 self.new_mail_alert(body);
             }
+        }
+    }
+
+    /// 退出全屏或解锁后补弹：取最新一封还在列表里的验证邮件，按当前设置弹邮件页或提醒。
+    fn flush_deferred_mail(&mut self) {
+        if self.mail.deferred.is_empty() { return; }
+        let deferred = std::mem::take(&mut self.mail.deferred);
+        for (account, uid) in deferred {
+            let item = self.mail.recent.iter()
+                .find(|item| item.uid == uid && item.account.eq_ignore_ascii_case(&account))
+                .cloned();
+            let Some(item) = item else { continue; };
+            let code = item.code.clone();
+            let body = format!("{} · {}", item.from, item.subject);
+            let body = code.as_ref().map(|code| crate::mail_privacy::mask(&body, code)).unwrap_or(body);
+            // 排队期间已经过了显示窗口的，只在列表里留一条普通新邮件提醒，不再弹码或弹页。
+            let expired = self.mail_code_hidden(&item) || self.mail_link_hidden(&item);
+            let code_banner = code.is_some() && self.settings.mail_code_popup
+                && self.settings.mail_code && self.settings.notifications;
+            // 验证码仍受「验证码高亮」管；验证链接没有验证码，不受它影响。
+            if !expired && Self::mail_is_verification(&item) && self.settings.mail_auto_open
+                && (code.is_none() || self.settings.mail_code) {
+                let hold = self.settings.mail_code_hide_seconds.clamp(15, 300) as f64;
+                self.show_page_for(MAIL_PAGE, hold);
+                self.mail.bell_at = Some(self.t);
+            } else if !expired && code_banner {
+                self.mail_code_alert(account, uid, body);
+            } else {
+                self.new_mail_alert(body);
+            }
+            return;
         }
     }
     /// 同一封邮件、同一段正文只解析一次排版，避免每帧重复切分几百个段落。
@@ -1632,6 +1709,12 @@ impl App {
         safe
     }
 
+    /// 这封邮件是否带着验证码或验证链接（决定要不要自动弹出邮件页）。
+    fn mail_is_verification(item:&mail::Item) -> bool {
+        item.code.is_some()
+            || crate::mail::verify_link(&item.subject, item.summary.as_ref(), &item.links).is_some()
+    }
+
     /// 收信服务推来的事件；历史邮件静默，新邮件进入通知队列。
     pub fn mail_event(&mut self, ev: mail::Event) {
         if !self.module_on(MAIL_PAGE){return;}
@@ -1658,17 +1741,39 @@ impl App {
                 self.mail
                     .recent
                     .retain(|m| !(m.account.eq_ignore_ascii_case(&item.account) && m.uid == item.uid));
-                let notify = new && (!self.settings.mail_code_only_notifications || item.code.is_some());
+                // 验证链接邮件也算「验证邮件」：只看验证码会让它被静默掉，连带自动弹出和铃铛一起失效。
+                let verification = Self::mail_is_verification(&item);
+                let notify = new && (!self.settings.mail_code_only_notifications || verification);
                 self.mail.recent.insert(0, item);
                 self.mail.recent.truncate(60);
                 if new{self.mail.manage.next_refresh=0.0;}
                 self.mail.privacy.retain(self.mail.recent.iter().chain(&self.mail.manage.trash).chain(&self.mail.reading));
                 if notify {
-                    let item=&self.mail.recent[0];
-                    let body=format!("{} · {}",item.from,item.subject);
-                    let body=item.code.as_ref().map(|code|crate::mail_privacy::mask(&body,code)).unwrap_or(body);
-                    if item.code.is_some() && self.settings.mail_code_popup && self.settings.mail_code && self.settings.notifications {
-                        if first_new { self.mail.code_alerts.push((item.account.clone(), item.uid, body)); }
+                    let (account, uid, code, body) = {
+                        let item = &self.mail.recent[0];
+                        let body = format!("{} · {}", item.from, item.subject);
+                        let body = item.code.as_ref().map(|code| crate::mail_privacy::mask(&body, code)).unwrap_or(body);
+                        (item.account.clone(), item.uid, item.code.clone(), body)
+                    };
+                    // 收到验证码或验证链接：按设置自动切到邮件页，让卡片直接出现在岛上。
+                    // 验证码仍受「验证码高亮」管；验证链接本身不是验证码，不受它影响。
+                    let can_show = !self.fullscreen_hidden;
+                    let opened = verification && self.settings.mail_auto_open && can_show
+                        && (code.is_none() || self.settings.mail_code);
+                    if opened {
+                        // 卡片停留多久，岛就展开多久：到点卡片和岛一起收回，不再一直挂着。
+                        let hold = self.settings.mail_code_hide_seconds.clamp(15, 300) as f64;
+                        self.show_page_for(MAIL_PAGE, hold);
+                        self.mail.bell_at = Some(self.t);
+                    } else if verification && !can_show {
+                        // 全屏避让或锁屏时岛是藏起来的，此时展开只会空耗停留时长：先记下，等看得见再弹。
+                        self.mail.deferred.retain(|(account, known)| !(known == &uid && account.eq_ignore_ascii_case(&self.mail.recent[0].account)));
+                        self.mail.deferred.insert(0, (account, uid));
+                        self.mail.deferred.truncate(8);
+                        self.mail.bell_at = Some(self.t);
+                    } else if code.is_some() && self.settings.mail_code_popup && self.settings.mail_code && self.settings.notifications {
+                        // 先排队，等下一帧确认真的在避让时再决定是大卡还是普通提醒。
+                        if first_new { self.mail.code_alerts.push((account, uid, body)); }
                     } else {
                         self.new_mail_alert(body);
                     }
@@ -2237,7 +2342,10 @@ impl App {
         self.system_idle.unwrap_or(self.t - self.last_input)
     }
 
-    pub fn show_page(&mut self,page:usize) {
+    pub fn show_page(&mut self,page:usize) { self.show_page_for(page,4.0); }
+
+    /// 展开到指定页并保持 `hold` 秒。验证码/验证链接卡片按设置的时长停留，到点自动收回。
+    pub(crate) fn show_page_for(&mut self,page:usize,hold:f64) {
         if !self.module_on(page) {
             self.open_page_settings(page);
             return;
@@ -2247,7 +2355,7 @@ impl App {
         let page=self.office_route(page);
         self.go(page,1.0);
         self.expand_page();
-        self.forced_open_until=self.t+4.0;
+self.forced_open_until=self.t+hold.max(1.0);
         // 触摸点开常驻图标时，强制展开期间手指点空白处也要能立刻收起。
         if self.t<self.touch_recent_until { self.touch_recent_until=self.touch_recent_until.max(self.forced_open_until); }
         // 全屏隐藏经触摸唤出后点开常驻图标：保持唤出状态直到强制展开期结束。
@@ -3367,7 +3475,7 @@ impl App {
             }
             if self.page==TODO_PAGE && self.plugins.has_card(){return PH+46.0;}
         }
-        if self.page==PERFORMANCE_PAGE {crate::performance_ui::PAGE_H}else if self.page==BLUETOOTH_PAGE {194.0}else if self.page==CALENDAR_PAGE {CALENDAR_H}else if self.page==WEATHER_PAGE {WEATHER_H}else if self.page==6{176.0}else if self.page==5&&self.mail.open_uid.is_some(){236.0}else{PH}
+        if self.page==TWOFA_PAGE {TWOFA_H}else if self.page==PERFORMANCE_PAGE {crate::performance_ui::PAGE_H}else if self.page==BLUETOOTH_PAGE {194.0}else if self.page==CALENDAR_PAGE {CALENDAR_H}else if self.page==WEATHER_PAGE {WEATHER_H}else if self.page==6{176.0}else if self.page==5&&self.mail.open_uid.is_some(){236.0}else{PH}
     }
 
     // ---------------------------------------------------------------
@@ -3855,6 +3963,8 @@ impl App {
                                 =>Some((&mut self.clip_first,self.clipboard.lock().items.len().saturating_sub(crate::pages::CLIP_ROWS))),
                             3 if !clipboard_tab && Rect::from_min_max(Pos2::new(36.0,28.0),Pos2::new(383.0,128.0)).contains(cursor)
                                 =>Some((&mut self.shelf_first,self.shelf.items.len().saturating_sub(5))),
+                            TWOFA_PAGE if Rect::from_min_max(Pos2::new(38.0,30.0),Pos2::new(381.0,172.0)).contains(cursor)
+                                =>Some((&mut self.twofa_first,self.twofa.accounts.len().saturating_sub(3))),
                             PERFORMANCE_PAGE if performance_list && performance_max>0
                                 =>Some((&mut self.performance.list_first,performance_max)),
                             _=>None,
@@ -4469,6 +4579,9 @@ impl App {
             || self.media.playing && (self.open && self.page==0 || !self.open && !minimal_pill && self.notice.is_none() && self.media.is_music())
             || self.notice.as_ref().is_some_and(|notice|notice.meeting.is_some())
             || self.wireless_animating();
+        // 验证器页：动态码与进度条都按真实时钟算，需要 60fps 重绘，
+        // 切换窗口的时刻才不会被一帧 33ms 的节奏拖后。
+        let twofa_ticking=self.open && self.page==TWOFA_PAGE && !self.twofa.accounts.is_empty();
         #[cfg(feature="sdk-js")]
         let (canvas_animating, canvas_scroll, canvas_repaint) = self.plugin_canvas_frame.as_ref().map_or(
             (false,None,None),
@@ -4484,11 +4597,12 @@ impl App {
         };
         #[cfg(not(feature="sdk-js"))]
         let (pinned_repaint, pinned_animating, pinned_animation_ended) = (None,false,false);
-        // 雨丝落得快，跟着屏幕刷新走才连贯。
+// 雨丝落得快，跟着屏幕刷新走才连贯。
         let rain_motion=surface_motion && skin==model::Skin::Rain;
-        let animating=transitioning || ambient || surface_motion || canvas_animating || pinned_animating || pet_visible && self.pet.state!=PetState::Sleeping;
-        // 交互形变随屏刷新，背景内容按各自节奏更新。
-        let repaint_after=if interactive_transition {env.interaction_interval}
+        let animating=transitioning || ambient || surface_motion || canvas_animating || twofa_ticking || pinned_animating || pet_visible && self.pet.state!=PetState::Sleeping;
+        // 交互形变随屏刷新，背景内容按各自节奏更新；验证器页按真实时钟走 60 帧。
+        let repaint_after=if twofa_ticking {Duration::from_secs_f64(1.0/60.0)}
+            else if interactive_transition {env.interaction_interval}
             else if transitioning {crate::display_layout::DEFAULT_INTERACTION_INTERVAL}
             else if rain_motion {crate::weather_skin::frame_interval(env.interaction_interval)}
             else if ambient || surface_motion && (inside || self.open) {Duration::from_secs_f64(1.0/30.0)}
@@ -6168,6 +6282,7 @@ impl App {
             4 => (crate::tr!("待办", "Tasks"), crate::tr!("清单", ""), theme::GREEN),
             5 => (crate::tr!("邮箱", "Mail"), "", theme::CYAN),
             6 => (crate::tr!("AI", "AI "), crate::tr!("额度", "Usage"), theme::SOFT_GREEN),
+            TWOFA_PAGE => (crate::tr!("两步", "2FA"), crate::tr!("验证", " Codes"), theme::CYAN),
             8 if self.weather.solar_open => (crate::tr!("日出", "Sunrise "), crate::tr!("日落", "& Sunset"), theme::YELLOW),
             PERFORMANCE_PAGE => (crate::tr!("系统", "Performance"), crate::tr!("性能", ""), crate::performance_ui::CPU_COLOR),
             8 => (crate::tr!("当地", "Local "), crate::tr!("天气", "Weather"), theme::CYAN),
@@ -6244,8 +6359,8 @@ impl App {
         let start=current.saturating_sub(max_slots/2).min(all_pages.len().saturating_sub(max_slots));
         let pages=&all_pages[start..(start+max_slots).min(all_pages.len())];
         let dot_width=|page:usize|self.dots.get(page).map_or(if page==self.page {16.0}else{4.0},|dot|dot.pos);
-        let gap = if shortcuts { 3.0 } else { 4.0 };
-        let dot_scale = if shortcuts { 0.75 } else { 1.0 };
+        let gap = if shortcuts { if pages.len()>=13 { 1.5 } else { 3.0 } } else { 4.0 };
+        let dot_scale = if shortcuts { if pages.len()>=13 { 0.6 } else { 0.75 } } else { 1.0 };
         let dot_size = 4.0 * dot_scale;
         let dot_y = if shortcuts {
             self.page_height.pos - PAGE_SHORTCUT_ROW_H / 2.0
@@ -6255,7 +6370,7 @@ impl App {
         // 图标和页码点共用底部一行，按可见页面的数量整体居中。
         let dots_width = pages.iter().copied().map(dot_width).sum::<f32>() * dot_scale
             + gap * (pages.len() - 1) as f32;
-        let group_gap = if pages.len()>=12 {10.0}else{14.0};
+let group_gap = if pages.len()>=12 {10.0}else{14.0};
         // 页面全开时略微收窄图标间距，整行不碰到岛边。
         let shortcut_slot = ((self.page_width.pos - 24.0 - group_gap - dots_width) / pages.len() as f32).min(if pages.len()>=12 {25.0}else{26.0});
         let shortcut_width = if shortcuts { shortcut_slot * pages.len() as f32 + group_gap } else { 0.0 };
@@ -6484,8 +6599,9 @@ impl App {
             8 => self.page_weather(c,&actions,env,cmds),
             TIME_ISLAND_PAGE => self.page_time_island(c,&actions,env,cmds),
             BLUETOOTH_PAGE => self.page_wireless(c,env),
-            OFFICE_PAGE => self.page_office(c,env,cmds),
+OFFICE_PAGE => self.page_office(c,env,cmds),
             CALENDAR_PAGE => self.page_calendar(c,header,env,0),
+            TWOFA_PAGE => self.page_twofa(c,env,cmds),
             _ => self.page_settings(c),
         }
     }

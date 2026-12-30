@@ -43,8 +43,11 @@ fn window(limit: &Value) -> Option<Window> {
         _ => return None,
     };
     let used = used_percent(limit)?;
+    // 接口里的时间可能是微秒/毫秒整数，也可能是 0（表示没有下个周期边界）。
     let reset = seconds.and_then(|_| integer(&limit["end_time"])).filter(|time| *time > 0)
         .map(|time| if time >= 100_000_000_000 { time / 1000 } else { time });
+    // end_time 为 0 表示这个周期还没开始：豆包官网写的是“开始使用后计时”，不是固定重置时间。
+    let starts_on_use = seconds.is_some() && reset.is_none();
     let label = match seconds { Some(18000) => "5 小时", Some(604800) => "本周", _ => "其他额度" };
     // 接口可能同时返回不同口径的百分比和点数。只展示能对上的点数，允许整数百分比舍入。
     let amount = amount(&limit["total_amount"]).zip(amount(&limit["used_amount"]))
@@ -52,7 +55,7 @@ fn window(limit: &Value) -> Option<Window> {
             && (total == spent || total - spent >= 0.005) && (used < 100.0 || spent == total)
             && (spent / total * 100.0 - used).abs() <= 0.5)
         .map(|(total, spent)| super::Amount::new(total - spent, total));
-    Some(Window { label: label.into(), seconds, remaining: (100.0 - used).clamp(0.0, 100.0) as f32, reset, amount })
+    Some(Window { starts_on_use, label: label.into(), seconds, remaining: (100.0 - used).clamp(0.0, 100.0) as f32, reset, amount })
 }
 
 pub fn parse(value: &Value) -> Result<Snapshot, String> {
@@ -246,7 +249,7 @@ impl Connect {
                     #[cfg(windows)]
                     LoginSource::Browser => login::browser(&worker_cancel)?,
                     #[cfg(windows)]
-                    LoginSource::Local => login::local()?,
+                    LoginSource::Local => login::local(&worker_cancel)?,
                     #[cfg(not(windows))]
                     _ => return Err("豆包官网登录暂仅支持 Windows，也可使用 Cookie 连接".into()),
                 };

@@ -123,6 +123,7 @@ pub(super) fn site_url(raw:&str,allow_loopback_http:bool)->Result<String,String>
 }
 /// Preserve the user's exact deployment path; never guess whether /v1 is a
 /// tenant prefix or an API suffix. The UI asks for the site root, not API base.
+#[allow(dead_code)]
 pub fn normalize_base_url(raw:&str)->Result<String,String>{validate_base_url(raw)}
 
 fn numeric(v:&Value)->Option<f64> { v.as_f64().filter(|n|n.is_finite()) }
@@ -135,7 +136,7 @@ fn snapshot(kind:Kind,amounts:Vec<Amount>,expires_at:Option<i64>,windows:Vec<Win
     Snapshot { plan:kind.name().into(), relay:Some(Quota{source:kind.name().into(),amounts,expires_at}), windows, at:chrono::Utc::now().timestamp(), ..Default::default() }
 }
 fn window(label:&str,limit:f64,remaining:f64,seconds:Option<i64>,reset:Option<i64>)->Option<Window> {
-    (limit>0.0).then(||Window{label:label.into(),seconds,remaining:((remaining/limit).clamp(0.0,1.0)*100.0) as f32,reset,amount:None})
+    (limit>0.0).then(||Window{starts_on_use:false,label:label.into(),seconds,remaining:((remaining/limit).clamp(0.0,1.0)*100.0) as f32,reset,amount:None})
 }
 fn amount(label:&str,unit:&str,remaining:Option<f64>,limit:Option<f64>,used:Option<f64>,unlimited:bool,scope:Scope)->Amount {
     Amount{scope,label:label.into(),unit:unit.into(),remaining,limit,used,unlimited}

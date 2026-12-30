@@ -4,7 +4,7 @@
 //! 不引 Node/Go/Electron。凭据一律进 Windows 凭据管理器（`keyring`），
 //! 账号清单只存账号配置，不存密码。
 //!
-//! 收信优先 `Session::idle()` 长连接；服务器不支持 IDLE 时退回轮询（60/120/300 秒）。
+//! 收信优先 `Session::idle()` 长连接；服务器不支持 IDLE 时退回轮询（实时 10 / 60 / 120 / 300 秒）。
 //! 正文只在内存里解析，不落盘、不缓存。
 
 use std::collections::HashMap;
@@ -19,7 +19,12 @@ mod mail_proxy;
 mod proxy_routing_tests;
 
 pub const SERVICE: &str = "Daozai.Mail";
-pub const MICROSOFT_UNSUPPORTED: &str = "Outlook、Hotmail、Live 和 Microsoft 365 云邮箱需要 OAuth 授权，岛仔暂不支持密码直连。";
+/// 微软邮箱的登录说明：浏览器授权，不需要授权码。
+pub const MICROSOFT_HINT: &str = "点下方「用浏览器登录 Microsoft」，在浏览器里选择要监控的账号并同意授权。岛仔只申请收信（IMAP）权限，不读取通讯录、日历或发件能力。\n浏览器回到「登录完成」后，点「保存并开始监控」。\n如果登录成功却提示打不开邮箱，请到 outlook.live.com →「设置」→「邮件」→「转发和 IMAP」里打开「允许设备和应用使用 IMAP」。";
+/// Outlook 通过了登录但拒绝 IMAP：账号里的 IMAP 开关没开，或这次登录被风控扣住。
+pub const MICROSOFT_IMAP_OFF: &str = "Outlook 登录成功，但这个邮箱的 IMAP 没有打开。请到 outlook.live.com →「设置」→「邮件」→「转发和 IMAP」打开「允许设备和应用使用 IMAP」；如果已经打开，请到 account.live.com/activity 在「最近活动」里确认这次登录是你本人，再回来重试。";
+/// 选错了邮箱服务：微软云邮箱不能走授权码/密码直连。
+pub const MICROSOFT_AS_PASSWORD: &str = "这是微软云邮箱，不能用授权码直连：请把「邮箱服务」改成 Outlook / Hotmail，再用浏览器登录。";
 
 // ---------------------------------------------------------------- 邮箱类型
 
@@ -74,7 +79,7 @@ impl Provider {
             Provider::Exmail => crate::tr!("腾讯企业邮", "Tencent Exmail"),
             Provider::ICloud => crate::tr!("iCloud 邮箱", "iCloud Mail"),
             Provider::Gmail => "Gmail",
-            Provider::Microsoft => crate::tr!("Outlook / Hotmail（暂不支持）", "Outlook / Hotmail (Unsupported)"),
+            Provider::Microsoft => crate::tr!("Outlook / Hotmail", "Outlook / Hotmail"),
             Provider::Custom => crate::tr!("自定义 IMAP", "Custom IMAP"),
         }
     }
@@ -108,7 +113,7 @@ impl Provider {
                 if crate::locale::is_english() {
                     "Outlook, Hotmail, Live, and cloud Microsoft 365 accounts require OAuth. Daozai cannot connect to them using a password."
                 } else {
-                    MICROSOFT_UNSUPPORTED
+                    MICROSOFT_HINT
                 }
             }
             Provider::Custom => crate::tr!("向学校或单位管理员确认 IMAP 主机、TLS 端口及用户名。仅支持连接即加密的 IMAP over TLS（通常 993）与 LOGIN/应用专用密码。严格校验证书；不支持明文、STARTTLS、OAuth2 或网页登录/SSO。修改服务器或用户名必须重新输入该目标的授权码。", "Ask your administrator for the IMAP host, TLS port, and username. Daozai requires IMAP over TLS from the start of the connection (usually on port 993) and uses LOGIN with an app password. Daozai validates server certificates. Plaintext, STARTTLS, OAuth2, web sign-in, and SSO are unsupported. Enter a new app password when you change the server or username."),
@@ -195,8 +200,12 @@ impl Account {
     }
 
     pub fn endpoint(&self)->Result<(String,u16,String),String>{
-        if self.requires_microsoft_oauth(){
-            return Err(Provider::Microsoft.hint().into());
+        // 微软云邮箱走 OAuth：主机固定，登录名就是邮箱地址。
+        if self.requires_microsoft_oauth() {
+            if self.provider==Provider::Microsoft {
+                return Ok((self.provider.host().into(),self.provider.port(),self.email.clone()));
+            }
+            return Err(MICROSOFT_AS_PASSWORD.into());
         }
         if self.provider!=Provider::Custom {return Ok((self.provider.host().into(),self.provider.port(),self.email.clone()));}
         let c=self.custom.as_ref().ok_or(crate::tr!("请填写自定义 IMAP 连接配置", "Enter your custom IMAP settings."))?;
@@ -209,6 +218,8 @@ impl Account {
         if user.is_empty() || user.len()>256 || user.chars().any(char::is_control){return Err(crate::tr!("IMAP 用户名无效", "Invalid IMAP username.").into());}
         Ok((host,c.port,user.into()))
     }
+    /// 微软账号的凭据是 refresh token，登录走 XOAUTH2 而不是 LOGIN。
+    pub fn uses_oauth(&self)->bool{self.provider==Provider::Microsoft}
     /// Custom secrets are bound to the TLS endpoint and exact login identity.
     pub fn credential_key(&self)->String{
         if self.provider!=Provider::Custom{return key(self);}
@@ -216,6 +227,75 @@ impl Account {
         let digest=ring::digest::digest(&ring::digest::SHA256,identity.as_bytes());
         format!("custom-{}",digest.as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>())
     }
+}
+
+/// 一键导出的结果：文件位置、账号数量、本机没有授权码的数量，以及跳过的浏览器登录账号。
+pub struct Export { pub path: std::path::PathBuf, pub accounts: usize, pub missing: usize, pub skipped: usize }
+
+fn cell(value: &str) -> String {
+    value.chars().map(|c| if matches!(c, '\t' | '\r' | '\n') { ' ' } else { c }).collect()
+}
+
+/// 只有用授权码直连的邮箱才有可备份的「授权码」。Outlook / Hotmail 走浏览器登录，
+/// 凭据是系统凭据管理器里的 refresh token，既不是授权码，也不该被写进明文文件。
+pub fn exportable(accounts: &[Account]) -> Vec<Account> {
+    accounts.iter().filter(|account| !account.uses_oauth()).cloned().collect()
+}
+
+/// 导出文本（制表符分隔，带表头说明）。`codes` 与 `accounts` 一一对应，Err 表示本机取不到授权码。
+/// `skipped` 是被排除在导出之外的浏览器登录账号数量。
+pub fn export_text(accounts: &[Account], codes: &[Result<String, String>], at: &str, skipped: usize) -> String {
+    let missing = codes.iter().filter(|code| code.is_err()).count();
+    let skipped_note = if skipped > 0 { format!("；已跳过 {skipped} 个 Outlook / Hotmail，浏览器登录没有授权码") } else { String::new() };
+    let mut out = format!(
+        "岛仔邮箱账号导出\n时间：{at}\n账号：{} 个（其中 {missing} 个本机没有保存授权码{skipped_note}）\n\n\
+         注意：本文件含邮箱授权码明文，等同密码。只用于本机备份或迁移，不要上传网盘、发到聊天或截图分享；用完建议删除。\n\n\
+         邮箱\t类型\tIMAP 服务器\t端口\t登录名\t授权码\t启用\n",
+        accounts.len()
+    );
+    for (account, code) in accounts.iter().zip(codes) {
+        let (host, port, login) = match account.endpoint() {
+            Ok((host, port, user)) => (host, port.to_string(), user),
+            Err(_) => (String::new(), String::new(), String::new()),
+        };
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            cell(&account.email),
+            account.provider.label(),
+            cell(&host),
+            port,
+            cell(&login),
+            code.as_deref().map(cell).unwrap_or_default(),
+            if account.enabled { "是" } else { "否" }
+        ));
+    }
+    out
+}
+
+/// 把可导出邮箱的授权码写进数据目录的 `exports` 文件夹；返回文件位置供界面定位。
+/// Outlook / Hotmail 用浏览器登录，本机没有授权码，直接跳过（也不会去读它的 refresh token）。
+pub fn export(accounts: &[Account]) -> Result<Export, String> {
+    let skipped = accounts.iter().filter(|account| account.uses_oauth()).count();
+    let list = exportable(accounts);
+    if list.is_empty() {
+        return Err(if skipped > 0 { "Outlook / Hotmail 用浏览器登录，本机没有授权码，不需要导出".into() } else { "还没有可导出的邮箱".into() });
+    }
+    let codes: Vec<Result<String, String>> = list.iter().map(|account| secrets::load(&account.credential_key())).collect();
+    let at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+    let body = export_text(&list, &codes, &at, skipped);
+    let dir = crate::model::config_dir().join("exports");
+    std::fs::create_dir_all(&dir).map_err(|_| "无法创建导出目录".to_string())?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let mut path = dir.join(format!("mail-accounts-{stamp}.txt"));
+    let mut copy = 2;
+    while path.exists() {
+        path = dir.join(format!("mail-accounts-{stamp}-{copy}.txt"));
+        copy += 1;
+    }
+    // BOM 让 Excel 直接按 UTF-8 打开中文表头。
+    let body = format!("\u{feff}{body}");
+    crate::model::atomic_write(&path, body.as_bytes()).map_err(|_| "无法写入导出文件".to_string())?;
+    Ok(Export { path, accounts: list.len(), missing: codes.iter().filter(|code| code.is_err()).count(), skipped })
 }
 
 pub fn key(account: &Account) -> String {
@@ -371,6 +451,67 @@ pub fn links_of(parsed:&Parsed)->Vec<Link> {
     links
 }
 
+/// 邮件里最像「点一下就完成验证」的链接。
+///
+/// 只有验证类邮件（主题或正文开头出现验证 / 确认 / 激活）才继续挑；链接标签或地址
+/// 必须带验证含义，退订、隐私政策、帮助之类的页脚链接一律不认——宁可漏，不可错。
+pub fn verify_link(subject: &str, summary: &str, links: &[Link]) -> Option<String> {
+    use std::sync::OnceLock;
+    static CTX:OnceLock<regex::Regex>=OnceLock::new();
+    static STRONG:OnceLock<regex::Regex>=OnceLock::new();
+    static GENERIC:OnceLock<regex::Regex>=OnceLock::new();
+    static HINT:OnceLock<regex::Regex>=OnceLock::new();
+    static SKIP:OnceLock<regex::Regex>=OnceLock::new();
+    let ctx=CTX.get_or_init(||regex::Regex::new(concat!(
+        r"(?i)验证邮箱|驗證郵箱|验证您的邮箱|验证你的邮箱|验证地址|确认邮箱|確認郵箱|确认您的邮箱|",
+        r"激活账号|激活帳號|激活您的账号|邮箱验证|郵箱驗證|验证码|驗證碼|",
+        r"verify\s+(?:your\s+)?e-?mail|confirm\s+(?:your\s+)?e-?mail|",
+        r"activate\s+(?:your\s+)?account|verify\s+(?:your\s+)?account|verification"
+    )).unwrap());
+    let strong=STRONG.get_or_init(||regex::Regex::new(concat!(
+        r"(?i)验证邮箱|驗證郵箱|验证地址|验证您的邮箱|验证你的邮箱|确认邮箱|確認郵箱|确认您的邮箱|确认地址|激活账号|激活帳號|完成验证|立即验证|点击验证|",
+        r"verify\s+(?:your\s+)?e-?mail|confirm\s+(?:your\s+)?e-?mail|activate\s+(?:your\s+)?account|",
+        r"complete\s+(?:the\s+)?verification|verify\s+(?:your\s+)?account|click\s+to\s+verify|verify\s+address|confirm\s+address"
+    )).unwrap());
+    let generic=GENERIC.get_or_init(||regex::Regex::new(r"(?i)验证|驗證|确认|確認|激活|verify|confirm|activate|validate").unwrap());
+    let hint=HINT.get_or_init(||regex::Regex::new(concat!(
+        r"(?i)verify|verification|confirmation|confirm|activation|activate|validate|",
+        r"email-?verif|magic|token=|code=|/auth/|signin|sign-in|register"
+    )).unwrap());
+    let skip=SKIP.get_or_init(||regex::Regex::new(concat!(
+        r"(?i)退订|退訂|取消订阅|unsubscribe|偏好|preferences|隐私|私隱|privacy|条款|條款|terms|",
+        r"政策|policy|帮助|幫助|help|support|客服|mailto:|javascript:|void\("
+    )).unwrap());
+    let head: String = summary.chars().take(800).collect();
+    if links.is_empty() || !(ctx.is_match(subject) || ctx.is_match(&head)) {
+        return None;
+    }
+    let mut best: Option<(i32, &Link)> = None;
+    for link in links {
+        let text = format!("{} {}", link.label, link.url);
+        if skip.is_match(&text) {
+            continue;
+        }
+        let mut score = if strong.is_match(&link.label) {
+            45
+        } else if generic.is_match(&link.label) {
+            25
+        } else {
+            0
+        };
+        if hint.is_match(&link.url) {
+            score += 20;
+        }
+        if score < 40 {
+            continue;
+        }
+        if best.is_none_or(|(top, _)| score > top) {
+            best = Some((score, link));
+        }
+    }
+    best.map(|(_, link)| link.url.clone())
+}
+
 /// 会议邀请里界面和提醒要用的字段。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Meeting {
@@ -410,8 +551,36 @@ pub struct Parsed {
     pub emphasized: Vec<String>,
 }
 
-fn header(mail: &mailparse::ParsedMail, name: &str) -> String {
-    mail.headers
+/// 按声明的 charset 解码正文。
+///
+/// 只看声明不够：新浪等邮件常不写 charset（mailparse 就退回 Latin-1，UTF-8 中文会变成
+/// `å¼å…`），也有声明 gb2312 但正文其实是 UTF-8 的。这里以「解码失败」为信号重新判断：
+/// 声明可用且没有坏字节就用它；否则先试 UTF-8，再退回 GB18030（覆盖 gb2312/gbk）。
+fn decode_body(raw: &[u8], charset: &str) -> String {
+    let label = charset.trim().to_ascii_lowercase();
+    let declared = !matches!(label.as_str(), "" | "us-ascii" | "ascii" | "unknown-8bit" | "x-unknown" | "none");
+    if declared {
+        if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            let (text, had_errors) = encoding.decode_without_bom_handling(raw);
+            if !had_errors || std::str::from_utf8(raw).is_err() {
+                return text.into_owned();
+            }
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(raw) {
+        return text.to_string();
+    }
+    let (text, _) = encoding_rs::GB18030.decode_without_bom_handling(raw);
+    text.into_owned()
+}
+
+/// 正文按声明字符集解码后的文本；解不出来时退回原始字节。
+fn part_text(mail: &mailparse::ParsedMail) -> Option<String> {
+    let raw = mail.get_body_raw().ok()?;
+    Some(decode_body(&raw, &mail.ctype.charset))
+}
+
+fn header(mail: &mailparse::ParsedMail, name: &str) -> String {    mail.headers
         .iter()
         .find(|h| h.get_key().eq_ignore_ascii_case(name))
         .map(|h| h.get_value().trim().to_string())
@@ -434,17 +603,17 @@ fn collect(mail: &mailparse::ParsedMail, plain: &mut String, html: &mut String, 
     if mail.subparts.is_empty() {
         let ct = mail.ctype.mimetype.to_ascii_lowercase();
         if ct == "text/plain" {
-            if let Ok(body) = mail.get_body() {
+            if let Some(body) = part_text(mail) {
                 plain.push_str(&body);
                 plain.push('\n');
             }
         } else if ct == "text/html" {
-            if let Ok(body) = mail.get_body() {
+            if let Some(body) = part_text(mail) {
                 html.push_str(&body);
                 html.push('\n');
             }
         } else if ct == "text/calendar" || ct == "application/ics" {
-            if let Ok(body) = mail.get_body() {
+            if let Some(body) = part_text(mail) {
                 calendar.push_str(&body);
                 calendar.push('\n');
             }
@@ -454,6 +623,23 @@ fn collect(mail: &mailparse::ParsedMail, plain: &mut String, html: &mut String, 
             collect(part, plain, html, calendar);
         }
     }
+}
+
+/// 有些服务商（新浪等）的 `text/plain` 部分里直接塞 HTML 源码；
+/// 这种正文必须按 HTML 处理，否则阅读界面会把 `<table width="600">` 原样显示出来。
+pub(crate) fn looks_like_html(text: &str) -> bool {    let t = text.trim_start();
+    let Some(rest) = t.strip_prefix('<') else { return false };
+    let tag = rest
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '!')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('!')
+        .to_ascii_lowercase();
+    const TAGS: [&str; 17] = [
+        "html", "body", "table", "div", "p", "span", "style", "meta", "center", "tbody", "tr", "td",
+        "br", "h1", "h2", "font", "doctype",
+    ];
+    TAGS.contains(&tag.as_str()) && t.contains('>')
 }
 
 /// 解析一封原始邮件（头部 + 正文），只保留界面上要用的字段。
@@ -472,6 +658,13 @@ pub fn parse_message(raw: &[u8]) -> Parsed {
     let from = display_addr(&header(&mail, "From"));
     let (mut plain, mut html, mut calendar) = (String::new(), String::new(), String::new());
     collect(&mail, &mut plain, &mut html, &mut calendar);
+    // text/plain 里发现 HTML 源码：按 HTML 正文使用，并清掉纯文本，避免标签漏到界面。
+    if looks_like_html(&plain) {
+        if html.trim().is_empty() {
+            html = plain;
+        }
+        plain = String::new();
+    }
     let emphasized = if plain.trim().is_empty() {
         otp::emphasized(&html)
     } else {
@@ -810,10 +1003,23 @@ pub(crate) mod net {
             }
         }
 
-        // 3) 把问候交回 imap，再正常登录
+        // 3) 把问候交回 imap，再登录：微软走 XOAUTH2，其余走 LOGIN
         let mut client = imap::Client::new(Prefixed::new(greeting, stream));
         client.read_greeting().map_err(|e| crate::tr!("服务器问候异常：{e}", "Unexpected greeting from the server: {e}";))?;
-        login_session(client, &username, password)
+        let session = if account.uses_oauth() {
+            // 这个位置放的是 refresh token，先换成 access token。
+            let token = crate::microsoft_oauth::access_token(&super::key(account), password)?;
+            let auth = Xoauth2::new(&username, &token);
+            let mut session = client
+                .authenticate("XOAUTH2", &auth)
+                .map_err(|(e, _)| oauth_error(e))?;
+            // 收信以 UID 查询结果为准，IDLE 仅唤醒检查，无需保留命令附带的服务器通知。
+            session.ignore_unsolicited_responses();
+            session
+        } else {
+            login_session(client, &username, password)?
+        };
+        Ok(session)
     }
 
     fn login_session<S: Read + Write>(
@@ -827,6 +1033,46 @@ pub(crate) mod net {
         // 收信以 UID 查询结果为准，IDLE 仅唤醒检查，无需保留命令附带的服务器通知。
         session.ignore_unsolicited_responses();
         Ok(session)
+    }
+
+    /// XOAUTH2 的初始响应。服务器拒绝时会再发一次挑战，那时回空行结束握手。
+    struct Xoauth2 {
+        initial: String,
+        answered: std::cell::Cell<bool>,
+    }
+
+    impl Xoauth2 {
+        fn new(user: &str, token: &str) -> Self {
+            Self { initial: crate::microsoft_oauth::sasl(user, token), answered: std::cell::Cell::new(false) }
+        }
+    }
+
+    impl imap::Authenticator for Xoauth2 {
+        type Response = Vec<u8>;
+        fn process(&self, _challenge: &[u8]) -> Vec<u8> {
+            if self.answered.replace(true) {
+                Vec::new()
+            } else {
+                self.initial.as_bytes().to_vec()
+            }
+        }
+    }
+
+    fn oauth_error(e: imap::Error) -> String {
+        let detail = match &e {
+            imap::Error::No(text) | imap::Error::Bad(text) => text.clone(),
+            _ => String::new(),
+        };
+        if detail.contains("authenticated but not connected") {
+            return super::MICROSOFT_IMAP_OFF.into();
+        }
+        match e {
+            imap::Error::No(_) | imap::Error::Bad(_) => {
+                "Outlook 拒绝了这次登录：请重新点「用浏览器登录 Microsoft」授权一次".into()
+            }
+            imap::Error::Io(_) => "登录时网络连接中断，请重试".into(),
+            _ => "Outlook 登录失败，请重新授权".into(),
+        }
     }
 
     pub fn login_error(e: imap::Error) -> String {
@@ -947,7 +1193,7 @@ mod service {
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
                 Cmd::Sync(accounts, secs) => {
-                    interval.store(secs.clamp(30, 900) as u64, Ordering::Relaxed);
+                    interval.store(poll_seconds(secs), Ordering::Relaxed);
                     let wanted: HashMap<String, Account> = accounts
                         .into_iter()
                         .filter(|a| a.enabled)
@@ -1003,6 +1249,12 @@ mod service {
 
     fn sleep_stop(stop: &AtomicBool, secs: u64) -> bool {
         sleep_until_stop(stop,Instant::now()+Duration::from_secs(secs))
+    }
+
+    /// 不支持推送时的轮询间隔：界面提供「实时」10 秒与 60/120/300 秒，
+    /// 手改配置的越界值收进 10..=900，既保留实时档也不至于把邮箱拖垮。
+    fn poll_seconds(secs: u32) -> u64 {
+        secs.clamp(10, 900) as u64
     }
 
     fn sleep_until_stop(stop:&AtomicBool,deadline:Instant)->bool{
@@ -1328,6 +1580,58 @@ mod service {
             assert_eq!(next_retry_delay(30,&mut failures),30);
             assert_eq!(next_retry_delay(30,&mut failures),60);
             assert_eq!(next_retry_delay(60,&mut failures),60);
+        }
+
+        #[test]
+        fn realtime_poll_interval_is_ten_seconds_and_stays_bounded() {
+            assert_eq!(poll_seconds(10),10,"「实时」档必须按 10 秒轮询，不能被下限抬走");
+            assert_eq!((poll_seconds(60),poll_seconds(120),poll_seconds(300)),(60,120,300));
+            assert_eq!(poll_seconds(0),10);
+            assert_eq!(poll_seconds(1),10);
+            assert_eq!(poll_seconds(5000),900);
+        }
+
+        #[test]
+        fn exported_accounts_text_lists_endpoint_and_missing_count() {
+            let accounts=vec![
+                Account{email:"a@example.com".into(),provider:Provider::Mail126,custom:None,use_windows_proxy:false,enabled:true},
+                Account{email:"b@example.com".into(),provider:Provider::Custom,custom:Some(CustomImap{host:"imap.example.com".into(),port:993,username:"b-user".into()}),use_windows_proxy:false,enabled:false},
+            ];
+            let codes=vec![Ok("abcd1234".to_string()),Err("没有保存授权码".to_string())];
+            let text=export_text(&accounts,&codes,"2026-11-13 21:50",0);
+            assert!(text.starts_with("岛仔邮箱账号导出\n时间：2026-11-13 21:50\n账号：2 个（其中 1 个本机没有保存授权码）"),"表头应写明导出时间与缺码数量");
+            assert!(text.contains("本文件含邮箱授权码明文"),"导出前要警告这是明文凭据");
+            assert!(text.contains("邮箱\t类型\tIMAP 服务器\t端口\t登录名\t授权码\t启用"));
+            assert!(text.contains("a@example.com\t126 邮箱\timap.126.com\t993\ta@example.com\tabcd1234\t是"));
+            assert!(text.contains("b@example.com\t自定义 IMAP\timap.example.com\t993\tb-user\t\t否"),"缺码的账号保留空授权码列，不写入错误信息");
+        }
+
+        #[test]
+        fn export_cells_cannot_break_the_columns() {
+            let accounts=vec![
+                Account{email:"a\tb@example.com".into(),provider:Provider::Custom,custom:Some(CustomImap{host:"imap.example.com".into(),port:993,username:"user\nname".into()}),use_windows_proxy:false,enabled:true},
+            ];
+            let codes=vec![Ok("code\twith\ttabs".to_string())];
+            let text=export_text(&accounts,&codes,"2026-11-13 21:50",0);
+            let row=text.lines().last().unwrap();
+            assert_eq!(row.split('\t').count(),7,"邮箱或授权码里的制表符不能撑出多余的列");
+            assert!(row.contains("code with tabs"));
+        }
+
+        #[test]
+        fn outlook_accounts_have_no_auth_code_so_export_skips_them() {
+            let accounts=vec![
+                Account{email:"me@outlook.com".into(),provider:Provider::Microsoft,custom:None,use_windows_proxy:false,enabled:true},
+                Account{email:"me@foxmail.com".into(),provider:Provider::Qq,custom:None,use_windows_proxy:false,enabled:true},
+            ];
+            let list=exportable(&accounts);
+            assert_eq!(list.len(),1,"Outlook / Hotmail 没有授权码，不参与导出");
+            assert_eq!(list[0].email,"me@foxmail.com");
+            let codes=vec![Ok("qq-code".to_string())];
+            let text=export_text(&list,&codes,"2026-11-18 22:40",1);
+            assert!(text.contains("账号：1 个（其中 0 个本机没有保存授权码；已跳过 1 个 Outlook / Hotmail，浏览器登录没有授权码）"),"表头要说清跳过了几个浏览器登录账号");
+            assert!(!text.contains("me@outlook.com"),"导出文件里不能出现 Outlook 账号，更不能把 refresh token 当授权码写出来");
+            assert!(text.contains("me@foxmail.com\tQQ 邮箱"));
         }
 
         #[test]
@@ -1740,6 +2044,40 @@ Content-Type: multipart/alternative; boundary=\"b\"\r\n\r\n\
     }
 
     #[test]
+    fn body_decoding_survives_missing_and_wrong_charsets() {
+        let chinese = "您的邮箱服务就要到期了";
+        let utf8 = chinese.as_bytes();
+        assert_eq!(decode_body(utf8, "us-ascii"), chinese, "没声明字符集时要按 UTF-8 读，不能退回 Latin-1");
+        assert_eq!(decode_body(utf8, ""), chinese);
+        assert_eq!(decode_body(utf8, "gb2312"), chinese, "声明 gb2312 但正文是 UTF-8 时要纠正");
+        let gbk = encoding_rs::GBK.encode(chinese).0;
+        assert_eq!(decode_body(&gbk, "gb2312"), chinese, "真正的 GBK 正文要按声明读");
+        assert_eq!(decode_body(&gbk, ""), chinese, "没有声明时 GBK 走 GB18030 兜底");
+        assert_eq!(decode_body(b"caf\xe9", "iso-8859-1"), "café");
+    }
+
+    #[test]
+    fn html_source_in_a_plain_part_is_treated_as_html() {
+        let body = "<table width=\"600\" cellpadding=\"0\" bgcolor=\"#E5E5E5\"><tbody><tr><td><p>您的邮箱服务就要到期了</p></td></tr></tbody></table><p>验证码 <b>483921</b></p>";
+        let raw = format!("From: 新浪邮箱团队 <team@example.com>\r\nSubject: 【温馨提示】\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}");
+        let parsed = parse_message(raw.as_bytes());
+        assert!(parsed.text.trim().is_empty(), "HTML 源码不能留在纯文本正文里");
+        assert!(parsed.html.contains("<table"), "HTML 原文要留给排版用");
+        let text = body_of(&parsed);
+        assert!(!text.contains('<') && !text.contains("width="), "正文里不能再出现标签：{text}");
+        assert!(text.contains("您的邮箱服务就要到期了"));
+        assert!(!summary_of(&parsed).contains('<'));
+        assert_eq!(code_of(&parsed).as_deref(), Some("483921"), "表格里的验证码仍要识别");
+        // 普通纯文本里的尖括号不能被误当成 HTML。
+        let plain = parse_message(b"Content-Type: text/plain; charset=utf-8\r\n\r\n<3 hours\r\nif a<b then");
+        assert_eq!(body_of(&plain), "<3 hours\nif a<b then");
+        // 没写 charset（默认 us-ascii）的 UTF-8 中文正文不能再变成 Latin-1 乱码。
+        let raw = format!("From: 新浪邮箱团队\r\nSubject: 提示\r\nContent-Type: text/html; charset=us-ascii\r\n\r\n<table><tr><td>{}</td></tr></table>", "您的邮箱服务就要到期了");
+        let parsed = parse_message(raw.as_bytes());
+        assert_eq!(body_of(&parsed), "您的邮箱服务就要到期了");
+    }
+
+    #[test]
     fn full_body_keeps_paragraphs_and_content_beyond_preview_and_old_fetch_limit() {
         let text=format!("第一段\n\n{}\n\n最后一段：完整正文结束", "正文内容".repeat(10000));
         let parsed=parse_message(&raw("长邮件",&text));
@@ -1858,18 +2196,19 @@ END:VCALENDAR\r\n";
 
 #[cfg(test)]
 mod custom_endpoint_tests {
- #[test] fn microsoft_cloud_accounts_report_unsupported_before_connecting(){
+ #[test] fn microsoft_accounts_use_browser_sign_in_and_refuse_password_paths(){
   let a=Account{email:"test@hotmail.com".into(),provider:Provider::Microsoft,custom:None,enabled:true,use_windows_proxy:false};
-  let error=a.endpoint().expect_err("尚未支持的微软邮箱不能发起连接");
-  assert!(error.contains("OAuth")&&error.contains("暂不支持"));
-  assert!(Provider::Microsoft.label().contains("暂不支持"));
+  assert_eq!(a.endpoint().expect("微软邮箱应能连上"),("outlook.office365.com".into(),993,"test@hotmail.com".into()));
+  assert!(a.uses_oauth(),"微软账号的凭据是 refresh token，登录必须走 XOAUTH2");
+  assert!(Provider::Microsoft.label().contains("Outlook")&&!Provider::Microsoft.label().contains("暂不支持"));
+  assert!(Provider::Microsoft.hint().contains("用浏览器登录"));
   for host in ["outlook.office365.com"," IMAP-MAIL.OUTLOOK.COM ","outlook.live.com","imap.outlook.com"]{
    let b=Account{email:"student@example.edu".into(),provider:Provider::Custom,custom:Some(CustomImap{host:host.into(),port:993,username:String::new()}),..a.clone()};
-   assert_eq!(b.endpoint().unwrap_err(),error,"微软云主机应显示同一提示");
+   assert_eq!(b.endpoint().unwrap_err(),MICROSOFT_AS_PASSWORD,"自定义主机里的微软云也要引导用户去浏览器登录");
   }
   for email in ["user@outlook.com","user@hotmail.com","user@live.com"," USER@OUTLOOK.COM "]{
-    let b=Account{email:email.into(),provider:Provider::Qq,custom:None,enabled:true,use_windows_proxy:false};
-   assert_eq!(b.endpoint().unwrap_err(),error,"误选服务商也不能引导用户尝试密码");
+   let b=Account{email:email.into(),provider:Provider::Qq,custom:None,enabled:true,use_windows_proxy:false};
+   assert_eq!(b.endpoint().unwrap_err(),MICROSOFT_AS_PASSWORD,"误选服务商时不能引导用户尝试密码");
   }
  }
  use super::*;
@@ -1892,4 +2231,43 @@ mod custom_endpoint_tests {
   let a=account();let raw=encode_accounts(&[a.clone()]);assert_eq!(decode_accounts(&raw),vec![a]);
   let text=String::from_utf8(raw).unwrap();assert!(!text.contains("password"));assert!(!text.contains("secret"));
  }
+}
+
+#[cfg(test)]
+mod verify_link_tests {
+    use super::*;
+    fn link(label:&str,url:&str)->Link{Link{label:label.into(),url:url.into()}}
+
+    #[test]
+    fn verification_button_is_recognized(){
+        let links=[link("帮助中心","https://z.ai/help"),link("验证邮箱","https://z.ai/verify?token=abc123"),link("退订","https://z.ai/unsubscribe")];
+        assert_eq!(verify_link("Z.ai 邮箱验证","感谢您注册 Z.ai！请点击下方按钮验证您的电子邮箱地址。",&links).as_deref(),
+            Some("https://z.ai/verify?token=abc123"),"页脚链接不能抢走验证按钮");
+    }
+
+    #[test]
+    fn english_verification_mail_is_recognized(){
+        let links=[link("Privacy policy","https://example.com/privacy"),link("Verify email","https://example.com/confirm?token=xyz")];
+        assert_eq!(verify_link("Confirm your email","Click the button below to confirm your email address.",&links).as_deref(),
+            Some("https://example.com/confirm?token=xyz"));
+        assert_eq!(verify_link("Weekly digest","Read the latest posts.",&[link("Read more","https://example.com/blog")]),None,
+            "普通邮件里的链接不能当验证链接");
+    }
+
+    #[test]
+    fn plain_text_url_without_label_still_counts(){
+        let links=[link("https://example.com/verify?token=1","https://example.com/verify?token=1")];
+        assert_eq!(verify_link("请验证您的邮箱","点击链接完成验证：https://example.com/verify?token=1",&links).as_deref(),
+            Some("https://example.com/verify?token=1"));
+    }
+
+    #[test]
+    fn unrelated_mail_and_unsubscribe_links_are_ignored(){
+        for (subject,summary) in [("本周更新","看看这周的新功能"),("订单确认","您的订单已确认，合计 129 元")]{
+            assert_eq!(verify_link(subject,summary,&[link("查看详情","https://shop.example.com/order/1")]),None,"{subject}");
+        }
+        assert_eq!(verify_link("验证您的邮箱","请验证您的邮箱",&[link("退订","https://example.com/verify/unsubscribe")]),None,
+            "退订链接即使地址里带 verify 也不能当验证链接");
+        assert_eq!(verify_link("验证您的邮箱","请验证您的邮箱",&[]),None,"没有链接就什么都不给");
+    }
 }

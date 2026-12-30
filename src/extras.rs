@@ -199,6 +199,7 @@ pub(crate) fn device_icon_source(kind: crate::bt::DeviceKind) -> egui::ImageSour
         Other=>egui::include_image!("../assets/device-icons/bluetooth-linear.svg"),
     }
 }
+#[allow(dead_code)]
 pub(crate) const ALL_DEVICE_KINDS:[crate::bt::DeviceKind;24]={
     use crate::bt::DeviceKind::*;
     [Headphones,Earbuds,EarbudsStem,EarbudsStemTips,OpenEar,Bone,HearingAid,Speaker,Mic,Keyboard,Mouse,Trackpad,Pen,Presenter,Remote,Gamepad,JoyCon,Phone,Tablet,Watch,Band,Health,Receiver24G,Other]
@@ -1200,12 +1201,16 @@ mod tests {
 
     #[test]
     fn settings_groups_keep_every_page_reachable() {
-        let groups = ["通用", "音乐", "专注与健康", "专注与健康", "待办与置物", "待办与置物", "消息提醒", "邮箱", "日程", "关于", "页面管理", "AI 额度", "天气", "外观", "位置", "系统性能", "无线设备"];
-        for (tab, expected) in groups.iter().enumerate() {
+        // 每个设置分页必须且只能属于一个分组；验证器页追加在本分支最后（19）。
+        let expected = [(0usize, "通用"), (1, "音乐"), (2, "专注与健康"), (3, "专注与健康"), (4, "待办与置物"),
+            (5, "待办与置物"), (6, "消息提醒"), (7, "邮箱"), (8, "日程"), (9, "关于"), (10, "页面管理"),
+            (11, "AI 额度"), (12, "天气"), (13, "外观"), (14, "位置"), (15, "系统性能"),
+            (16, "无线设备"), (crate::extras::SETTINGS_TAB_TIME_ISLAND, "时光岛"), (crate::extras::SETTINGS_TAB_TWOFA, "验证器")];
+        for (tab, expected) in expected {
             let groups = settings_groups();
             let matches: Vec<_> = groups.iter().filter(|(_,start,end,_)| (*start..=*end).contains(&tab)).collect();
             assert_eq!(matches.len(), 1, "页面 {tab} 必须且只能属于一个分组");
-            assert_eq!(matches[0].0, *expected);
+            assert_eq!(matches[0].0, expected);
         }
         assert_eq!(settings_tab_title(SETTINGS_TAB_TIME_ISLAND), "时光岛");
         assert_eq!(settings_tab_module(SETTINGS_TAB_TIME_ISLAND), Some(crate::app::TIME_ISLAND_PAGE));
@@ -1842,7 +1847,7 @@ fn paint_wireless_settings_icon(ui:&egui::Ui,rect:egui::Rect,icon:egui::ImageSou
 /// 设置分页对应的功能模块（页面序号）；通用、外观、位置、消息提醒、关于、页面管理不属于任何模块。
 pub(crate) fn settings_tab_module(tab:usize)->Option<usize>{
     use crate::app::*;
-    match tab {1=>Some(MUSIC_PAGE),2=>Some(FOCUS_PAGE),3=>Some(WATER_PAGE),4=>Some(TODO_PAGE),5=>Some(SHELF_PAGE),7=>Some(MAIL_PAGE),8=>Some(CALENDAR_PAGE),11=>Some(QUOTA_PAGE),12=>Some(WEATHER_PAGE),15=>Some(PERFORMANCE_PAGE),SETTINGS_TAB_WIRELESS=>Some(BLUETOOTH_PAGE),SETTINGS_TAB_TIME_ISLAND=>Some(TIME_ISLAND_PAGE),_=>None}
+match tab {1=>Some(MUSIC_PAGE),2=>Some(FOCUS_PAGE),3=>Some(WATER_PAGE),4=>Some(TODO_PAGE),5=>Some(SHELF_PAGE),7=>Some(MAIL_PAGE),8=>Some(CALENDAR_PAGE),11=>Some(QUOTA_PAGE),12=>Some(WEATHER_PAGE),15=>Some(PERFORMANCE_PAGE),SETTINGS_TAB_WIRELESS=>Some(BLUETOOTH_PAGE),SETTINGS_TAB_TIME_ISLAND=>Some(TIME_ISLAND_PAGE),SETTINGS_TAB_TWOFA=>Some(TWOFA_PAGE),_=>None}
 }
 
 pub(crate) fn settings_label(ui:&mut egui::Ui,text:&str){
@@ -2204,6 +2209,10 @@ fn setting_choices(ui:&mut egui::Ui,title:&str,value:&mut u32,values:[u32;3],uni
     let options:Vec<(u32,&str)>=values.iter().zip(labels.iter()).map(|(v,l)|(*v,l.as_str())).collect();
     settings_control_row_right(ui,title,|ui|{settings_segmented(ui,value,&options,62.0);});
 }
+/// 带文字档位的分段选项（例如「实时」）。数值和标签分开给，方便一档不是一个整数。
+fn setting_choices_text(ui:&mut egui::Ui,title:&str,value:&mut u32,options:&[(u32,&str)],item_w:f32){
+    settings_control_row_right(ui,title,|ui|{settings_segmented(ui,value,options,item_w);});
+}
 /// 设置页分页序号。岛上入口和测试按序号跳转。
 pub(crate) const SETTINGS_TAB_APPEARANCE: usize = 13;
 pub(crate) const SETTINGS_TAB_POSITION: usize = 14;
@@ -2214,10 +2223,12 @@ pub(crate) const SETTINGS_TAB_PLUGINS: usize = 17;
 #[cfg(feature="sdk-js")]
 pub(crate) const SETTINGS_TAB_PLUGIN_DETAIL: usize = 18;
 pub(crate) const SETTINGS_TAB_TIME_ISLAND: usize = 19;
+/// 验证器页（本分支独有）：追加在上游所有分页之后，不占用插件页 17 / 18 与时光岛 19。
+pub(crate) const SETTINGS_TAB_TWOFA: usize = 20;
 /// 侧栏：一项就是一页，不再有页内子标签。专注与健康（2、3）、待办与置物（4、5）各合成一页；
 /// 插件和关于固定在左下角，上方一条细线和功能页分开。
 /// 第四列是这一项之前的分组标题。
-fn settings_groups()->[(&'static str,usize,usize,&'static str);16 + cfg!(feature="sdk-js") as usize] {
+fn settings_groups()->[(&'static str,usize,usize,&'static str);17 + cfg!(feature="sdk-js") as usize] {
     [
         (crate::tr!("通用", "General"),0,0,crate::tr!("岛仔", "Daozai")),
         (crate::tr!("外观", "Appearance"),SETTINGS_TAB_APPEARANCE,SETTINGS_TAB_APPEARANCE,""),
@@ -2234,6 +2245,7 @@ fn settings_groups()->[(&'static str,usize,usize,&'static str);16 + cfg!(feature
         (crate::tr!("时光岛", "Time Isle"),SETTINGS_TAB_TIME_ISLAND,SETTINGS_TAB_TIME_ISLAND,""),
         (crate::tr!("系统性能", "Performance"),15,15,""),
         (crate::tr!("无线设备", "Wireless Devices"),SETTINGS_TAB_WIRELESS,SETTINGS_TAB_WIRELESS,""),
+        (crate::tr!("验证器", "Two-factor"),SETTINGS_TAB_TWOFA,SETTINGS_TAB_TWOFA,""),
         #[cfg(feature="sdk-js")]
         (crate::tr!("插件", "Plugins"),SETTINGS_TAB_PLUGINS,SETTINGS_TAB_PLUGINS,""),
         (crate::tr!("关于", "About"),9,9,""),
@@ -3223,6 +3235,7 @@ impl App {
             8=>egui::include_image!("../assets/settings-icons/system/calendar.svg"),
             SETTINGS_TAB_APPEARANCE=>egui::include_image!("../assets/settings-icons/system/appearance.svg"),
             SETTINGS_TAB_POSITION=>egui::include_image!("../assets/settings-icons/system/position.svg"),
+            SETTINGS_TAB_TWOFA=>egui::include_image!("../assets/settings-icons/system/twofa.svg"),
             #[cfg(feature="sdk-js")]
             SETTINGS_TAB_PLUGINS=>egui::include_image!("../assets/settings-icons/system/shelf.svg"),
             _=>egui::include_image!("../assets/settings-icons/system/about.svg"),
@@ -3641,6 +3654,9 @@ impl App {
                             self.plugins.settings(ui,"quota",on);
                         });
                     }
+                    SETTINGS_TAB_TWOFA=>{
+                        self.twofa_settings(ui);
+                    }
                     SETTINGS_TAB_PAGES=>{
                         ui.label(egui::RichText::new(crate::tr!("选择需要的页面和状态组件。", "Choose which pages and status items to show.")).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
                         // 岛上显示：收起时的常驻内容在这里统一排序和开关；岛上歌词属于音乐的显示方式，在音乐页设置。
@@ -3676,7 +3692,7 @@ impl App {
                             if self.plugins.page_shortcut_settings(ui,&mut self.settings.show_page_shortcuts,&mut self.settings.hide_page_arrows) {
                                 ui.separator();
                             }
-                            let descriptions:[&str;crate::app::PAGE_NAMES.len()]=[crate::tr!("播放控制与同步歌词", "Playback controls and synced lyrics"),crate::tr!("番茄钟与休息计时", "Pomodoro and break timers"),crate::tr!("喝水与久坐提醒", "Hydration and stand-up alerts"),crate::tr!("临时收纳文件位置", "Temporarily hold files"),crate::tr!("任务清单与到期提醒", "Task lists and due alerts"),crate::tr!("邮件摘要与验证码", "Mail summaries and verification codes"),crate::tr!("Agent 剩余额度和账号切换", "Remaining AI usage and account switching"),crate::tr!("月历、邮件邀请与工作日程", "Calendar, email invitations, and work events"),crate::tr!("当地天气与七日预报", "Local weather and a seven-day forecast"),crate::tr!("处理器、显卡、内存、网络与磁盘", "CPU, GPU, memory, network, and disk"),crate::tr!("蓝牙设备连接状态与多来源电量", "Bluetooth connection status and battery levels"),crate::tr!("拖动时间轴，查看天气与安排", "Drag through forecasts and plans"),crate::tr!("日程、待办、文件和剪贴板放在一页", "Schedule, tasks, files and clipboard in one page")];
+let descriptions:[&str;crate::app::PAGE_NAMES.len()]=[crate::tr!("播放控制与同步歌词", "Playback controls and synced lyrics"),crate::tr!("番茄钟与休息计时", "Pomodoro and break timers"),crate::tr!("喝水与久坐提醒", "Hydration and stand-up alerts"),crate::tr!("临时收纳文件位置", "Temporarily hold files"),crate::tr!("任务清单与到期提醒", "Task lists and due alerts"),crate::tr!("邮件摘要与验证码", "Mail summaries and verification codes"),crate::tr!("Agent 剩余额度和账号切换", "Remaining AI usage and account switching"),crate::tr!("月历、邮件邀请与工作日程", "Calendar, email invitations, and work events"),crate::tr!("当地天气与七日预报", "Local weather and a seven-day forecast"),crate::tr!("处理器、显卡、内存、网络与磁盘", "CPU, GPU, memory, network, and disk"),crate::tr!("蓝牙设备连接状态与多来源电量", "Bluetooth connection status and battery levels"),crate::tr!("拖动时间轴，查看天气与安排", "Drag through forecasts and plans"),crate::tr!("日程、待办、文件和剪贴板放在一页", "Schedule, tasks, files and clipboard in one page"),crate::tr!("两步验证动态码，点击复制", "Two-factor codes. Click to copy.")];
                             settings_hint(ui,crate::tr!("拖动左侧手柄调整岛上顺序。关闭后暂停后台运行，保留已有数据。选择「关闭并隐藏」可从设置左栏收起入口，合并入口需隐藏组内所有功能。", "Drag the handles to reorder pages. Turning a feature off pauses it and keeps its data. To hide a group from the sidebar, hide all its features."));
                             use crate::model::OrderedPage;
                             #[derive(Clone)]
@@ -4520,12 +4536,14 @@ impl App {
                         ui.add_enabled_ui(on,|ui|{
                         settings_label(ui,crate::tr!("设置", "Settings"));
                         settings_card(ui,|ui|{
-                            settings_search_focus::row(ui, Target::VerificationOnly, |ui| setting_row(ui,crate::tr!("仅提醒验证码邮件", "Only Alert for Verification Codes"),crate::tr!("所有邮箱共用。其他邮件静默收进列表，可随时查看。", "Applies to all accounts. Other mail still appears in the inbox."),&mut self.settings.mail_code_only_notifications));
+settings_search_focus::row(ui, Target::VerificationOnly, |ui| setting_row(ui,crate::tr!("仅提醒验证邮件", "Only Alert for Verification Mail"),crate::tr!("验证码或验证链接邮件才提醒；其他邮件静默收进列表，可随时查看。", "Only verification codes and links alert you. Other mail still appears in the inbox."),&mut self.settings.mail_code_only_notifications));
                             ui.separator();
                             settings_search_focus::row(ui, Target::VerificationHighlight, |ui| setting_row(ui,crate::tr!("验证码高亮", "Highlight Verification Codes"),crate::tr!("识别到验证码时在岛上放大显示，点击即复制", "Show a large code on the island. Click to copy."),&mut self.settings.mail_code));
                             ui.separator();
+                            setting_row(ui,crate::tr!("验证时自动弹出邮件", "Open Mail for Verification"),crate::tr!("收到验证码或验证链接时，岛仔自动切到邮件页并展开，点击即可复制或打开链接", "When a code or verification link arrives, open the mail page and expand it. Click to copy the code or open the link."),&mut self.settings.mail_auto_open);
+                            ui.separator();
                             ui.add_enabled_ui(self.settings.mail_code,|ui|{
-                                settings_search_focus::row(ui, Target::HiddenCodes, |ui| setting_row(ui,crate::tr!("避让时弹出验证码", "Show Codes While Hidden"),crate::tr!("自动避让时短暂显示新收到的验证码，点击即可复制", "Briefly show new codes even when the island hides automatically. Click to copy."),&mut self.settings.mail_code_popup));
+settings_search_focus::row(ui, Target::HiddenCodes, |ui| setting_row(ui,crate::tr!("避让时弹出验证码", "Show Codes While Hidden"),crate::tr!("自动避让时短暂显示新收到的验证码，点击即可复制；需要开启「浏览器前台时极简」", "Briefly show new codes even when the island hides automatically. Requires the browser minimal mode. Click to copy."),&mut self.settings.mail_code_popup));
                             });
                             ui.separator();
                             let sync_before=self.settings.mail_sync_operations;
@@ -4543,10 +4561,10 @@ impl App {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui.button(crate::tr!("在日程中设置 ›", "Open Calendar Settings ›")).clicked(){self.settings_tab=8;}});
                             });
                             settings_advanced(ui,"settings-mail-advanced",|ui|{
-                                settings_search_focus::row(ui, Target::HideCodes, |ui| setting_choices(ui,crate::tr!("验证码隐藏", "Hide Codes"),&mut self.settings.mail_code_hide_seconds,[30,60,300],crate::tr!("秒", "s")));
-                                settings_hint(ui,crate::tr!("明确有效时长更短时提前隐藏；隐藏不代表失效，主动查看后 15 秒再次隐藏。", "Codes with a shorter expiration hide sooner. Revealed codes hide again after 15 seconds."));
-                                settings_search_focus::row(ui, Target::MailCheckInterval, |ui| setting_choices(ui,crate::tr!("检查间隔", "Check Interval"),&mut self.settings.mail_interval,[60,120,300],crate::tr!("秒", "s")));
-                                settings_hint(ui,crate::tr!("支持推送的邮箱实时收信；间隔只用于不支持推送的邮箱。", "Accounts with push get mail in real time. This interval applies to the other accounts."));
+settings_search_focus::row(ui, Target::HideCodes, |ui| setting_choices(ui,crate::tr!("验证码隐藏", "Hide Codes"),&mut self.settings.mail_code_hide_seconds,[15,60,300],crate::tr!("秒", "s")));
+                                settings_hint(ui,crate::tr!("验证码或验证链接卡片到点自动收起，岛体同时收回；邮件里写明更短有效期时提前隐藏。隐藏不代表失效，主动查看后 15 秒再次隐藏。", "Codes and verification-link cards hide automatically when they expire, and the island collapses too. A shorter validity stated in the mail hides them sooner. Hiding does not invalidate a code; viewing it hides it again after 15 seconds."));
+                                settings_search_focus::row(ui, Target::MailCheckInterval, |ui| setting_choices_text(ui,crate::tr!("检查间隔", "Check Interval"),&mut self.settings.mail_interval,&[(10,crate::tr!("实时", "Real-time")),(60,crate::tr!("60 秒", "60 s")),(120,crate::tr!("120 秒", "120 s")),(300,crate::tr!("300 秒", "300 s"))],56.0));
+                                settings_hint(ui,crate::tr!("支持推送的邮箱始终实时收信；「实时」每 10 秒检查一次，其余档位只用于不支持推送的邮箱。", "Accounts with push get mail in real time. Real-time checks every 10 seconds; other intervals apply to accounts without push."));
                             });
                         });
                         ui.horizontal(|ui|{
@@ -4562,7 +4580,14 @@ impl App {
                                 let status=self.mail.status_of(&email).label();
                                 let mut on=self.mail.accounts[i].enabled;
                                 if i>0{ui.separator();}
-                                ui.label(egui::RichText::new(&email).size(13.0).color(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41))));
+                                // 点邮箱地址即复制：地址是这行里最常被拿走的内容，不额外挤一个按钮。
+                                let copy_id=ui.make_persistent_id(("mail-email-copy",i));
+                                let copied=ui.data(|d|d.get_temp::<f64>(copy_id)).is_some_and(|at|self.t-at<1.6);
+                                let text=if copied{"已复制".to_string()}else{email.clone()};
+                                let color=if copied{settings_color(ctx,Color32::from_rgb(120,215,170),Color32::from_rgb(24,120,80))}else{settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41))};
+                                let row=ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(color)).sense(egui::Sense::click())).on_hover_text("点击复制邮箱地址");
+                                if row.hovered(){ctx.set_cursor_icon(egui::CursorIcon::PointingHand);}
+                                if row.clicked(){self.pending.push(Cmd::Copy(email.clone()));ui.data_mut(|d|d.insert_temp(copy_id,self.t));ctx.request_repaint_after(std::time::Duration::from_millis(400));}
                                 ui.label(egui::RichText::new(format!("{} · {}",provider.label(),status)).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
                                 if provider != crate::mail::Provider::Microsoft
                                     && mail_connection_choice(ui, ("mail-account-connection", email.as_str()), &mut self.mail.accounts[i].use_windows_proxy)
@@ -4577,6 +4602,47 @@ impl App {
                                     ui.label(egui::RichText::new(crate::tr!("启用", "Enabled")).size(12.0).color(settings_color(ctx,Color32::from_gray(190),Color32::from_gray(65))));
                                     if switch(ui,&mut on){self.mail.accounts[i].enabled=on;changed=true;}
                                 });
+                            }
+                            // 导出含明文授权码，先让用户确认一步，再写文件并定位到资源管理器。
+                            // Outlook / Hotmail 用浏览器登录，本机只有 refresh token、没有授权码，不参与导出。
+                            if !self.mail.accounts.is_empty(){
+                                ui.separator();
+                                let confirm_id=ui.make_persistent_id("mail-export-confirm");
+                                let result_id=ui.make_persistent_id("mail-export-result");
+                                let confirming=ui.data(|d|d.get_temp::<bool>(confirm_id)).unwrap_or(false);
+                                let exportable=crate::mail::exportable(&self.mail.accounts).len();
+                                let skipped=self.mail.accounts.len()-exportable;
+                                if exportable==0{
+                                    ui.label(egui::RichText::new(format!("这 {skipped} 个邮箱都用浏览器登录，本机没有授权码，不需要导出")).size(11.5).color(settings_color(ctx,Color32::from_gray(195),Color32::from_gray(60))));
+                                }else if !confirming{
+                                    ui.horizontal_wrapped(|ui|{
+                                        if ui.button("导出邮箱与授权码").clicked(){ui.data_mut(|d|d.insert_temp(confirm_id,true));}
+                                        let note=if skipped>0{format!("导出为文本文件，保存在数据目录的 exports 文件夹；{skipped} 个 Outlook / Hotmail 无授权码，不导出")}else{"导出为文本文件，保存在数据目录的 exports 文件夹".to_string()};
+                                        ui.label(egui::RichText::new(note).size(11.5).color(settings_color(ctx,Color32::from_gray(195),Color32::from_gray(60))));
+                                    });
+                                }else{
+                                    let warning=if skipped>0{format!("将把 {exportable} 个邮箱的授权码以明文写入本机文件（跳过 {skipped} 个 Outlook / Hotmail），确认导出？")}else{format!("将把 {exportable} 个邮箱的授权码以明文写入本机文件，确认导出？")};
+                                    ui.label(egui::RichText::new(warning).size(12.0).color(settings_color(ctx,Color32::from_rgb(235,180,90),Color32::from_rgb(150,90,20))));
+                                    ui.horizontal(|ui|{
+                                        if ui.button("确认导出").clicked(){
+                                            let report=crate::mail::export(&self.mail.accounts);
+                                            ui.data_mut(|d|d.insert_temp(confirm_id,false));
+                                            match report{
+                                                Ok(export)=>{
+                                                    let missing=if export.missing>0{format!("，{} 个未取到授权码",export.missing)}else{String::new()};
+                                                    let skipped=if export.skipped>0{format!("，跳过 {} 个浏览器登录账号",export.skipped)}else{String::new()};
+                                                    ui.data_mut(|d|d.insert_temp(result_id,(format!("已导出 {} 个邮箱{missing}{skipped}：{}",export.accounts,export.path.display()),self.t)));
+                                                    self.pending.push(Cmd::Reveal(export.path));
+                                                }
+                                                Err(error)=>{ui.data_mut(|d|d.insert_temp(result_id,(format!("导出失败：{error}"),self.t)));}
+                                            }
+                                        }
+                                        if ui.button("取消").clicked(){ui.data_mut(|d|d.insert_temp(confirm_id,false));}
+                                    });
+                                }
+                                if let Some((text,_))=ui.data(|d|d.get_temp::<(String,f64)>(result_id)).filter(|(_,at)|self.t-*at<10.0){
+                                    ui.label(egui::RichText::new(text).size(11.5).color(settings_color(ctx,Color32::from_gray(210),Color32::from_gray(55))));
+                                }
                             }
                             if changed{self.mail_accounts_changed();}
                             if let Some(i)=remove{
@@ -4602,11 +4668,24 @@ impl App {
                                                     if !self.mail.note.is_empty(){ui.add_space(3.0);ui.add(egui::Label::new(egui::RichText::new(&self.mail.note).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75)))).wrap());}
                         });
                         });
+                        // 浏览器登录在后台线程等待回调，这里每帧取一次结果。
+                        if let Some(rx)=self.mail.form.signin.take(){
+                            match rx.try_recv(){
+                                Ok(Ok(signed))=>{
+                                    if !signed.email.is_empty(){self.mail.form.email=signed.email;}
+                                    self.mail.form.password=signed.refresh;
+                                    self.mail.note=format!("{}：Microsoft 登录完成，点「保存并开始监控」",self.mail.form.email);
+                                }
+                                Ok(Err(error))=>self.mail.note=error,
+                                Err(std::sync::mpsc::TryRecvError::Empty)=>self.mail.form.signin=Some(rx),
+                                Err(std::sync::mpsc::TryRecvError::Disconnected)=>self.mail.note="浏览器登录线程意外结束，请重试".into(),
+                            }
+                        }
                         #[cfg(feature="sdk-js")]
                         self.plugins.settings(ui,"mail",on);
                         // 添加邮箱：一次性的长表单放进弹窗，页面上只保留账号列表。
                         let form_id=egui::Id::new("settings-mail-add");
-                        if add_mail {self.mail.form.open=true;}
+                        if add_mail {self.mail.form.open=true;self.mail.note.clear();}
                         if self.mail.form.open {
                             let mut close=false;
                             let modal=egui::Modal::new(form_id).frame(settings_modal_frame(ctx)).backdrop_color(Color32::from_black_alpha(110)).show(ctx,|ui|{
@@ -4631,7 +4710,6 @@ impl App {
                                 settings_control_row(ui,crate::tr!("TLS 端口", "TLS Port"),80.0,|ui|{ui.add(egui::DragValue::new(&mut self.mail.form.custom.port).range(1..=65535))});
                                 settings_control_row(ui,crate::tr!("登录用户名", "Username"),80.0,|ui|{ui.add(egui::TextEdit::singleline(&mut self.mail.form.custom.username).vertical_align(egui::Align::Center).hint_text(crate::tr!("留空使用邮箱地址", "Leave blank to use your email address")))});
                             }
-                            if !microsoft{
                             let input_width=(ui.available_width()-56.0-48.0-2.0*ui.spacing().item_spacing.x).max(100.0);
                             settings_control_row(ui,crate::tr!("邮箱", "Email"),56.0,|ui|{
                                 ui.add_sized([input_width,30.0],egui::TextEdit::singleline(&mut self.mail.form.email).vertical_align(egui::Align::Center).hint_text(crate::tr!("输入邮箱地址", "Enter email address")))
@@ -4649,14 +4727,35 @@ impl App {
                                 enabled: true,
                                 use_windows_proxy: self.mail.form.use_windows_proxy,
                             };
-                            let unsupported=target.requires_microsoft_oauth();
-                            if unsupported{ui.add(egui::Label::new(crate::mail::Provider::Microsoft.hint()).wrap());}
-                            ui.add_enabled_ui(!unsupported,|ui|{
-                            settings_control_row(ui,crate::tr!("授权码", "App Password"),56.0,|ui|{
-                                let field=ui.add_sized([input_width,30.0],egui::TextEdit::singleline(&mut self.mail.form.password).vertical_align(egui::Align::Center).password(!self.mail.form.show).hint_text(crate::tr!("输入邮箱授权码", "Enter mail app password")));
-                                if ui.add_sized([48.0,30.0],egui::Button::new(if self.mail.form.show{crate::tr!("隐藏", "Hide")}else{crate::tr!("显示", "Show")})).clicked(){self.mail.form.show=!self.mail.form.show;}
-                                field
-                            });
+                            if microsoft{
+                                let pending=self.mail.form.signin.is_some();
+                                let signed=!self.mail.form.password.is_empty();
+                                ui.horizontal(|ui|{
+                                    if ui.add_enabled(!pending,egui::Button::new(if pending{"等待浏览器…"}else{"用浏览器登录 Microsoft"})).clicked(){
+                                        let email=self.mail.form.email.trim().to_string();
+                                        if !email.contains('@'){self.mail.note="请先填邮箱地址".into();}
+                                        else{match crate::microsoft_oauth::begin(&email){
+                                            Ok(flow)=>{
+                                                let url=flow.url().to_string();
+                                                self.pending.push(Cmd::OpenUrl(url));
+                                                let (tx,rx)=std::sync::mpsc::channel();
+                                                std::thread::spawn(move||{let _=tx.send(crate::microsoft_oauth::wait(flow));});
+                                                self.mail.form.signin=Some(rx);
+                                                self.mail.note="已打开浏览器，请登录并同意授权…".into();
+                                            }
+                                            Err(error)=>self.mail.note=error,
+                                        }}
+                                    }
+                                    ui.label(egui::RichText::new(if pending{"浏览器里完成后自动回到这里"}else if signed{"已取得登录，点保存"}else{"不需要授权码"}).size(11.5).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
+                                });
+                            }else{
+                                if let Err(error)=target.endpoint(){ui.add(egui::Label::new(error).wrap());}
+                                settings_control_row(ui,crate::tr!("授权码", "App Password"),56.0,|ui|{
+                                    let field=ui.add_sized([input_width,30.0],egui::TextEdit::singleline(&mut self.mail.form.password).vertical_align(egui::Align::Center).password(!self.mail.form.show).hint_text(crate::tr!("输入邮箱授权码", "Enter mail app password")));
+                                    if ui.add_sized([48.0,30.0],egui::Button::new(if self.mail.form.show{crate::tr!("隐藏", "Hide")}else{crate::tr!("显示", "Show")})).clicked(){self.mail.form.show=!self.mail.form.show;}
+                                    field
+                                });
+                            }
                             ui.horizontal(|ui|{
                                 let test = ui.button(crate::tr!("测试连接", "Test Connection")).clicked();
                                 let save = ui.button(crate::tr!("保存并开始监控", "Save and Connect")).clicked();
@@ -4664,7 +4763,7 @@ impl App {
                                     let email = target.email.clone();
                                     if !email.contains('@'){self.mail.note=crate::tr!("请先填邮箱地址", "Enter an email address.").into();}
                                     else if let Err(error)=target.endpoint(){self.mail.note=error;}
-                                    else if self.mail.form.password.is_empty(){self.mail.note=crate::tr!("请先填授权码（不是邮箱登录密码）", "Enter an app password or authorization code.").into();}
+                                    else if self.mail.form.password.is_empty(){self.mail.note=if microsoft{crate::tr!("请先点「用浏览器登录 Microsoft」", "Sign in with Microsoft in the browser first.").into()}else{crate::tr!("请先填授权码（不是邮箱登录密码）", "Enter an app password or authorization code.").into()};}
                                     else if test {
                                         self.mail.testing=Some(email.clone());
                                         self.mail.note=crate::tr!("{email}：正在测试连接…", "{email}: Testing connection…";);
@@ -4682,18 +4781,22 @@ impl App {
                                     }
                                 }
                             });
-                            ui.label(egui::RichText::new(crate::tr!("授权码存储在 Windows 凭据管理器中。", "App passwords are stored in Windows Credential Manager.")).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
-                            });
+                            // 测试连接、保存与浏览器登录的提示必须画在弹窗里：写在背后的账号列表会被遮罩挡住，等于没提示。
+                            if !self.mail.note.is_empty(){
+                                let failed=self.mail.note.contains("失败")||self.mail.note.contains("无法")||self.mail.note.contains("请先")||self.mail.note.contains("意外");
+                                let color=if failed{settings_color(ctx,Color32::from_rgb(240,96,96),Color32::from_rgb(184,34,34))}else{settings_color(ctx,Color32::from_gray(200),Color32::from_gray(55))};
+                                ui.add(egui::Label::new(egui::RichText::new(&self.mail.note).size(12.0).color(color)).wrap());
                             }
-                                                    if !self.mail.note.is_empty(){ui.add_space(3.0);ui.add(egui::Label::new(egui::RichText::new(&self.mail.note).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75)))).wrap());}
+                            ui.label(egui::RichText::new(if microsoft{"登录凭据（refresh token）保存在 Windows 凭据管理器中。"}else{"授权码存储在 Windows 凭据管理器中。"}).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
+                            ui.label(egui::RichText::new("图片中的验证码请在邮箱查看。").size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
                             });
                             // 保存后弹窗保持打开，结果和「测试连接」都在这里；用户自己关闭。
                             if close || modal.should_close() {
                                 self.mail.form.open = false;
                                 self.mail.form.use_windows_proxy = false;
                             }
+                            }
                         }
-                    }
                     8=>{
                         ui.spacing_mut().item_spacing.y=4.0;
                         let mut open_add=false;
