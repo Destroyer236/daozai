@@ -196,17 +196,12 @@ pub(crate) fn status_scroll_area(
 pub(crate) fn draw_status_page(
     c: &Card,
     id: &str,
-    status: Option<&PluginStatus>,
-    health: StatusHealth,
+    status: &PluginStatus,
     layout: Option<&StatusLayout>,
     backdrop: StatusBackdrop,
     privacy_blocked: bool,
     paint_canvas: Option<&mut CanvasPaint<'_>>,
 ) {
-    let Some(status) = status.filter(|_| health == StatusHealth::Ready) else {
-        draw_unavailable(c, health);
-        return;
-    };
     let privacy = SensitiveValues::new(id, privacy_blocked);
     if layout.is_none_or(canvas_only) && status.canvas.is_some() {
         draw_full_canvas(c, status, layout, backdrop, paint_canvas, None);
@@ -966,17 +961,11 @@ fn draw_lines(c: &Card, text: &str, x: f32, y: f32, width: f32, color: Color32) 
     }
 }
 
-fn draw_unavailable(c: &Card, health: StatusHealth) {
+pub(crate) fn draw_unavailable(c: &Card, health: StatusHealth, source_hint: Option<&str>) {
     let (name, hint, color) = match health {
         StatusHealth::Waiting | StatusHealth::Ready => (crate::tr!("等待数据", "Waiting for data"), None, theme::DIM),
-        StatusHealth::Unconfigured => {
-            (crate::tr!("等待数据源授权", "Waiting for source authorization"), Some(crate::tr!("可在插件设置中授权读取", "Grant read access in plugin settings")), theme::DIM)
-        }
-        StatusHealth::Offline => (
-            crate::tr!("数据源失联", "Data source unreachable"),
-            Some(crate::tr!("检查已授权的文件或本机接口", "Check the authorized file or local endpoint")),
-            theme::ORANGE,
-        ),
+        StatusHealth::Unconfigured => (crate::tr!("等待数据源授权", "Waiting for source authorization"), source_hint, theme::DIM),
+        StatusHealth::Offline => (crate::tr!("数据源失联", "Data source unreachable"), source_hint, theme::ORANGE),
         StatusHealth::Stale => (crate::tr!("状态已过期", "Status expired"), None, theme::ORANGE),
         StatusHealth::Invalid => (crate::tr!("状态数据格式无效", "Invalid status data"), None, theme::ORANGE),
         StatusHealth::CanvasInvalid => (crate::tr!("插件画面有误", "Plugin display error"), None, theme::ORANGE),
@@ -1000,4 +989,26 @@ fn draw_message(c: &Card, name: &str, hint: Option<&str>, color: Color32) {
             H::Center,
         );
     }
+}
+
+#[cfg(all(windows, feature = "sdk-js"))]
+pub(crate) fn recover(c: &Card, id: &str, retry: Option<u64>, settings: bool, blocked: bool) -> (bool, bool) {
+    let button = |x: f32, key: &str, label: &str, enabled: bool| {
+        let width = 136.0;
+        let clicked = c.live && !blocked && enabled && c.hit(x, 140.0, width, 28.0, ("plugin-recovery", id, key)).clicked();
+        c.fill(x, 140.0, width, 28.0, 8.0, theme::CARD);
+        c.centered_text(x + width / 2.0, 154.0, label, size::BODY, W::Semibold,
+            if enabled { theme::WHITE } else { theme::DIM }, H::Center);
+        clicked
+    };
+    let center = LEFT + WIDTH / 2.0;
+    let both = retry.is_some() && settings;
+    let again = retry.is_some_and(|wait| {
+        let label = if wait == 0 { crate::tr!("重新尝试", "Retry").to_owned() }
+            else { crate::tr!("{} 秒后重试", "Retry in {}s"; wait) };
+        button(center - if both { 141.0 } else { 68.0 }, "retry", &label, wait == 0)
+    });
+    let connect = settings && button(center + if both { 5.0 } else { -68.0 }, "settings",
+        crate::tr!("连接设置", "Connection"), true);
+    (again, connect)
 }

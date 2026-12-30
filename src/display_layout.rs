@@ -6,7 +6,7 @@ pub const DEFAULT_INTERACTION_INTERVAL:Duration=Duration::from_nanos(16_666_667)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds { pub left:i32, pub top:i32, pub right:i32, pub bottom:i32 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Display { pub id:String, pub label:String, pub bounds:Bounds,
     pub work:Bounds,
     /// 本屏底边注册的自动隐藏栏窗口句柄，0 表示没有。
@@ -189,6 +189,56 @@ pub fn connected()->Vec<Display>{
     displays.sort_by(|a,b|a.label.cmp(&b.label));displays
 }
 
+/// 远程切换显示器时驱动和任务栏查询可能阻塞。首次定位后仅在后台重新枚举。
+#[cfg(windows)]
+pub struct DisplayRefresh {
+    request: std::sync::mpsc::SyncSender<bool>,
+    result: std::sync::mpsc::Receiver<Vec<Display>>,
+    active: bool,
+    invalidate: bool,
+}
+
+#[cfg(windows)]
+impl DisplayRefresh {
+    pub fn start(initial:&[Display], wake:impl Fn()+Send+'static)->Self {
+        let (request,rx)=std::sync::mpsc::sync_channel(1);
+        let (tx,result)=std::sync::mpsc::sync_channel(1);
+        let mut previous=initial.to_vec();
+        std::thread::Builder::new().name("daozai-displays".into()).spawn(move||{
+            while let Ok(invalidate)=rx.recv() {
+                // 刷新率缓存属于执行枚举的线程。
+                if invalidate {invalidate_refresh_rates();}
+                let next=connected();
+                let changed=!next.is_empty() && next!=previous;
+                if changed {previous.clone_from(&next);}
+                if tx.send(next).is_err() {break;}
+                if changed || invalidate {wake();}
+            }
+        }).ok();
+        Self { request, result, active:false, invalidate:false }
+    }
+
+    pub fn update(&mut self, displays:&mut Vec<Display>, due:bool, changed:bool)->bool {
+        self.invalidate|=changed;
+        let mut updated=false;
+        if self.active {
+            if let Ok(next)=self.result.try_recv() {
+                self.active=false;
+                // 枚举期间发生过换屏就丢弃旧结果，连续通知只补查一次。
+                if !self.invalidate && !next.is_empty() && *displays!=next {
+                    *displays=next;
+                    updated=true;
+                }
+            }
+        }
+        if !self.active && (due || self.invalidate) && self.request.try_send(self.invalidate).is_ok() {
+            self.active=true;
+            self.invalidate=false;
+        }
+        updated
+    }
+}
+
 #[cfg(not(windows))]
 pub fn connected()->Vec<Display>{Vec::new()}
 
@@ -222,25 +272,49 @@ pub fn island_origin_offset(m:Bounds, island_width:f32, scale:f32, offset:f32)->
     Some(((x as f64+shift).clamp(i32::MIN as f64,i32::MAX as f64) as i32,y))
 }
 
+/// 岛体窗口的透明画布，逻辑点。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Canvas {
+    /// 上下停靠时用来放岛体的宽度，右侧另有通知空间。
+    pub width: f32,
+    pub height: f32,
+    /// 左右停靠时的宽和高。
+    pub side: (f32, f32),
+    /// 上下停靠时岛体中心到屏幕边的预留。
+    pub half_extent: f32,
+}
+
+impl Canvas {
+    #[cfg(test)]
+    pub fn sized(width: f32) -> Self {
+        Self { width, height: crate::app::WIN_H, side: (crate::side_dock::SIDE_W, crate::side_dock::SIDE_H), half_extent: horizontal_half_extent(width) }
+    }
+}
+
+#[cfg(test)]
 pub fn horizontal_origin(m:Bounds,dock:crate::model::Dock,scale:f32,offset:f32)->Option<(i32,i32)> {
     horizontal_origin_for_width(m,dock,scale,offset,crate::app::WIN_W)
 }
 
-pub fn horizontal_origin_for_width(
-    m: Bounds, dock: crate::model::Dock, scale: f32, offset: f32, horizontal_width: f32,
-) -> Option<(i32, i32)> {
+#[cfg(test)]
+pub fn horizontal_origin_for_width(m: Bounds, dock: crate::model::Dock, scale: f32, offset: f32, width: f32) -> Option<(i32, i32)> {
+    canvas_origin(m, dock, scale, offset, &Canvas::sized(width))
+}
+
+pub fn canvas_origin(m: Bounds, dock: crate::model::Dock, scale: f32, offset: f32, canvas: &Canvas) -> Option<(i32, i32)> {
+    let horizontal_width = canvas.width;
     let (x,y)=if horizontal_width > crate::app::WIN_W {
         if m.right<=m.left || m.bottom<=m.top || !scale.is_finite() || scale<=0.0
             || !horizontal_width.is_finite() {return None;}
         let span=(m.right as f64-m.left as f64)/2.0;
-        let half=horizontal_half_extent(horizontal_width) as f64*scale as f64;
+        let half=canvas.half_extent as f64*scale as f64;
         let offset=if offset.is_finite(){offset.clamp(-1.0,1.0)}else{0.0};
-        let x=m.left as f64+span+(span-half).max(0.0)*offset as f64-half;
+        let x=m.left as f64+span+(span-half).max(0.0)*offset as f64-horizontal_width as f64*scale as f64/2.0;
         (x.round() as i32,m.top)
     } else {
         island_origin_offset(m,crate::app::WIN_W,scale,offset)?
     };
-    let y=if dock==crate::model::Dock::Bottom {m.bottom-(crate::app::WIN_H*scale).round() as i32}else{y};
+    let y=if dock==crate::model::Dock::Bottom {m.bottom-(canvas.height*scale).round() as i32}else{y};
     Some((x,y))
 }
 
@@ -543,6 +617,34 @@ mod offset_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn display_refresh_keeps_last_layout_and_coalesces_changes_while_busy() {
+        use std::sync::mpsc::sync_channel;
+        let (request,requests)=sync_channel(1);
+        let (tx,result)=sync_channel(1);
+        let mut refresh=DisplayRefresh{request,result,active:false,invalidate:false};
+        let b=Bounds{left:0,top:0,right:1920,bottom:1080};
+        let first=Display{id:"a".into(),label:"内屏".into(),bounds:b,work:b,auto_bottom:0,primary:true,dpi:96,refresh_millihertz:60_000};
+        let next=Display{dpi:144,refresh_millihertz:144_000,..first.clone()};
+        let mut displays=vec![first.clone()];
+        assert!(!refresh.update(&mut displays,true,false));
+        assert_eq!(requests.try_recv(),Ok(false));
+        for _ in 0..200 {assert!(!refresh.update(&mut displays,true,true));}
+        assert!(requests.try_recv().is_err());
+        tx.try_send(vec![next.clone()]).unwrap();
+        assert!(!refresh.update(&mut displays,false,false));
+        assert_eq!(requests.try_recv(),Ok(true));
+        tx.try_send(Vec::new()).unwrap();
+        assert!(!refresh.update(&mut displays,true,false));
+        assert_eq!(displays,[first]);
+        assert_eq!(requests.try_recv(),Ok(false));
+        tx.try_send(vec![next.clone()]).unwrap();
+        assert!(refresh.update(&mut displays,false,false));
+        assert_eq!(displays,[next]);
+        assert!(requests.try_recv().is_err());
+    }
+
     #[cfg(windows)]
     #[test] fn connected_displays_have_valid_bounds_and_distinct_ids(){
         let displays=connected();

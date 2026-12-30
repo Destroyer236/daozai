@@ -1065,9 +1065,13 @@
       "properties": {
         "key": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,39}$"},
         "label": {"type": "string", "minLength": 1, "maxLength": 28},
-        "value": {"type": ["string", "null"], "maxLength": 200},
-        "max": {"type": "integer", "minimum": 1, "maximum": 200},
+        "value": {"type": ["string", "null"], "maxLength": 1000},
+        "max": {"type": "integer", "minimum": 1, "maximum": 1000},
         "multiline": {"type": "boolean", "default": false}
+      },
+      "if": {"required": ["multiline"], "properties": {"multiline": {"const": true}}},
+      "else": {
+        "properties": {"max": {"maximum": 200}, "value": {"maxLength": 200}}
       }
     },
     "setting": {

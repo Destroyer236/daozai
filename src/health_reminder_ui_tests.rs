@@ -57,6 +57,23 @@ fn feedback_expanded_health_reminder_is_visible_without_stalling_other_alerts() 
 }
 
 #[test]
+fn expanded_reminders_show_only_the_title_and_leave_the_queue_running() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (title,expected) in [("待办到时间了",true),("会议提醒",true),("新邮件",true),("电量偏低",true),("系统音量",false)] {
+        let mut h=H::new();h.frame(vec![]);
+        h.app.settings.system_notify=false;
+        h.app.show_page(crate::app::WATER_PAGE);
+        h.app.toast=None;
+        h.app.alert(title,"不要显示正文",4,true);
+        h.frame(vec![]);
+        assert!(h.app.open);
+        assert_eq!(h.app.toast.as_ref().map(|v|v.0.as_str()),expected.then_some(title));
+        h.t+=13.0;h.frame(vec![]);
+        assert!(h.app.notice.is_none() && h.app.toast.is_none());
+    }
+}
+
+#[test]
 fn feedback_sound_only_is_opt_in_and_does_not_send_system_notifications() {
     use crate::app::Cmd;
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());

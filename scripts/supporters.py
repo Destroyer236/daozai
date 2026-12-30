@@ -152,7 +152,7 @@ def atomic_write(path: Path, data: bytes) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="从本地打赏台账生成岛仔感谢墙，只导出显示所需的清单和头像图。",
+        description="从本地打赏台账生成小唐的共用感谢墙，只导出显示所需的清单和头像图。",
         epilog="台账为 JSON，payments 中每笔包含 channel（wechat、alipay 或 douyin）、time（年-月-日 时:分:秒）、"
         "payer（同一支持者使用同一标识）、amount_cents（金额分）、avatar（相对台账目录的头像路径）。",
     )

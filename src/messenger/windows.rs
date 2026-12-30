@@ -29,7 +29,8 @@ pub(crate) fn client_paths(source:Messenger)->Vec<String>{(source.adapter().nati
 pub(crate) fn client_main_frame(source:Messenger,class:&str,style:u32,extended:u32)->bool{(source.adapter().native.main_frame)(class,style,extended)}
 pub(crate) fn frame_style(class:&str,style:u32,extended:u32)->bool{
     let frame=(WS_SYSMENU|WS_MINIMIZEBOX).0;let resizable=(WS_CAPTION|WS_THICKFRAME|WS_MINIMIZEBOX).0;
-    (style&frame==frame || (class.starts_with("Qt") || class=="Chrome_WidgetWin_1") && style&resizable==resizable)
+    style&WS_CHILD.0==0
+        && (style&frame==frame || (class.starts_with("Qt") || class=="Chrome_WidgetWin_1") && style&resizable==resizable)
         && extended&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE).0==0
 }
 pub fn describe_foreground()->String{unsafe{let window=GetForegroundWindow();format!("{:#x} {} 进程 {}",window.0 as usize,class_name(window),window_pid(window))}}
@@ -126,17 +127,75 @@ pub(crate) unsafe fn foreground_main_pid(source:Messenger,paths:&[String])->Opti
 }
 
 unsafe fn main_pid_at_window(hwnd:HWND,source:Messenger,paths:&[String])->Option<u32>{
-    if IsIconic(hwnd).as_bool() || !visible_main_frame(hwnd,source) || !matches(hwnd,paths){return None;}
-    if Messenger::OFFICE.contains(&source) && !super::desktop::main_window(hwnd,source){return None;}
-    let pid=window_pid(hwnd);
+    if IsIconic(hwnd).as_bool(){return None;}
+    let pid=if visible_main_frame(hwnd,source){
+        if !matches(hwnd,paths) || Messenger::OFFICE.contains(&source) && !super::desktop::main_window(hwnd,source){return None;}
+        window_pid(hwnd)
+    }else{
+        if !IsWindowVisible(hwnd).as_bool(){return None;}
+        hosted_chat_pid(hwnd,source,paths)?
+    };
     Some(if source==Messenger::Wechat{crate::wechat::account_pid(pid,paths)}else{pid})
+}
+
+// 后台账号的容器可能仍有可见样式。用宿主坐标判断实际露出的容器。
+unsafe fn active_pane(host:HWND,pane:HWND)->bool{
+    use windows::Win32::{Foundation::{POINT,RECT},Graphics::Gdi::{ClientToScreen,ScreenToClient}};
+    if class_name(pane)!="FocusWindow.Pane" || GetParent(pane).ok()!=Some(host)
+        || GetWindowLongW(pane,GWL_STYLE) as u32 & WS_VISIBLE.0==0{return false;}
+    let mut r=RECT::default();
+    if GetClientRect(pane,&mut r).is_err() || r.right<=2 || r.bottom<=2{return false;}
+    // 最小化时宿主客户区为零，只接受唯一显示的容器。还原后再按实际位置确认。
+    if IsIconic(host).as_bool(){
+        let mut after=HWND::default();
+        while let Ok(other)=FindWindowExW(host,after,w!("FocusWindow.Pane"),PCWSTR::null()){
+            if other!=pane && GetWindowLongW(other,GWL_STYLE) as u32 & WS_VISIBLE.0!=0{return false;}
+            after=other;
+        }
+        return true;
+    }
+    let mut center=POINT{x:r.right/2,y:r.bottom/2};
+    ClientToScreen(pane,&mut center).as_bool() && ScreenToClient(host,&mut center).as_bool()
+        && ChildWindowFromPointEx(host,center,CWP_SKIPINVISIBLE)==pane
+}
+
+// 窗口管理器会去掉主窗边框。只认已验证客户端的唯一可见主窗，绝不按宿主进程清除未读。
+unsafe fn hosted_chat_pid(host:HWND,source:Messenger,paths:&[String])->Option<u32>{
+    use windows::Win32::Foundation::{BOOL,RECT};
+    if !matches!(source,Messenger::Qq|Messenger::Wechat) || class_name(host)!="FocusWindow.Host"
+        || GetWindowLongW(host,GWL_EXSTYLE) as u32 & (WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW).0!=0
+        || GetWindow(host,GW_OWNER).is_ok() || IsHungAppWindow(host).as_bool(){return None;}
+    struct Find<'a>{host:HWND,host_pid:u32,source:Messenger,paths:&'a [String],pid:Option<u32>}
+    unsafe extern "system" fn visit(child:HWND,data:LPARAM)->BOOL{
+        let find=&mut *(data.0 as *mut Find);
+        // 宿主缩到托盘时 IsWindowVisible 会连带返回假。只核对主窗和容器自己的显示标志。
+        let required=(WS_CHILD|WS_VISIBLE).0;
+        if GetWindowLongW(child,GWL_STYLE) as u32 & required!=required
+            || GetWindowLongW(child,GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE).0!=0{return true.into();}
+        let class=class_name(child);
+        let main=if find.source==Messenger::Qq{super::qq::main_class(&class)}else{crate::wechat::main_class(&class)};
+        let mut r=RECT::default();
+        if !main || IsHungAppWindow(child).as_bool(){return true.into();}
+        let Ok(parent)=GetParent(child) else{return true.into()};
+        if parent!=find.host && (window_pid(parent)!=find.host_pid || !active_pane(find.host,parent)){return true.into();}
+        if GetWindowRect(child,&mut r).is_ok() && r.right-r.left>=300 && r.bottom-r.top>=300 && matches(child,find.paths){
+            if find.pid.is_some(){find.pid=None;return false.into();}
+            find.pid=Some(window_pid(child));
+        }
+        true.into()
+    }
+    let mut find=Find{host,host_pid:window_pid(host),source,paths,pid:None};
+    let _=EnumChildWindows(host,Some(visit),LPARAM((&mut find as *mut Find) as isize));
+    find.pid.filter(|pid|*pid!=0)
 }
 
 pub(crate) unsafe fn visible_main_frame(hwnd:HWND,source:Messenger)->bool{
     if !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd,GW_OWNER).is_ok(){return false;}
+    let style=GetWindowLongW(hwnd,GWL_STYLE) as u32;
+    if style & WS_CHILD.0!=0{return false;}
     let mut class=[0u16;128];
     let n=GetClassNameW(hwnd,&mut class).max(0) as usize;
-    client_main_frame(source,&String::from_utf16_lossy(&class[..n]),GetWindowLongW(hwnd,GWL_STYLE) as u32,GetWindowLongW(hwnd,GWL_EXSTYLE) as u32)
+    client_main_frame(source,&String::from_utf16_lossy(&class[..n]),style,GetWindowLongW(hwnd,GWL_EXSTYLE) as u32)
 }
 
 pub(crate) unsafe fn usable_main_frame(hwnd:HWND,source:Messenger)->bool{
@@ -209,7 +268,52 @@ pub(crate) unsafe fn visible_main_window_of(pid:u32,source:Messenger,paths:&[Str
     }
     let mut find=Find{pid,source,paths,best:None};
     let _=EnumWindows(Some(visit),LPARAM((&mut find as *mut Find) as isize));
-    find.best.map(|(_,hwnd)|hwnd)
+    if let Some((_,window))=find.best{return Some(window);}
+    embedded_main_host(pid,source,paths,false)
+}
+
+unsafe fn embedded_main_host(pid:u32,source:Messenger,paths:&[String],hidden:bool)->Option<HWND>{
+    if pid==0 || !matches!(source,Messenger::Qq|Messenger::Wechat){return None;}
+    let mut after=HWND::default();
+    let mut target=None;
+    while let Ok(host)=FindWindowExW(HWND::default(),after,w!("FocusWindow.Host"),PCWSTR::null()){
+        after=host;
+        if IsWindowVisible(host).as_bool()==hidden{continue;}
+        let Some(owner)=hosted_chat_pid(host,source,paths) else{continue;};
+        if owner==pid || source==Messenger::Wechat && crate::wechat::account_pid(owner,paths)==pid {
+            if target.is_some(){return None;}
+            target=Some(host);
+        }
+    }
+    target
+}
+
+pub(crate) unsafe fn hidden_chat_host(unread:Unread,paths:&[String],allow_tray:bool)->Option<HWND>{
+    if !allow_tray{return None;}
+    embedded_main_host(unread.pid,unread.source,paths,true)
+}
+
+/// 只在唤起线程等待异步还原。系统接受切换请求后仍要确认当前账号，不能按宿主清除未读。
+pub(crate) unsafe fn activate_embedded_host(host:HWND,unread:Unread,paths:&[String],allow_tray:bool)->bool{
+    let hidden=!IsWindowVisible(host).as_bool();
+    if hidden && !allow_tray{return false;}
+    if (hidden || IsIconic(host).as_bool()) && !ShowWindowAsync(host,SW_RESTORE).as_bool(){return false;}
+    let deadline=Instant::now()+Duration::from_millis(400);
+    let mut requested=false;
+    loop{
+        if IsWindowVisible(host).as_bool() && !IsIconic(host).as_bool(){
+            if !requested && GetForegroundWindow()!=host{
+                let _=SetForegroundWindow(host);
+                requested=true;
+            }
+            if GetForegroundWindow()==host{
+                return main_pid_at_window(host,unread.source,paths)==Some(unread.pid) && GetForegroundWindow()==host;
+            }
+        }
+        let remaining=deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || !IsWindow(host).as_bool(){return false;}
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
 }
 
 pub(crate) fn process_started(process:windows::Win32::Foundation::HANDLE)->Option<u64>{
@@ -247,6 +351,8 @@ pub(crate) fn client_processes(source:Messenger)->Option<Vec<u32>>{
     }
 }
 
+pub(crate) fn qq_flash(pid:u32){super::qq::flash(pid)}
+
 pub enum TaskbarEvent {Status(Messenger,String),Message(Unread,Option<Target>)}
 struct TaskbarEntry {client:Messenger,source:Option<Box<dyn TaskbarSource>>,retry:Option<Instant>,status:String}
 struct ToastEntry {client:Messenger,paths:Vec<String>,history:AccountHistory}
@@ -264,11 +370,27 @@ impl ToastAccounts {
             entry.history.observe(at.unwrap_or(0),if at.is_some(){accounts}else{None});
         }
     }
-    pub fn target(&mut self,client:Messenger,id:u32,created:i64)->Option<Target>{
-        self.entries.iter_mut().find(|entry|entry.client==client)?.history.target(id,created,client.adapter().native.ready)
+    pub fn target(&mut self,client:Messenger,id:u32,created:i64,app:&mut String,single_qq:bool)->(Option<Target>,Vec<Target>){
+        let Some(entry)=self.entries.iter_mut().find(|entry|entry.client==client) else{return (None,vec![]);};
+        let history=&mut entry.history;
+        let choices=history.qq_choices(created);
+        if !choices.is_empty(){
+            let signals=if single_qq{super::qq::flashes(&choices)}else{vec![]};
+            if let Some((target,index))=history.qq_flash_target(id,created,&signals){
+                if (client.adapter().native.ready)(target){
+                    *app=crate::tr!("QQ · 账号 {index}","QQ · Account {index}";);
+                    return (Some(target),choices);
+                }
+            }
+            *app=crate::tr!("QQ · 点击选择账号","QQ · Choose account").into();
+        }
+        (history.target(id,created,client.adapter().native.ready),choices)
     }
-    pub fn retain(&mut self,exists:impl Fn(Messenger,u32,i64)->bool){
-        for entry in &mut self.entries{let client=entry.client;entry.history.retain(|id,created|exists(client,id,created));}
+    pub fn retain(&mut self,exists:impl Fn(Messenger,u32,i64)->bool)->Vec<Unread>{
+        self.entries.iter_mut().flat_map(|entry|{
+            let client=entry.client;
+            entry.history.retain(|id,created|exists(client,id,created))
+        }).collect()
     }
 }
 
@@ -276,9 +398,10 @@ pub struct Runtime {
     processes:HashMap<u32,Option<windows::core::Owned<windows::Win32::Foundation::HANDLE>>>,
     targets:HashMap<Unread,Target>,
     taskbar:Vec<TaskbarEntry>,
+    pub qq_choices:Vec<Target>,
 }
 impl Default for Runtime {
-    fn default()->Self{Self{processes:HashMap::new(),targets:HashMap::new(),taskbar:Messenger::ALL.into_iter()
+    fn default()->Self{Self{processes:HashMap::new(),targets:HashMap::new(),qq_choices:Vec::new(),taskbar:Messenger::ALL.into_iter()
         .filter(|client|client.adapter().native.taskbar.is_some()).map(|client|TaskbarEntry{client,source:None,retry:None,status:String::new()}).collect()}}
 }
 impl Runtime {
@@ -291,10 +414,11 @@ impl Runtime {
     }
     fn foreground_at(&self,window:HWND,client:Messenger,paths:&[String])->Option<u32>{
         let pid=unsafe{main_pid_at_window(window,client,paths)}?;
-        let pid=if client==Messenger::Qq{
-            let accounts=(client.adapter().native.accounts?)(paths)?;
-            self.qq_account_pid(pid,&accounts,&parent_processes())?
-        }else{pid};
+        if client==Messenger::Qq{
+            // 在同一次前台判断中复用托盘和进程快照，下次判断仍重新取样。
+            let (accounts,parents)=super::qq::accounts_with_parents(paths)?;
+            return self.qq_account_pid(pid,&accounts,&parents);
+        }
         let mut targets=self.targets.values().copied().filter(|target|target.unread.source==client && target.unread.pid==pid).peekable();
         if client.adapter().keep_unidentified && targets.peek().is_none(){return None;}
         let ready=targets.all(|target|if Messenger::OFFICE.contains(&client){
@@ -306,7 +430,9 @@ impl Runtime {
         let mut pids:Vec<_>=accounts.iter().filter(|target|target.unread.source==Messenger::Qq).map(|target|target.unread.pid).collect();
         pids.sort_unstable();pids.dedup();
         let pid=account_tray_pid(pid,&pids,parents)?;
-        self.targets.values().any(|target|target.unread.source==Messenger::Qq && target.unread.pid==pid).then_some(pid)
+        let mut tracked=self.targets.values().filter(|target|target.unread.source==Messenger::Qq && target.unread.pid==pid);
+        let target=*tracked.next()?;
+        (tracked.next().is_none() && super::qq::ready_in(target,accounts)).then_some(pid)
     }
     pub fn poll_taskbar(&mut self,ctx:&eframe::egui::Context,settings:&Settings)->Vec<TaskbarEvent>{
         let mut events=Vec::new();
@@ -320,11 +446,12 @@ impl Runtime {
                 if entry.source.is_none() && entry.retry.is_none_or(|at|at.elapsed()>=Duration::from_secs(10)){
                     match (entry.client.adapter().native.taskbar.unwrap())(ctx.clone()){
                         Ok(source)=>{entry.source=Some(source);entry.retry=None;}
-                        Err(error)=>{entry.retry=Some(Instant::now());entry.status=format!("{error} · 10 秒后重试");events.push(TaskbarEvent::Status(entry.client,entry.status.clone()));}
+                        Err(error)=>{entry.retry=Some(Instant::now());entry.status=format!("{error} · 10 秒后重试");if entry.client!=Messenger::Qq{events.push(TaskbarEvent::Status(entry.client,entry.status.clone()));}}
                     }
                 }
                 if entry.source.is_some(){format!("正在监听 · {}任务栏闪动时提醒",entry.client.name())}else{entry.status.clone()}
             };
+            if entry.client==Messenger::Qq{continue;} // QQ 仍由系统通知提供状态和正文。
             if entry.status!=status{entry.status=status.clone();events.push(TaskbarEvent::Status(entry.client,status));}
             if let Some(source)=&entry.source{
                 for notice in source.take().into_iter().filter(|notice|notice.pid!=0 || entry.client.adapter().keep_unidentified){
@@ -378,6 +505,11 @@ impl Runtime {
         let process=unsafe{windows::core::Owned::new(process)};
         let started=process_started(*process).ok_or(OpenError::Unavailable)?;
         self.track(Target{unread,started})
+    }
+    pub fn choose_qq(&mut self,owner:HWND)->Result<Option<Unread>,OpenError>{
+        let Some(target)=super::qq::choose(owner,&self.qq_choices)? else{return Ok(None);};
+        self.track(target)?;
+        Ok(Some(target.unread))
     }
     pub fn request(&self,unread:Unread,settings:&Settings)->OpenRequest{
         let allow_tray = (unread.source.adapter().tray_enabled)(settings);
@@ -524,7 +656,7 @@ mod tests {
             fn forget(&self,_:u32){}
         }
         let dropped=Rc::new(Cell::new(false));let taken=Rc::new(Cell::new(0));
-        let mut runtime=Runtime{processes:HashMap::new(),targets:HashMap::new(),taskbar:vec![TaskbarEntry{
+        let mut runtime=Runtime{processes:HashMap::new(),targets:HashMap::new(),qq_choices:Vec::new(),taskbar:vec![TaskbarEntry{
             client:Messenger::Wechat,source:Some(Box::new(Source{dropped:dropped.clone(),taken:taken.clone()})),retry:None,status:String::new(),
         }]};
         let mut settings=Settings::default();settings.notifications=true;settings.wechat_notifications=true;
@@ -549,6 +681,22 @@ mod tests {
         assert_eq!(runtime.qq_account_pid(10,&accounts,&parents),None,"只有一个账号有岛上提醒时，也必须考虑其他正在运行的账号");runtime.targets=saved;
         runtime.targets.retain(|unread,_|unread.pid!=100);
         assert_eq!(runtime.qq_account_pid(101,&accounts,&parents),None,"原账号退出后不能转绑剩余账号");
+    }
+    #[test]
+    fn qq_foreground_snapshot_requires_one_unchanged_registered_target(){
+        let mut runtime=Runtime::default();
+        let unread=Unread{source:Messenger::Qq,pid:100,window:51};
+        let original=Target{unread,started:7};
+        let replaced=Target{unread:Unread{window:52,..unread},..original};
+        let recycled=Target{started:8,..original};
+        runtime.targets.insert(unread,original);
+        let parents=HashMap::from([(101,100)]);
+        assert_eq!(runtime.qq_account_pid(101,&[original],&parents),Some(100));
+        assert_eq!(runtime.qq_account_pid(101,&[replaced],&parents),None);
+        assert_eq!(runtime.qq_account_pid(101,&[recycled],&parents),None);
+        assert_eq!(runtime.qq_account_pid(101,&[original,replaced],&parents),None);
+        runtime.targets.insert(replaced.unread,replaced);
+        assert_eq!(runtime.qq_account_pid(101,&[original],&parents),None);
     }
     #[test]
     fn confirming_a_view_only_rearms_that_clients_account(){
@@ -639,6 +787,109 @@ mod tests {
         assert_eq!(runtime.targets.get(&replacement.unread),Some(&replacement));
         DestroyWindow(window).unwrap();
     }}
+    #[test]
+    fn hosted_chat_only_confirms_one_visible_verified_account(){unsafe{
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        unsafe extern "system" fn proc(h:HWND,m:u32,w:WPARAM,l:LPARAM)->LRESULT{DefWindowProcW(h,m,w,l)}
+        let instance=GetModuleHandleW(None).unwrap().into();
+        let pid=std::process::id();
+        let paths=[normalized(&std::env::current_exe().unwrap().to_string_lossy())];
+        let class=w!("FocusWindow.Host");
+        RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:class,..Default::default()});
+        let pane=w!("FocusWindow.Pane");
+        RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:pane,..Default::default()});
+        for (source,client) in [(Messenger::Qq,w!("Chrome_WidgetWin_1")),(Messenger::Wechat,w!("WeChatMainWndForPC"))] {
+            RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:client,..Default::default()});
+            let host=CreateWindowExW(WINDOW_EX_STYLE(0),class,w!(""),WS_OVERLAPPEDWINDOW,-10000,-10000,800,600,None,None,instance,None).unwrap();
+            let _=ShowWindow(host,SW_SHOWNOACTIVATE);
+            let child=||CreateWindowExW(WINDOW_EX_STYLE(0),client,w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,host,None,instance,None).unwrap();
+            let first=child();
+            let foreground=main_pid_at_window(host,source,&paths);
+            let target=visible_main_window_of(pid,source,&paths);
+            let untrusted=main_pid_at_window(host,source,&[]);
+            let wrong=visible_main_window_of(pid+1,source,&paths);
+            let second=child();
+            let ambiguous=main_pid_at_window(host,source,&paths);
+            let _=ShowWindow(second,SW_HIDE);
+            let _=ShowWindow(first,SW_HIDE);
+            let hidden=main_pid_at_window(host,source,&paths);
+            let panel=|class|CreateWindowExW(WINDOW_EX_STYLE(0),class,w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,host,None,instance,None).unwrap();
+            let embed=|parent|CreateWindowExW(WINDOW_EX_STYLE(0),client,w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,parent,None,instance,None).unwrap();
+            let active=panel(pane);
+            embed(active);
+            let showing=main_pid_at_window(host,source,&paths);
+            let other=panel(pane);
+            SetWindowPos(other,HWND_TOP,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE).unwrap();
+            let covered=main_pid_at_window(host,source,&paths);
+            let blocked=visible_main_window_of(pid,source,&paths);
+            embed(other);
+            let top=main_pid_at_window(host,source,&paths);
+            let _=ShowWindow(other,SW_HIDE);
+            let _=ShowWindow(active,SW_HIDE);
+            embed(panel(w!("STATIC")));
+            let unrelated=main_pid_at_window(host,source,&paths);
+            DestroyWindow(host).unwrap();
+            assert_eq!(foreground,Some(pid));
+            assert_eq!(target,Some(host));
+            assert_eq!((untrusted,wrong,ambiguous,hidden),(None,None,None,None));
+            assert_eq!((showing,covered,blocked,top,unrelated),(Some(pid),None,None,Some(pid),None));
+        }
+    }}
+
+    #[test]
+    fn embedded_main_host_lookup_preserves_hidden_and_covered_accounts(){unsafe{
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        unsafe extern "system" fn proc(h:HWND,m:u32,w:WPARAM,l:LPARAM)->LRESULT{DefWindowProcW(h,m,w,l)}
+        let instance=GetModuleHandleW(None).unwrap().into();
+        let paths=[normalized(&std::env::current_exe().unwrap().to_string_lossy())];
+        let pid=std::process::id();
+        for class in [w!("FocusWindow.Host"),w!("FocusWindow.Pane"),w!("Qt51514QWindowIcon"),w!("TXGuiFoundation")]{
+            RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:class,..Default::default()});
+        }
+        for (source,client) in [(Messenger::Qq,w!("TXGuiFoundation")),(Messenger::Wechat,w!("Qt51514QWindowIcon"))]{
+            let host=CreateWindowExW(WINDOW_EX_STYLE(0),w!("FocusWindow.Host"),w!(""),WS_OVERLAPPEDWINDOW,-10000,-10000,900,700,None,None,instance,None).unwrap();
+            let panel=||CreateWindowExW(WINDOW_EX_STYLE(0),w!("FocusWindow.Pane"),w!(""),WS_CHILD|WS_VISIBLE,0,0,800,600,host,None,instance,None).unwrap();
+            let pane=panel();
+            let child=CreateWindowExW(WINDOW_EX_STYLE(0),client,w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,pane,None,instance,None).unwrap();
+            let unread=Unread{source,pid,window:0};
+            let wake=||hidden_chat_host(unread,&paths,true);
+            let disabled=hidden_chat_host(unread,&paths,false);
+            let hidden=wake();
+            let stale=embedded_main_host(pid+1,source,&paths,true);
+            let untrusted=embedded_main_host(pid,source,&[],true);
+            let seen=main_pid_at_window(host,source,&paths);
+            let visible=visible_main_window_of(pid,source,&paths);
+            let _=ShowWindow(child,SW_HIDE);
+            let inactive=wake();
+            let _=ShowWindow(child,SW_SHOWNOACTIVATE);
+            let cover=panel();
+            SetWindowPos(cover,HWND_TOP,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE).unwrap();
+            let blocked=wake();
+            let _=ShowWindow(cover,SW_HIDE);
+            let _=ShowWindow(host,SW_SHOWNOACTIVATE);
+            let shown=visible_main_window_of(pid,source,&paths);
+            let no_restore=wake();
+            let _=ShowWindow(host,SW_SHOWMINNOACTIVE);
+            let minimized=visible_main_window_of(pid,source,&paths);
+            let minimized_seen=main_pid_at_window(host,source,&paths);
+            let _=ShowWindow(cover,SW_SHOWNOACTIVATE);
+            let uncertain=visible_main_window_of(pid,source,&paths);
+            DestroyWindow(host).unwrap();
+            assert_eq!(hidden,Some(host),"允许从托盘唤起时，应认出隐藏宿主里的唯一活动账号");
+            assert_eq!(disabled,None,"关闭托盘唤起时不尝试显示隐藏的宿主");
+            assert_eq!((stale,untrusted,seen,visible,inactive,blocked),(None,None,None,None,None,None));
+            assert_eq!((shown,no_restore,minimized,minimized_seen),(Some(host),None,Some(host),None));
+            assert_eq!(uncertain,None,"最小化时多个显示中的容器不能猜测账号");
+        }
+    }}
+
+    #[test]
+    fn embedded_child_with_old_title_bar_is_not_a_top_level_frame(){
+        let style=(WS_CHILD|WS_SYSMENU|WS_MINIMIZEBOX).0;
+        assert!(!frame_style("Chrome_WidgetWin_1",style,0));
+        assert!(!frame_style("Qt51514QWindowIcon",style,0));
+    }
+
     #[test]
     fn manual_foreground_accepts_only_the_original_office_accounts_rebuilt_main_window(){unsafe{
         use windows::Win32::System::{LibraryLoader::GetModuleHandleW,Threading::GetCurrentProcess};

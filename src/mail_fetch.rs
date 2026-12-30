@@ -20,11 +20,17 @@ fn parts(body:&BodyStructure<'_>,path:&mut Vec<u32>,out:&mut Vec<Vec<u32>>){
 }
 
 fn make_item(parsed:Parsed,fetch:&imap::types::Fetch,account:&Account)->Item{
+    let code=code_of(&parsed);
+    let mut meeting=meeting_of(&parsed.calendar);
+    // 邀请标题会独立进入日程、提醒和日报，不能随原邮件的验证码一起显示。
+    if let (Some(event),Some(code))=(&mut meeting,&code) {
+        event.title=crate::mail_privacy::mask(&event.title,code);
+    }
     Item {received_unix: fetch.internal_date().map(|d|d.timestamp()), account:account.email.clone(),
         from:if parsed.from.is_empty(){account.email.clone()}else{parsed.from.clone()},
         subject:if parsed.subject.is_empty(){"（无主题）".into()}else{parsed.subject.clone()},
         time:fetch.internal_date().map(|d|d.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string()).unwrap_or_default(),
-        code:code_of(&parsed),summary:body_of(&parsed).into(),html:parsed.html.clone().into(),links:links_of(&parsed),meeting:meeting_of(&parsed.calendar),uid:fetch.uid.unwrap_or(0)}
+        code,summary:body_of(&parsed).into(),html:parsed.html.clone().into(),links:links_of(&parsed),meeting,uid:fetch.uid.unwrap_or(0)}
 }
 
 /// 服务器明确拒绝了这条命令（NO / BAD）：连接仍然同步，可以换一种方式读这封信。
@@ -146,6 +152,15 @@ mod tests {
         let reply=format!("a2 BAD unsupported\r\n* 1 FETCH (UID 42 BODY[HEADER] {} BODY[TEXT] {})\r\na3 OK fetch\r\n",literal(header),literal("Full text"));
         let (item,commands)=run(reply);assert_eq!(item.summary.as_ref(),"Full text");
         assert!(commands.contains("BODY.PEEK[TEXT]"));assert!(!commands.contains("BODY[TEXT]"));
+    }
+    #[test]
+    fn calendar_titles_do_not_repeat_mail_verification_codes(){
+        let header="Subject: Login code\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n";
+        let body="--x\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYour verification code is 834921.\r\n--x\r\nContent-Type: text/calendar; charset=utf-8\r\n\r\nBEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:test-meeting\r\nSUMMARY:演示 834-921\r\nDTSTART:20261104T060000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--x--\r\n";
+        let (item,_)=run(format!("a2 BAD unsupported\r\n* 1 FETCH (UID 42 BODY[HEADER] {} BODY[TEXT] {})\r\na3 OK fetch\r\n",literal(header),literal(body)));
+        assert_eq!(item.code.as_deref(),Some("834921"));
+        assert!(item.summary.contains("834921"),"不改动原文");
+        assert_eq!(item.meeting.unwrap().title,"演示 ••••••");
     }
     #[test]
     fn nested_alternatives_preserve_html_links_encoding_and_calendar(){

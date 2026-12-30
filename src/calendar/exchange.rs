@@ -330,6 +330,11 @@ fn event_ics(item: &Node, fallback_uid: &str) -> Result<String, Failure> {
         else { format!("{name}:{}\n", at.format("%Y%m%dT%H%M%SZ")) }
     };
     let mut result = format!("BEGIN:VEVENT\nUID:{}\nSUMMARY:{}\n{}{}", escaped(uid), escaped(item.text(CAL, 0x26)), time_line("DTSTART", start), time_line("DTEND", end));
+    // 地点与 Exchange 的会议链接字段，用来识别入会地址。
+    for (name, tag) in [("LOCATION", 0x17), ("X-MICROSOFT-ONLINEMEETINGCONFLINK", 0x38), ("X-MICROSOFT-ONLINEMEETINGEXTERNALLINK", 0x39)] {
+        let value = item.text(CAL, tag);
+        if !value.is_empty() { result.push_str(&format!("{name}:{}\n", escaped(value))); }
+    }
     if let Some(rule) = item.child(CAL, 0x1b) {
         result.push_str(&recurrence(rule, (timezone.is_empty() && !all_day).then_some(start))?);
     }

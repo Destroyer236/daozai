@@ -23,10 +23,6 @@ class KeyboardActivity:
         self.next_wake = None   # None: the next ATK keystroke wakes the poll loop
         self.wake = None
         self._lock = threading.Lock()
-        self._thread = None
-        self._hwnd = None
-        self._ready = threading.Event()
-        self._ok = False
 
     def configure(self, paths):
         paths = frozenset(self.normalize(p) for p in paths)
@@ -66,20 +62,82 @@ class KeyboardActivity:
             return self.last is not None and 0 <= time.monotonic() - self.last < ACTIVE_WINDOW
 
     def start(self):
-        if self._thread is None and sys.platform == "win32":
-            self._thread = threading.Thread(target=self._run, daemon=True, name="atk-activity")
-            self._thread.start()
-            self._ready.wait(2)
-        return self._ok
+        return _KEYBOARD_INPUT.subscribe(self)
 
     def close(self):
-        if self._hwnd:
+        self.configure(())
+        _KEYBOARD_INPUT.unsubscribe(self)
+
+
+class _KeyboardInput:
+    """各设备共用一次键盘原始输入注册，按设备路径分别判断活动。"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.subscribers = set()
+        self.window = None
+
+    def _start(self):
+        self.window = _RawKeyboardWindow(self)
+        self.window.thread.start()
+
+    def subscribe(self, activity):
+        if sys.platform != "win32":
+            return False
+        with self.lock:
+            self.subscribers.add(activity)
+            if self.window is None:
+                self._start()
+            window = self.window
+        window.ready.wait(2)
+        with self.lock:
+            return (self.window is window and activity in self.subscribers
+                    and window.ok and not window.stopped.is_set())
+
+    def unsubscribe(self, activity):
+        with self.lock:
+            self.subscribers.discard(activity)
+            if not self.subscribers and self.window is not None:
+                self.window.stop()
+
+    def finished(self, window):
+        with self.lock:
+            if self.window is not window:
+                return
+            self.window = None
+            # 旧窗口注销后才能重新注册，否则它会把新线程的注册一并移除。
+            if window.stopped.is_set() and self.subscribers:
+                self._start()
+
+    def observe(self, window, kind, path):
+        with self.lock:
+            if self.window is not window or window.stopped.is_set():
+                return
+            subscribers = tuple(self.subscribers)
+        for activity in subscribers:
+            activity.observe(kind, path)
+
+
+_KEYBOARD_INPUT = _KeyboardInput()
+
+
+class _RawKeyboardWindow:
+    def __init__(self, owner):
+        self.owner = owner
+        self.hwnd = None
+        self.ready = threading.Event()
+        self.stopped = threading.Event()
+        self.ok = False
+        self.thread = threading.Thread(target=self._run, daemon=True, name="halo-keyboard-activity")
+
+    def stop(self):
+        self.stopped.set()
+        hwnd = self.hwnd
+        if hwnd:
             import ctypes
             user = ctypes.WinDLL("user32", use_last_error=True)
             user.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
-            user.PostMessageW(self._hwnd, 0x0010, 0, 0)
-        if self._thread:
-            self._thread.join(2)
+            user.PostMessageW(hwnd, 0x0010, 0, 0)
 
     def _run(self):
         import ctypes as C
@@ -123,12 +181,13 @@ class KeyboardActivity:
                 if message == 0x00FF:  # WM_INPUT: inspect only the header, never key data
                     header = HEADER()
                     size = W.UINT(C.sizeof(header))
-                    if user.GetRawInputData(lp, 0x10000005, C.byref(header), C.byref(size), C.sizeof(header)) == C.sizeof(header) and header.kind == 1:
+                    if (user.GetRawInputData(lp, 0x10000005, C.byref(header), C.byref(size), C.sizeof(header))
+                            == C.sizeof(header) and header.kind == 1 and header.device):
                         length = W.UINT()
                         if user.GetRawInputDeviceInfoW(header.device, 0x20000007, None, C.byref(length)) != 0xFFFFFFFF and length.value:
                             name = C.create_unicode_buffer(length.value + 1)
                             if user.GetRawInputDeviceInfoW(header.device, 0x20000007, name, C.byref(length)) != 0xFFFFFFFF:
-                                self.observe(header.kind, name.value)
+                                self.owner.observe(self, header.kind, name.value)
                 elif message == 0x0010:
                     user.DestroyWindow(hwnd)
                     return 0
@@ -146,15 +205,17 @@ class KeyboardActivity:
         try:
             if not user.RegisterClassW(C.byref(wc)):
                 raise C.WinError(C.get_last_error())
-            self._hwnd = user.CreateWindowExW(0, name, name, 0, 0, 0, 0, 0, W.HWND(-3), None, instance, None)
-            if not self._hwnd:
+            self.hwnd = user.CreateWindowExW(0, name, name, 0, 0, 0, 0, 0, W.HWND(-3), None, instance, None)
+            if not self.hwnd:
                 raise C.WinError(C.get_last_error())
-            rid = RID(1, 6, 0x100, self._hwnd)
+            rid = RID(1, 6, 0x100, self.hwnd)
             if not user.RegisterRawInputDevices(C.byref(rid), 1, C.sizeof(rid)):
                 raise C.WinError(C.get_last_error())
             registered = True
-            self._ok = True
-            self._ready.set()
+            if self.stopped.is_set():
+                return
+            self.ok = True
+            self.ready.set()
             msg = W.MSG()
             while user.GetMessageW(C.byref(msg), None, 0, 0) > 0:
                 user.TranslateMessage(C.byref(msg))
@@ -162,12 +223,13 @@ class KeyboardActivity:
         except Exception:
             log.exception("ATK activity listener unavailable; battery queries remain paused")
         finally:
-            self._ok = False
-            self._ready.set()
+            self.ok = False
+            self.ready.set()
             if registered:
                 rid = RID(1, 6, 1, None)
                 user.RegisterRawInputDevices(C.byref(rid), 1, C.sizeof(rid))
-            if self._hwnd:
-                user.DestroyWindow(self._hwnd)
-                self._hwnd = None
+            if self.hwnd:
+                user.DestroyWindow(self.hwnd)
+                self.hwnd = None
             user.UnregisterClassW(name, instance)
+            self.owner.finished(self)

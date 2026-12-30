@@ -2,11 +2,15 @@ name: 问题反馈
 description: 提交可复现的功能或显示问题
 title: "[Bug] "
 body:
+  - type: markdown
+    attributes:
+      value: "无线设备未识别、电量未知或充电状态异常，请将「一键智能适配」生成的信息发到[无线设备兼容性反馈](https://github.com/Renly1994/xiaotang-daozai/issues/267)。"
   - type: input
     id: version
     attributes:
       label: 岛仔版本
-      placeholder: v0.6.39
+      description: 请填写「设置 → 关于」里显示的岛仔版本号。
+      placeholder: v0.6.xx
     validations:
       required: true
   - type: input

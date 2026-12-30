@@ -242,6 +242,19 @@ mod tests {
     }
 
     #[test]
+    fn shaded_cells_share_samples_at_interior_corners() {
+        let frame = Rect::from_min_size(Pos2::ZERO, Vec2::new(90.0, 12.0));
+        let rows = vec![(0.0, 0.0, 90.0), (12.0, 0.0, 90.0)];
+        let mesh = shade_mesh(frame, rows, 1.0, &|x, y| Color32::from_rgb(x as u8, y as u8, 0));
+        let center = Pos2::new(45.0, 6.0);
+        let mut samples = mesh.vertices.iter().enumerate().filter(|(_, v)| v.pos == center);
+        let (index, v) = samples.next().unwrap();
+        assert_eq!(v.color, Color32::from_rgb(45, 6, 0));
+        assert!(samples.next().is_none(), "相邻网格的公共顶点只计算一次");
+        assert_eq!(mesh.indices.iter().filter(|&&i| i == index as u32).count(), 6, "四格仍按原对角线覆盖");
+    }
+
+    #[test]
     fn shoulder_feather_keeps_one_pixel_perpendicular_to_edge() {
         for (width, height, flare, flare_h, radius) in [
             (143.0, 25.0, 5.0, 8.0, 12.5),
@@ -359,26 +372,21 @@ pub(crate) fn shade_mesh(
     let rows = densify(rows);
     let cols = ((rect.width() / COL_STEP).ceil() as usize).clamp(COLS_MIN, COLS_MAX);
     let mut mesh = egui::Mesh::default();
-    mesh.vertices.reserve(rows.len() * cols * 4);
-    mesh.indices.reserve(rows.len() * cols * 6);
-    // 1) 二维网格：每行横向切 cols 段，四个角各自取色，光斑才不会跨行被抹平
-    for w in rows.windows(2) {
-        let (ya, la, ra) = w[0];
-        let (yb, lb, rb) = w[1];
-        for i in 0..cols {
-            let t0 = i as f32 / cols as f32;
-            let t1 = (i + 1) as f32 / cols as f32;
-            let ax0 = la + (ra - la) * t0;
-            let ax1 = la + (ra - la) * t1;
-            let bx0 = lb + (rb - lb) * t0;
-            let bx1 = lb + (rb - lb) * t1;
-            let id = mesh.vertices.len() as u32;
-            mesh.colored_vertex(Pos2::new(ax0, ya), shade(ax0, ya));
-            mesh.colored_vertex(Pos2::new(ax1, ya), shade(ax1, ya));
-            mesh.colored_vertex(Pos2::new(bx1, yb), shade(bx1, yb));
-            mesh.colored_vertex(Pos2::new(bx0, yb), shade(bx0, yb));
-            mesh.add_triangle(id, id + 1, id + 2);
-            mesh.add_triangle(id, id + 2, id + 3);
+    let stride = cols + 1;
+    mesh.vertices.reserve(rows.len() * (stride + 8));
+    mesh.indices.reserve(rows.len() * (cols + 2) * 6);
+    // 1) 每个交点只取色一次。相邻格共用顶点，三角形的顺序、对角线和采样位置不变。
+    for (row, &(y, left, right)) in rows.iter().enumerate() {
+        for col in 0..=cols {
+            let x = left + (right - left) * (col as f32 / cols as f32);
+            mesh.colored_vertex(Pos2::new(x, y), shade(x, y));
+        }
+        if row == 0 { continue; }
+        for col in 0..cols {
+            let a = ((row - 1) * stride + col) as u32;
+            let b = a + stride as u32;
+            mesh.add_triangle(a, a + 1, b + 1);
+            mesh.add_triangle(a, b + 1, b);
         }
     }
     // 2) 外轮廓羽化带（不含顶边）：外沿保持同色但完全透明

@@ -82,6 +82,25 @@ def _compx(dev, _):
     return _ask(dev, bytes(compx.make_request()), _decode_compx_power)
 
 
+def _mercury(dev, _):
+    # #267 的 Mercury M2 实机回包（7975985291）：3554:F575，MI01 FF02:0002。
+    # 先确认在线，再查电量。排除请求回显和其他类型的回包，保留接收器返回的近似百分比。
+    from feedback_receivers import _decode_ipi_qi_pro_online, _decode_compx_power
+    from providers import compx
+    online = bytes((8, 3)) + bytes(14)
+    online += bytes((compx.checksum(online),))
+    if _ask(dev, online, _decode_ipi_qi_pro_online) is not True:
+        return None
+    request = bytes(compx.make_request())
+
+    def decode(reply):
+        if len(reply) != 17 or reply[:6] != bytes((8, 4, 0, 0, 0, 2)):
+            return None
+        return _decode_compx_power(reply)
+
+    return _ask(dev, request, decode)
+
+
 def _bitmouse(dev, _):
     # ATK Zero 和 NK 的电量命令相同，充电命令不同，此处只取百分比。
     from providers import atk_bitmouse
@@ -317,6 +336,8 @@ CHANNELS = {
     (0x046A, 0x01DB): Channel("CHERRY MX 8.3", "keyboard", (0xFF1C, 0x92), _io(4, 64), _mx83),
     (0x362D, 0xD107): Channel("京东京造 M5", "mouse", (0xFFC1, 1), _io(0xB4, 64, 0xB3), _jz_m5),
     (0x362D, 0xD108): Channel("京东京造 M5", "mouse", (0xFFC1, 1), _io(0xB4, 64, 0xB3), _jz_m5),
+    (0x3554, 0xF575): Channel("GravaStar Mercury 系列", "mouse", (0xFF02, 2), _io(8, 17), _mercury,
+                             interface=1, products=("2.4g wireless receiver",)),
     (0x3554, 0xFB3E): Channel("VGN 无线鼠标", "mouse", (0xFF02, 2), _io(8, 17), _compx),
     (0x3554, 0xF58E): Channel("ATK/VXE 1K", "mouse", (0xFF02, 2), _io(8, 17), _compx),
     (0x35BB, 0xD3FB): Channel("HECATE 无线鼠标", "mouse", (0xFF02, 2), _io(8, 17), _compx),
@@ -379,6 +400,8 @@ class ReceiverStatusProvider(Provider):
             return []
         if channel.read is _m3 and (row.get("manufacturer_string") or "").strip().casefold() != "darmoshark":
             return []
+        if channel.read is _mercury and (row.get("manufacturer_string") or "").strip().casefold() != "compx":
+            return []
         if channel.read is _sc630:
             model = (row.get("serial_number") or "").strip().upper()
             if model.startswith("M") and model[1:4].isdigit() and model[:4] != "M100":
@@ -399,4 +422,5 @@ class ReceiverStatusProvider(Provider):
             return []
         level, charging = sample
         return [DeviceStatus(f"{vid:04x}:{pid:04x}", channel.label, level, charging is True,
-                             source=self.name, kind=channel.kind, charging_known=charging is not None)]
+                             source=self.name, kind=channel.kind, charging_known=charging is not None,
+                             approx=f"about {level}% (receiver grade)" if channel.read is _mercury and level is not None else "")]

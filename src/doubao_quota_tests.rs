@@ -29,8 +29,23 @@ fn parses_five_hour_week_and_bonus_windows() {
     assert_eq!(snapshot.rings()[1].remaining, 44.0);
     assert_eq!(snapshot.rings()[0].reset, Some(1900008000));
     assert_eq!(snapshot.extra[0].remaining, 75.0);
-    assert_eq!(snapshot.extra[0].reset, Some(1900000000), "活动额度的时间只能按“到期”呈现，不能当成周期重置");
+assert_eq!(snapshot.extra[0].reset, None, "活动结束时间不能冒充周期重置");
     assert_eq!(snapshot.extra[0].seconds, None);
+    assert_eq!(snapshot.extra[0].value_text(), "750 / 1000");
+    assert_eq!(snapshot.windows[0].value_text(), "72%");
+}
+
+#[test]
+fn bonus_amounts_must_agree_with_the_reported_percentage() {
+    for limit in [
+        json!({"window_type":3,"used_percent":75,"total_amount":1000,"used_amount":250}),
+        json!({"window_type":3,"usage_exhausted":true,"total_amount":1000,"used_amount":250}),
+        json!({"window_type":3,"used_percent":75,"total_amount":1000}),
+        json!({"window_type":3,"total_amount":"1e308","used_amount":"5e307"}),
+        json!({"window_type":3,"total_amount":"0.0008","used_amount":"0.0002"}),
+    ] {
+        assert!(parse(&one_limit(limit)).unwrap().windows[0].amount.is_none());
+    }
 }
 
 #[test]
@@ -94,7 +109,7 @@ fn activity_only_and_empty_plan_names_are_supported() {
     assert_eq!(snapshot.rings()[0].remaining, 70.0);
     let unclassified = parse(&one_limit(json!({"window_type":3,"used_percent":30,"end_time":1900000000000i64}))).unwrap();
     assert_eq!(unclassified.windows[0].label,"其他额度","未知窗口不能仅按数字推断为活动或月额度");
-    assert_eq!(unclassified.windows[0].reset,Some(1900000000));
+    assert_eq!(unclassified.windows[0].reset,None);
 }
 
 #[test]

@@ -195,6 +195,10 @@ struct Cadence {
 }
 
 impl Cadence {
+    fn draw_interval(sample: Duration, animated_overlay: bool) -> Duration {
+        if animated_overlay { sample.min(Duration::from_secs_f64(1.0 / 15.0)) } else { sample }
+    }
+
     fn interval(&mut self, now: Instant, active: bool) -> Duration {
         let last = self.last_activity.get_or_insert(now);
         if active {
@@ -344,7 +348,7 @@ impl Runtime {
     }
 
     fn clear_backdrop(&mut self) {
-        self.backdrop = None;
+        if let Some(backdrop) = &mut self.backdrop { backdrop.reset_session(); }
         self.pipeline.clear_backdrop();
         self.screen = None;
         self.ready = false;
@@ -362,7 +366,8 @@ impl Runtime {
 
     /// 隐藏或锁屏期间释放桌面捕获，并在恢复后重新定位底片。
     pub fn suspend(&mut self) {
-        if self.backdrop.is_some() {
+        self.capture_ready = false;
+        if self.last_frame.is_some() {
             self.clear_backdrop();
             self.controls = Controls::default();
             self.registrations.clear();
@@ -403,7 +408,7 @@ impl Runtime {
         }
         self.capture_ready = needs_backdrop;
         let ppp = ctx.pixels_per_point();
-        let Some((geometry, viewport)) =
+        let Some((geometry, viewport, canvas)) =
             Geometry::for_window(hwnd, layer.body, layer.capture, ppp)?
         else {
             self.ready = false;
@@ -449,6 +454,7 @@ impl Runtime {
             self.options.damping,
         );
         let interval = self.cadence.interval(started, moving || controls.animating);
+        let interval = Cadence::draw_interval(interval, self.pipeline.animated_overlay);
         let backdrop = self.backdrop.get_or_insert_with(Backdrop::default);
         let sample_due = match backdrop.retry_at() {
             Some(at) => started >= at,
@@ -460,7 +466,7 @@ impl Runtime {
         } else if sample_due {
             self.cadence.last_sample = Some(started);
             self.screen = Some(geometry.screen);
-            backdrop.capture(geometry).map_err(str::to_owned)?
+            backdrop.capture(geometry, canvas).map_err(str::to_owned)?
         } else {
             backdrop.current(geometry)
         };
@@ -593,6 +599,18 @@ mod tests {
             Duration::from_secs_f64(1.0 / 60.0)
         );
         assert_eq!(cadence.interval(wake + Duration::from_secs(1), false), idle);
+    }
+
+    #[test]
+    fn animated_overlay_keeps_its_normal_idle_rate_without_desktop_sampling() {
+        let start = Instant::now();
+        let mut cadence = Cadence::default();
+        let normal = cadence.interval(start, false);
+        let idle = cadence.interval(start + Duration::from_secs(120), false);
+        assert_eq!(Cadence::draw_interval(idle, true), normal);
+        assert_eq!(Cadence::draw_interval(idle, false), Duration::from_secs(1));
+        let active = cadence.interval(start + Duration::from_secs(121), true);
+        assert_eq!(Cadence::draw_interval(active, true), active);
     }
 
     #[test]

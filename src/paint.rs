@@ -504,6 +504,20 @@ pub(crate) fn chrome_since(c: &Card, from: usize) {
                                   crate::skin_paint::keep_glass_chrome);
 }
 
+/// 输入框里没有内容时的提示和按键文字，悬停时变成纯白。
+pub(crate) fn hint_ink(hover: f32) -> Color32 { mix(Color32::from_gray(222), theme::WHITE, hover) }
+
+/// 输入框的底。文字压在上面，所以悬停时底色只略微变化，靠描边和文字变亮来提示。
+/// `clear` 表示岛体透明：用深色垫底，桌面再亮也看得清。
+pub(crate) fn input_plate(c: &Card, area: egui::Rect, r: f32, clear: bool, hover: f32) {
+    let (x, y, w, h) = (area.left(), area.top(), area.width(), area.height());
+    c.fill(x, y, w, h, r, if clear { Color32::from_black_alpha((158.0 + 22.0 * hover) as u8) } else { mix(theme::TRACK, Color32::from_gray(43), hover) });
+    if hover > 0.01 { c.stroke(x, y, w, h, r, 1.0, alpha(Color32::from_gray(150), 0.7 * hover)); }
+}
+
+/// 淡淡的一层白，按界面看到的亮度计算。`Color32::from_white_alpha` 会亮得多，盖住灰色小字。
+pub(crate) fn veil(a: u8) -> Color32 { Color32::from_rgba_premultiplied(a, a, a, a) }
+
 /// 玻璃片的白边、内高光和凹槽使用固定配色。
 pub(crate) fn glass_chip(c: &Card, x: f32, y: f32, w: f32, h: f32, r: f32, level: f32) {
     if w < 2.0 || h < 2.0 { return; }

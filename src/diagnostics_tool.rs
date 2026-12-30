@@ -345,7 +345,7 @@ mod archive {
             fs::write(diag.join("updates.log"), "更新准备失败").unwrap();
             fs::write(diag.join("music-gaps.log"), "missing album").unwrap();
             fs::write(diag.join("credentials.json"), "synthetic-oauth-token").unwrap();
-            fs::write(root.join("settings.txt"), "dock=left\nlyrics_enabled=1\nnotifications=some-secret\nemail=private@example.test\nvisible_pages=111111111011\npage_order=10,0,1,2,3,4,5,6,7,8,9,11\npage_order=13\nvisible_pages=11111111111111").unwrap();
+            fs::write(root.join("settings.txt"), "dock=left\nlyrics_enabled=1\nnotifications=some-secret\nemail=private@example.test\nvisible_pages=111111111011\npage_order=10,0,1,2,3,4,5,6,7,8,9,11\npage_order=14\nvisible_pages=111111111111111").unwrap();
 
             let mut snapshot = Map::from_iter([("Path".into(), json!(raw_path))]);
             environment::record_media_query(

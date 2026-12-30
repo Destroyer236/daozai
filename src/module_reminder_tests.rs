@@ -2,7 +2,7 @@ use super::*;
 use crate::app::{Cmd, CALENDAR_PAGE, FOCUS_PAGE, MAIL_PAGE, TODO_PAGE, WATER_PAGE};
 
 fn meeting(uid:&str)->crate::mail::Meeting {
-    crate::mail::Meeting{
+    crate::mail::Meeting{join:None,
         uid:uid.into(), title:uid.into(), at:"09:50".into(),
         start:chrono::Local::now().timestamp()+300, end:None, all_day:false,
     }
@@ -98,4 +98,85 @@ fn reopening_calendar_retries_interrupted_month_sync() {
     h.app.open_calendar(None);
     assert!(h.app.calendar.view.loading);
     assert!(h.app.pending.iter().any(|cmd|matches!(cmd,Cmd::CalendarMonth(_))));
+}
+
+fn meeting_with_link(link:&str)->crate::mail::Meeting {
+    crate::mail::Meeting{join:Some(link.into()),end:Some(chrono::Local::now().timestamp()+3900),..meeting("产品方案评审")}
+}
+
+/// 设置 `DAOZAI_MEETING_PREVIEW_DIR` 时保存画面，供人工核对排版。
+fn meeting_preview(h:&mut H,name:&str) {
+    let Some(dest)=std::env::var_os("DAOZAI_MEETING_PREVIEW_DIR") else {return;};
+    let dest=std::path::PathBuf::from(dest);std::fs::create_dir_all(&dest).unwrap();
+    let mut raster=feature_raster_sized(crate::app::CANVAS_W,WIN_H);
+    for _ in 0..40 {
+        h.t+=1.0/60.0;
+        let now=chrono::Local::now();
+        let env=Env{t:h.t,clock:now.format("%H:%M:%S").to_string(),today:now.format("%Y-%m-%d").to_string(),date:"12月22日 周二".into(),cursor:h.cursor,..Default::default()};
+        let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(crate::app::CANVAS_W,WIN_H))),time:Some(h.t),focused:true,
+            events:h.cursor.map(|p|vec![egui::Event::PointerMoved(p)]).unwrap_or_default(),
+            viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(2.0),..Default::default()})).collect(),..Default::default()};
+        let output=h.ctx.run(raw,|ctx|{egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx,|ui|{
+            h.app.frame(ui,Rect::from_min_size(Pos2::ZERO,Vec2::new(WIN_W,WIN_H)),&env);
+        });});
+        raster.update_textures(&output.textures_delta);
+        raster.buf.fill([0.20,0.24,0.32,1.0]);
+        raster.draw(&h.ctx.tessellate(output.shapes,output.pixels_per_point),output.pixels_per_point);
+        raster.free_textures(&output.textures_delta);
+    }
+    let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);
+    let image=image::RgbaImage::from_raw((crate::app::CANVAS_W*2.0)as u32,(WIN_H*2.0)as u32,rgba).unwrap();
+    image::imageops::crop_imm(&image,200,0,880,470).to_image().save(dest.join(format!("{name}.png"))).unwrap();
+}
+
+fn opened_urls(h:&H)->Vec<&str> {
+    h.cmds.iter().chain(&h.app.pending).filter_map(|cmd|match cmd{Cmd::OpenUrl(url)=>Some(url.as_str()),_=>None}).collect()
+}
+
+#[test]
+fn meeting_reminder_joins_only_after_a_click() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (name,link,label) in [
+        ("notice-tencent","https://meeting.tencent.com/dm/AbC123","加入腾讯会议"),
+        ("notice-meet","https://meet.google.com/abc-defg-hij","加入 Google Meet"),
+    ] {
+        let mut h=H::new();h.frame(vec![]);
+        h.app.meeting_alert(meeting_with_link(link),"飞书".into(),CALENDAR_PAGE);
+        // 第二个来源没有链接，也不能让按钮消失。
+        h.app.meeting_alert(meeting("产品方案评审"),"邮件邀请".into(),CALENDAR_PAGE);
+        for _ in 0..60 {h.frame(vec![]);}
+        meeting_preview(&mut h,name);
+        assert!(opened_urls(&h).is_empty(),"未点击时不能打开链接");
+        h.cmds.clear();h.app.pending.clear();
+        h.app.notice.as_mut().unwrap().at=h.t;
+        h.frame(vec![]);
+        h.click_text(label);
+        assert_eq!(opened_urls(&h),[link]);
+        assert!(h.app.notice.is_none());
+    }
+}
+
+#[test]
+fn calendar_page_offers_join_for_the_next_meeting() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let link="https://meeting.tencent.com/dm/AbC123";
+    let mut h=H::new();h.frame(vec![]);
+    h.app.calendar.local=vec![crate::local_calendar::Entry{event:meeting_with_link(link),reminder:None}];
+    h.app.open_calendar(None);
+    h.hover(H::local(250.0,20.0),1.0);
+    meeting_preview(&mut h,"calendar-join");
+    h.click_text("加入腾讯会议");
+    assert_eq!(opened_urls(&h),[link]);
+}
+
+#[test]
+fn local_events_keep_a_safe_join_link() {
+    let link="https://meeting.tencent.com/dm/AbC123";
+    let entry=crate::local_calendar::Entry{event:meeting_with_link(link),reminder:Some(15)};
+    let edited=crate::local_calendar::Draft::edit(&entry).entry().unwrap();
+    assert_eq!(edited.event.join.as_deref(),Some(link));
+    let row=|join:&str|format!(r#"[{{"uid":"a","title":"会","start":100,"end":200,"join":"{join}"}}]"#);
+    assert_eq!(crate::local_calendar::decode(row(link).as_bytes()).unwrap()[0].event.join.as_deref(),Some(link));
+    assert_eq!(crate::local_calendar::decode(row("https://evil.example/j/1").as_bytes()).unwrap()[0].event.join,None);
+    assert_eq!(crate::local_calendar::decode(br#"[{"uid":"a","title":"x","start":100,"end":200}]"#).unwrap()[0].event.join,None);
 }

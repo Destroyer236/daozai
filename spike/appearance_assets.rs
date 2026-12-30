@@ -1,5 +1,11 @@
 //! 外观资源包的校验、选择和宿主读取接口。
-use super::{bounded, fail, font_assets, LocalPlugins, Manifest, Result};
+use super::{fail, font_assets, LocalPlugins, Manifest, Result};
+#[cfg(windows)]
+#[path = "appearance_preview.rs"]
+pub(super) mod preview;
+#[path = "personal_lyrics.rs"]
+mod personal_lyrics;
+use personal_lyrics::{Personal, PERSONAL};
 use crate::model::Skin;
 use crate::skin_paint::{Palette, CLASSIC, CREAM, GLASS_DARK, GLASS_LIGHT};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -344,6 +350,8 @@ fn parse_expressions(source: &str) -> Result<crate::pet_expressions::ExpressionS
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Selection {
+    #[serde(skip)]
+    unreadable: bool,
     skin: Option<String>,
     icon: Option<String>,
     pet: Option<String>,
@@ -351,16 +359,18 @@ pub(super) struct Selection {
     pet_body: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lyrics: Option<String>,
+    #[serde(skip)]
+    personal: Option<Personal>,
 }
 
 impl Selection {
     const FILE: &str = "active-appearance.json";
 
     pub(super) fn read(dir: &std::path::Path) -> Self {
-        bounded(&dir.join(Self::FILE), 512)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        let mut value: Self = super::read_preference(&dir.join(Self::FILE), 512)
+            .unwrap_or_else(|_| Self { unreadable: true, ..Self::default() });
+        value.personal = Personal::read(dir);
+        value
     }
 
     fn get(&mut self, kind: Kind) -> Option<&mut Option<String>> {
@@ -381,7 +391,7 @@ impl LocalPlugins {
         let Some(id) = Selection::read(dir).skin.filter(|id| super::valid_id(id)) else {
             return false;
         };
-        bounded(&dir.join(format!("local-{id}.json")), 2 * 1024 * 1024)
+        super::bounded(&dir.join(format!("local-{id}.json")), 2 * 1024 * 1024)
             .ok()
             .and_then(|text| serde_json::from_str::<super::Record>(&text).ok())
             .is_some_and(|record| {
@@ -391,16 +401,22 @@ impl LocalPlugins {
     }
 
     pub(super) fn retain_available_appearance(&mut self) {
+        let mut selection = std::mem::take(&mut self.appearance);
         for kind in Kind::SELECTABLE {
-            if self.appearance_id(kind).is_none() {
-                if let Some(slot) = self.appearance.get(kind) {
-                    *slot = None;
-                }
+            if kind == Kind::Lyrics && selection.lyrics.as_deref() == Some(PERSONAL) && selection.personal.is_some() { continue; }
+            let Some(slot) = selection.get(kind) else { continue };
+            if slot.as_deref().is_some_and(|id| self.appearance_package(id, kind).is_none() && !self.unreadable_record(id)) {
+                *slot = None;
             }
         }
+        self.appearance = selection;
     }
 
-    pub(super) fn forget_appearance(&mut self, id: &str) -> Result<()> {
+    pub(super) fn forget_appearance(&mut self, id: &str) -> Result<Option<Selection>> {
+        if self.appearance.unreadable && self.records.get(id).and_then(|r| r.package.as_ref())
+            .is_some_and(|pkg| pkg.manifest.appearance_kind().is_some()) {
+            self.reload_appearance()?;
+        }
         let mut selection = self.appearance.clone();
         let mut changed = false;
         for kind in Kind::SELECTABLE {
@@ -410,16 +426,25 @@ impl LocalPlugins {
             }
         }
         if changed {
+            let previous = self.appearance.clone();
             self.save_appearance(selection)?;
+            return Ok(Some(previous));
         }
+        Ok(None)
+    }
+
+    fn reload_appearance(&mut self) -> Result<()> {
+        self.appearance = super::read_preference(&self.dir.join(Selection::FILE), 512)?;
+        self.appearance.personal = Personal::read(&self.dir);
+        self.retain_available_appearance();
         Ok(())
     }
 
-    fn save_appearance(&mut self, selection: Selection) -> Result<()> {
+    pub(super) fn save_appearance(&mut self, selection: Selection) -> Result<()> {
         crate::model::atomic_write(
             &self.dir.join(Selection::FILE),
             &serde_json::to_vec(&selection)?,
-        )?;
+        ).map_err(|e| super::plugin_file_error(&e))?;
         self.appearance = selection;
         Ok(())
     }
@@ -443,20 +468,25 @@ impl LocalPlugins {
             Kind::Font => return None,
         }
         .as_deref()?;
+        if kind == Kind::Lyrics && id == PERSONAL && self.appearance.personal.is_some() {
+            return Some(PERSONAL);
+        }
         self.appearance_package(id, kind).map(|_| id)
     }
 
     pub(crate) fn appearance_choices(&self, kind: Kind) -> impl Iterator<Item = (&str, &str)> {
-        self.records.keys().filter_map(move |id| {
-            self.appearance_package(id, kind)
-                .map(|package| (id.as_str(), package.manifest.name.as_str()))
-        })
+        let personal = (kind == Kind::Lyrics && self.appearance.personal.is_some())
+            .then_some((PERSONAL, crate::tr!("个人配色", "My colors")));
+        personal.into_iter().chain(self.records.keys().filter_map(move |id| {
+            self.appearance_package(id, kind).map(|package| (id.as_str(), package.manifest.name.as_str()))
+        }))
     }
 
     pub(crate) fn select_appearance(&mut self, kind: Kind, id: Option<&str>) -> Result<()> {
-        if id.is_some_and(|id| self.appearance_package(id, kind).is_none()) {
+        if id.is_some_and(|id| !self.appearance_choices(kind).any(|(key, _)| key == id)) {
             return Err(fail("所选外观资源包未安装或未启用"));
         }
+        if self.appearance.unreadable { self.reload_appearance()?; }
         let mut selection = self.appearance.clone();
         let slot = selection.get(kind).ok_or_else(|| fail("画布字体随字体包启用"))?;
         if slot.as_deref() == id {
@@ -467,6 +497,9 @@ impl LocalPlugins {
     }
 
     fn active_appearance(&self, kind: Kind) -> Option<&Pack> {
+        if kind == Kind::Lyrics && self.appearance_id(kind)? == PERSONAL {
+            return Some(&self.appearance.personal.as_ref()?.pack);
+        }
         self.appearance_package(self.appearance_id(kind)?, kind)?
             .appearance
             .get()
@@ -539,12 +572,8 @@ impl LocalPlugins {
         }
         let built_in = skin.as_deref().copied();
         let current = self.appearance_id(kind);
-        let title = current
-            .and_then(|id| self.appearance_package(id, kind))
-            .map_or_else(
-                || built_in.map_or(crate::tr!("内置", "Built-in"), Skin::label),
-                |pkg| pkg.manifest.name.as_str(),
-            );
+        let title = self.appearance_choices(kind).find(|(id, _)| Some(*id) == current)
+            .map_or_else(|| built_in.map_or(crate::tr!("内置", "Built-in"), Skin::label), |(_, name)| name);
         let initial = current.map_or(Choice::BuiltIn(built_in), |id| Choice::Plugin(id.into()));
         let mut selection = initial.clone();
         let label = kind.label();
@@ -588,11 +617,11 @@ impl LocalPlugins {
                                     Choice::Plugin(id.into()),
                                     name,
                                 );
-                                super::ui::plugin_tag(ui);
+                                if id != PERSONAL { super::ui::plugin_tag(ui); }
                             });
                         }
                     });
-                if current.is_some() {
+                if current.is_some_and(|id| id != PERSONAL) {
                     super::ui::plugin_tag(ui);
                 }
             })

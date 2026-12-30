@@ -265,6 +265,33 @@ fn canvas_invalid_image_is_reported_in_status_and_devtools() -> Result<()> {
 }
 
 #[test]
+fn status_expiry_retires_the_pinned_reading_until_a_fresh_result_arrives() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let id = "fixture.expiring";
+    let path = fixture.plugin(id, "status", &["status.page", "island.pinned", "storage"], json!({}), r#"
+        function refresh(input) {
+            const expires = input.storage || 1;
+            return {status:{state:"running",label:"监控",expires_at:expires},pinned:{text:"GPU 71%"}};
+        }
+    "#)?;
+    let mut host = fixture.host();
+    host.install(&path)?;
+    host.enable(id, true)?;
+    host.set_pinned(id, true)?;
+    settle(&mut host, false);
+    assert_eq!(status(&host, id).1, StatusHealth::Stale);
+    assert!(host.pinned_displays(false).0.is_empty(), "过期读数仍在常驻位");
+
+    host.records.get_mut(id).unwrap().storage = json!(chrono::Utc::now().timestamp() + 90);
+    host.next.remove(id);
+    settle(&mut host, false);
+    let (pins, next) = host.pinned_displays(false);
+    assert_eq!(pins[0].text, "GPU 71%");
+    assert!(next.is_some_and(|delay| delay <= Duration::from_secs(90)));
+    Ok(())
+}
+
+#[test]
 fn script_timeout_retries_without_marking_saved_status_or_pinned_content_invalid() -> Result<()> {
     let fixture = Fixture::new()?;
     let id = "fixture.timeout";
@@ -419,6 +446,26 @@ fn structured_status_layout_rejects_out_of_contract_manifests() -> Result<()> {
     assert!(Manifest::decode(&manifest.to_string()).is_err());
     manifest.as_object_mut().unwrap().remove("statusLayout");
     assert!(Manifest::decode(&manifest.to_string()).is_ok());
+    Ok(())
+}
+
+#[test]
+fn plugin_test_reports_invalid_status_field_and_limit_without_private_values() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let path = fixture.plugin(PRINTER, "status", &["status.page", "timer"],
+        json!({"source.read":"file"}), SOURCE_STATUS)?;
+    let input = fixture.0.join("mock.json");
+    for (key, value, field, count, limit) in [
+        ("summary", json!("私".repeat(121)), "status.summary", "121", "120"),
+        ("metrics", json!([{"label":"标签","value":"私".repeat(33)}]), "status.metrics[0].value", "33", "32"),
+        ("tags", json!(["a","b","c","d","私"]), "status.tags", "5", "4"),
+    ] {
+        let output = json!({"status":{"state":"idle","label":"测试", (key):value}});
+        fs::write(&input, json!({"sources":{"default":{"status":"ready","text":output.to_string()}}}).to_string())?;
+        let error = market::test_project(&path, Some(&input)).unwrap_err().to_string();
+        assert!(error.contains(field) && error.contains(count) && error.contains(limit), "{error}");
+        assert!(!error.contains('私'), "{error}");
+    }
     Ok(())
 }
 

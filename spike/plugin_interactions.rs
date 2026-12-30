@@ -1,11 +1,16 @@
 //! 脚本按钮、专注事件和提醒共用插件的串行执行队列。
 
 use super::*;
+#[path = "lyrics_prompt.rs"]
+pub(super) mod lyrics_prompt;
+#[cfg(windows)]
+#[path = "submission_prompt.rs"]
+pub(super) mod submission_prompt;
 use crate::{
     paint::Card,
     plugin_canvas::{live::Hit, Kind, Node},
     plugin_canvas_ui::{LiveOptions, LiveResult},
-    plugin_status::{valid_text, StatusState},
+    plugin_status::{validate_text, StatusState},
     plugin_status_ui::{self, ClickTarget, Interaction, InteractionResponse},
 };
 use eframe::egui;
@@ -13,6 +18,12 @@ use std::collections::{BTreeSet, VecDeque};
 use url::{Host, Url};
 
 const MAX_QUEUED_STATUS_ACTIONS: usize = 12;
+
+pub(super) fn has_canvas_action(nodes: &[crate::plugin_canvas::Node], id: &str) -> bool {
+    use crate::plugin_canvas::{live::Hit, Kind};
+    nodes.iter().any(|node| matches!(&node.hit,Some(Hit::Action(key)) if key==id)
+        || matches!(&node.kind,Kind::Group{group,..} if has_canvas_action(group,id)))
+}
 
 // 表单仍以普通对象的方式传给脚本。只记录本次读取的字段，用来区分保存与无关操作。
 pub(super) const ACTION_WITH_FORM_READS: &str = r#"(() => {
@@ -206,12 +217,8 @@ pub(super) struct ScriptNotice {
 
 impl ScriptNotice {
     pub(super) fn validate(&mut self, logs: &mut Vec<String>) -> Result<()> {
-        if !valid_text(&self.id, 128) {
-            return Err(fail("notice.id 需要 1 至 128 个字符，不能只含空白或包含控制字符"));
-        }
-        if !valid_text(&self.title, 40) {
-            return Err(fail("notice.title 需要 1 至 40 个字符，不能只含空白或包含控制字符"));
-        }
+        validate_text("notice.id", &self.id, 128)?;
+        validate_text("notice.title", &self.title, 40)?;
         if self.icon.as_deref().is_some_and(|icon| crate::plugin_setting_catalog::icon_path(icon).is_none()) {
             return Err(fail("notice.icon 须使用内置画布图标名称"));
         }
@@ -288,12 +295,15 @@ pub(super) struct FormDraft {
 #[derive(Default)]
 pub(super) struct InteractionState {
     browser_link: Option<BrowserLinkRequest>,
+    lyrics: Option<lyrics_prompt::Preview>,
     prompt: Option<PluginPrompt>,
     pub(super) revision: u64,
     pub(super) forms: BTreeMap<String, FormDraft>,
     pub(super) action_repaint: Option<egui::Context>,
     pub(super) action_changed: bool,
     pub(super) notices: BTreeMap<String, ScriptNotice>,
+    #[cfg(windows)]
+    pub(super) test_notice: Option<String>,
     calls: BTreeMap<String, VecDeque<Call>>,
     pinned_entry: Option<(String, PinnedEntry)>,
     pinned_actions: BTreeSet<String>,
@@ -360,6 +370,7 @@ impl InteractionState {
 
     pub(super) fn holds_page(&self, id: &str) -> bool {
         self.browser_link.as_ref().is_some_and(|request| request.plugin_id == id)
+            || self.lyrics.as_ref().is_some_and(|p| p.plugin_id == id)
             || self.prompt.as_ref().is_some_and(|prompt| prompt.plugin_id == id)
     }
 
@@ -409,6 +420,9 @@ impl InteractionState {
         self.calls.remove(id);
         self.forms.remove(id);
         self.notices.remove(id);
+        #[cfg(windows)]
+        if self.test_notice.as_deref()==Some(id) {self.test_notice=None;}
+        if self.lyrics.as_ref().is_some_and(|p| p.plugin_id == id) { self.lyrics = None; }
         if self.browser_link.as_ref().is_some_and(|request| request.plugin_id == id) {
             self.browser_link = None;
         }
@@ -425,6 +439,7 @@ impl InteractionState {
         self.calls.retain(|id, _| keep(id));
         self.forms.retain(|id, _| keep(id));
         self.notices.retain(|id, _| keep(id));
+        if self.lyrics.as_ref().is_some_and(|p| !keep(&p.plugin_id)) { self.lyrics = None; }
         if self.browser_link.as_ref().is_some_and(|request| !keep(&request.plugin_id)) {
             self.browser_link = None;
         }
@@ -512,6 +527,9 @@ impl Manifest {
             if let Some(hit) = &node.hit {
                 if !self.has_capability("action") {
                     return Err(fail("画布的点击区域需要声明 action"));
+                }
+                if matches!(hit, Hit::Lyrics(_)) && !self.has_capability("lyrics.apply") {
+                    return Err(fail("配色预览需要声明 lyrics.apply"));
                 }
                 if let Hit::Open(url) = hit {
                     if self.open_action_url(url).is_none() {
@@ -716,6 +734,10 @@ impl LocalPlugins {
     }
 
     pub(crate) fn status_height(&self, id: &str, native_page_dots: bool) -> f32 {
+        #[cfg(windows)]
+        if self.status_page(id).is_some_and(|(_, s, h)| s.is_none() && h != StatusHealth::Waiting) {
+            return 195.0;
+        }
         let minimum: f32 = if self.interactions.holds_page(id) { 185.0 } else { 0.0 };
         let layout = self.status_layout(id);
         let status = self.status_page(id).and_then(|(_, status, _)| status);
@@ -763,8 +785,56 @@ impl LocalPlugins {
         let Some((_, status, health)) = self.status_page(id) else {
             return InteractionResponse::default();
         };
-        let layout = self.status_layout(id);
         let record = &self.records[id];
+        let Some(status) = status else {
+            let hint = match (health, record.source_kind()) {
+                (StatusHealth::Offline, Some(SourceKind::File)) =>
+                    Some(crate::tr!("检查文件路径和 UTF-8 文本格式", "Check the file path and UTF-8 encoding")),
+                (StatusHealth::Offline, Some(SourceKind::Loopback)) =>
+                    Some(crate::tr!("检查本机采集程序和授权地址", "Check the local service and address")),
+                (StatusHealth::Unconfigured, Some(SourceKind::Loopback)) =>
+                    Some(crate::tr!("启动采集程序，在插件设置中授权地址", "Start the local service and allow its URL")),
+                (StatusHealth::Unconfigured, _) =>
+                    Some(crate::tr!("可在插件设置中授权读取", "Grant read access in plugin settings")),
+                #[cfg(windows)]
+                (StatusHealth::Offline, Some(SourceKind::Https)) =>
+                    Some(crate::tr!("在插件设置中检查网络授权与错误", "Check network access in plugin settings")),
+                _ => None,
+            };
+            #[cfg(windows)]
+            let missing = record.package.as_ref().is_some_and(|p| p.manifest.setup.as_ref()
+                .is_some_and(|s|s.should_ask(record,&p.manifest)));
+            #[cfg(windows)]
+            let detail = (health == StatusHealth::Offline).then(|| {
+                self.offline_hints.get(id).cloned().or_else(|| self.source_fetch.get(id)?
+                    .failures().next().map(|(_, reason)| reason.description()))
+            }).flatten();
+            #[cfg(windows)]
+            let hint = if missing {Some(crate::tr!("请先完成首次设置","Complete the initial setup"))}else{detail.as_deref().or(hint)};
+            plugin_status_ui::draw_unavailable(c, health, hint);
+            #[cfg(windows)]
+            if !matches!(health, StatusHealth::Waiting | StatusHealth::Ready) {
+                let delay = self.source_fetch.get(id).and_then(|s| s.next_due())
+                    .map_or(0, |t| t.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u64);
+                let retry = (health != StatusHealth::Unconfigured).then_some(delay);
+                let (again, connect) = plugin_status_ui::recover(c, id, retry, missing || record.source_kind().is_some(),
+                    block_actions || self.jobs.contains_key(id));
+                if again {
+                    self.next.remove(id);
+                    self.status.insert(id.to_owned(), Err(StatusHealth::Waiting));
+                    self.errors.remove(id);
+                    c.ui.ctx().request_repaint();
+                } else if connect {
+                    if !missing { self.native.connect = Some(id.to_owned()); }
+                    self.native.settings = Some(id.to_owned());
+                    c.ui.ctx().request_repaint();
+                } else if delay > 0 && c.live {
+                    c.ui.ctx().request_repaint_after(Duration::from_secs(1));
+                }
+            }
+            return InteractionResponse::default();
+        };
+        let layout = self.status_layout(id);
         let package = record.package.as_ref().unwrap();
         let logs = &self.devtools.logs;
         let revision = self.status.get(id).and_then(|state| state.as_ref().ok()).map_or(0, |state| state.0);
@@ -808,10 +878,8 @@ impl LocalPlugins {
                 }
             }
         };
-        let (mut response, action) = if let Some(controls) = status.filter(|status| {
-            health == crate::plugin_status::StatusHealth::Ready && status.has_interactions()
-        }) {
-            let mut status = controls.clone();
+        let (mut response, action) = if status.has_interactions() {
+            let mut status = status.clone();
             let layout = layout.cloned();
             let draft = self.interactions.forms.entry(id.to_owned())
                 .or_insert_with(|| FormDraft { revision, values: Values::new() });
@@ -825,7 +893,7 @@ impl LocalPlugins {
             interaction.finish()
         } else {
             plugin_status_ui::draw_status_page(
-                c, id, status, health, layout, backdrop, hide_sensitive, Some(&mut paint_canvas),
+                c, id, status, layout, backdrop, hide_sensitive, Some(&mut paint_canvas),
             );
             (InteractionResponse::default(), None)
         };
@@ -858,11 +926,14 @@ impl LocalPlugins {
     }
 
     pub(crate) fn island_prompt_pending(&self) -> bool {
-        self.interactions.browser_link.is_some() || self.interactions.prompt.is_some()
+        #[cfg(windows)]
+        if self.jobs.values().any(|job| job.awaiting_submission()) { return true; }
+        self.interactions.lyrics.is_some() || self.interactions.browser_link.is_some() || self.interactions.prompt.is_some()
     }
 
     pub(crate) fn expire_island_prompts(&mut self) {
         let expired = |created: std::time::Instant| created.elapsed() >= std::time::Duration::from_secs(30);
+        if self.interactions.lyrics.as_ref().is_some_and(|p| expired(p.created)) { self.interactions.lyrics = None; }
         if self.interactions.browser_link.as_ref().is_some_and(|request| expired(request.created)) {
             self.cancel_browser_link();
         }
@@ -872,7 +943,12 @@ impl LocalPlugins {
     }
 
     pub(crate) fn clear_island_prompts(&mut self) {
+        #[cfg(windows)]
+        for job in self.jobs.values().filter(|job|job.awaiting_submission()) {
+            job.cancelled.store(true, Ordering::Release);
+        }
         self.cancel_browser_link();
+        self.interactions.lyrics = None;
         self.interactions.prompt = None;
     }
 
@@ -1048,6 +1124,7 @@ impl LocalPlugins {
                     Hit::Action(action) => (Some(action.as_str()), None, None),
                     Hit::Open(url) => (None, Some(url.as_str()), None),
                     Hit::Copy(text) => (None, None, Some(text.as_str())),
+                    Hit::Lyrics(style) => return self.queue_lyrics_preview(ctx, id, revision, style),
                     Hit::Reorder { .. } => return false,
                 }
             }
@@ -1072,6 +1149,28 @@ impl LocalPlugins {
             return true;
         }
         let Some(action) = action else { return false; };
+        #[cfg(windows)]
+        if matches!(action, "daozai-connect" | "daozai-settings") {
+            let manifest = &self.records[id].package.as_ref().unwrap().manifest;
+            let connect = action == "daozai-connect";
+            if !super::ui::standalone_settings_page(manifest) || card.is_some()
+                || connect && manifest.source_kind().is_none()
+                || matches!(&target, ClickTarget::Canvas(_))
+                    && !status.canvas.as_ref().is_some_and(|c|has_canvas_action(&c.nodes,action)) {
+                return false;
+            }
+            // 只打开当前插件的宿主界面，脚本没有读写设置或替用户同意的权限。
+            self.native.connect = connect.then(||id.to_owned());
+            self.native.settings = Some(id.to_owned());
+            ctx.request_repaint();
+            return true;
+        }
+        #[cfg(windows)]
+        if matches!(self.records[id].package.as_ref().unwrap().manifest.provider(),
+            Some(native_source::Provider::Wechat | native_source::Provider::Topbar)) {
+            let command = action.to_owned();
+            return self.native_action(id, &command).unwrap_or(false);
+        }
         if queueable {
             if !self.interactions.can_queue_status_action(id)
                 || self.jobs.get(id).and_then(|job| job.action.as_ref()).is_some_and(|(id, _)| id == action)
@@ -1118,9 +1217,20 @@ impl LocalPlugins {
     ) -> Vec<crate::plugin_notice::Event> {
         use crate::plugin_notice::{Completion, Event};
         let pending = std::mem::take(&mut self.interactions.notices);
+        let preview = self.interactions.test_notice.take();
         if !enabled {
             return Vec::new();
         }
+        let sample = preview.and_then(|id| {
+            let record=self.records.get(&id).filter(|r|r.enabled && !r.market_revoked)?;
+            let m=&record.package.as_ref()?.manifest;
+            m.has_capability("notice").then(||Event::Completed(Completion {
+                source:format!("sdk:{id}"),name:m.name.clone(),id:format!("preview-{now_ms}"),session:None,
+                markdown:crate::tr!("这条提醒只测试显示效果，不影响已设定的提醒。","This sample leaves your scheduled alerts unchanged.").into(),
+                title:Some(crate::tr!("测试提醒","Test alert").into()),icon:None,
+                open_page:m.is_status_page() && !record.status_page_disabled,action_label:None,interaction:None,
+            }))
+        });
         pending
             .into_iter()
             .filter_map(|(id, notice)| {
@@ -1150,6 +1260,7 @@ impl LocalPlugins {
                     interaction: None,
                 }))
             })
+            .chain(sample)
             .collect()
     }
 }

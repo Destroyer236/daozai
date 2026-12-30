@@ -301,7 +301,41 @@ pub(crate) fn log_native(source:&str,track:&str,artist:&str,outcome:&str,elapsed
     crate::resources::append_log(&crate::model::config_dir().join("diagnostics"),"lyrics.log",&line);
 }
 
-/// 返回歌词及是否仍需等待酷狗缓存；等待期间复用已有歌词，不重复访问在线服务。
+/// 播放器可能在在线查询之后才写好缓存。缺少定位文件所需的歌曲信息时不安排复查。
+pub(crate) enum PlayerCache {
+    Kugou,
+    #[cfg(windows)]
+    Bodian(u64),
+    #[cfg(windows)]
+    Kuwo,
+}
+
+impl PlayerCache {
+    pub(crate) fn for_song(source:&str,artist:&str,song_id:Option<u64>)->Option<Self>{
+        if source.to_ascii_lowercase().contains("kugou"){return Some(Self::Kugou);}
+        #[cfg(windows)]
+        if source.eq_ignore_ascii_case("bodian_pc.exe"){return song_id.filter(|id|*id!=0).map(Self::Bodian);}
+        #[cfg(windows)]
+        if source.eq_ignore_ascii_case("kwmusic.exe") && !artist.is_empty(){return Some(Self::Kuwo);}
+        #[cfg(not(windows))]
+        let _=(artist,song_id);
+        None
+    }
+
+    pub(crate) fn read(self,track:&str,artist:&str,duration:f64)->Option<Lyrics>{
+        let (player,lyrics)=match self {
+            Self::Kugou=>("酷狗",kugou_cache::read(track,artist,duration)),
+            #[cfg(windows)]
+            Self::Bodian(id)=>("波点",crate::smtc::bodian::read_lyrics(id)),
+            #[cfg(windows)]
+            Self::Kuwo=>("酷我",crate::smtc::kuwo::read_lyrics(track,artist)),
+        };
+        trace(||format!("{player}本地:{}",if lyrics.is_some(){"命中"}else{"无"}));
+        lyrics
+    }
+}
+
+/// 返回歌词及是否仍需等待播放器缓存；等待期间复用已有歌词，不重复访问在线服务。
 pub fn fetch_for_display(source:&str,track:&str,artist:&str,duration:f64,song_id:Option<u64>,cached:Option<Lyrics>)->Result<(Lyrics,bool),FetchError>{
     fetch_for_display_with(source,track,artist,duration,song_id,cached,false)
 }
@@ -312,19 +346,8 @@ pub fn fetch_for_display_with(source:&str,track:&str,artist:&str,duration:f64,so
     let _skip=SkipNegative::set(manual);
     let started=std::time::Instant::now();
     let result=(||{
-        if source.to_ascii_lowercase().contains("kugou"){
-            if let Some(lyrics)=kugou_cache::read(track,artist,duration){trace(||"酷狗本地:命中".into());return Ok((lyrics,false));}
-            trace(||"酷狗本地:无".into());
-            return cached.map(Ok).unwrap_or_else(||fetch(track,artist,duration)).map(|lyrics|(lyrics,true));
-        }
-        #[cfg(windows)]
-        if source.eq_ignore_ascii_case("bodian_pc.exe") {
-            if let Some(lyrics)=song_id.and_then(crate::smtc::bodian::read_lyrics){trace(||"波点本地:命中".into());return Ok((lyrics,false));}
-            return cached.map(Ok).unwrap_or_else(||fetch(track,artist,duration)).map(|lyrics|(lyrics,true));
-        }
-        #[cfg(windows)]
-        if source.eq_ignore_ascii_case("kwmusic.exe") {
-            if let Some(lyrics)=crate::smtc::kuwo::read_lyrics(track,artist){trace(||"酷我本地:命中".into());return Ok((lyrics,false));}
+        if let Some(cache)=PlayerCache::for_song(source,artist,song_id){
+            if let Some(lyrics)=cache.read(track,artist,duration){return Ok((lyrics,false));}
             return cached.map(Ok).unwrap_or_else(||fetch(track,artist,duration)).map(|lyrics|(lyrics,true));
         }
         fetch_for_source(source,track,artist,duration,song_id).map(|lyrics|(lyrics,false))
@@ -341,18 +364,13 @@ pub fn fetch_for_display_with(source:&str,track:&str,artist:&str,duration:f64,so
 
 /// 原生缓存优先；未缓存的新歌仍可使用已有在线来源。
 pub fn fetch_for_source(source:&str,track:&str,artist:&str,duration:f64,song_id:Option<u64>)->Result<Lyrics,FetchError> {
-    #[cfg(windows)]
-    if source.eq_ignore_ascii_case("kwmusic.exe") {
-        if let Some(lyrics)=crate::smtc::kuwo::read_lyrics(track,artist){trace(||"酷我本地:命中".into());return Ok(lyrics);}
-    }
-    #[cfg(windows)]
-    if source.eq_ignore_ascii_case("bodian_pc.exe") {
-        if let Some(lyrics)=song_id.and_then(crate::smtc::bodian::read_lyrics){trace(||"波点本地:命中".into());return Ok(lyrics);}
+    if let Some(cache)=PlayerCache::for_song(source,artist,song_id) {
+        if let Some(lyrics)=cache.read(track,artist,duration){return Ok(lyrics);}
     }
     if source.to_ascii_lowercase().contains("qqmusic") {
         let common=cache_path(track,artist,duration);
         let path=common.parent().unwrap().join("qqmusic").join(common.file_name().unwrap());
-        if let Some(lyrics)=read_cache(&path).filter(|lyrics|!romanized(track,lyrics)){trace(||"本地缓存:命中".into());return Ok(lyrics);}
+        if let Some(lyrics)=duration_cache(&path,track,artist,duration){trace(||"本地缓存:命中".into());return Ok(lyrics);}
         if let Some(remembered)=read_negative(&path){trace(||"近期已确认无同步歌词".into());return remembered;}
         let preferred=fetch_qqmusic("https://c.y.qq.com",track,artist,duration);
         trace(||format!("QQ音乐:{}",outcome(&preferred)));
@@ -366,9 +384,6 @@ pub fn fetch_for_source(source:&str,track:&str,artist:&str,duration:f64,song_id:
             (Ok(lyrics),_)|(_,Ok(lyrics))=>Ok(lyrics),
             (Err(FetchError::NotFound),Err(error))|(Err(error),_)=>Err(error),
         };
-    }
-    if source.to_ascii_lowercase().contains("kugou"){
-        if let Some(lyrics)=kugou_cache::read(track,artist,duration){return Ok(lyrics);}
     }
     if source.eq_ignore_ascii_case("cloudmusic.exe"){
         if let Some(id)=song_id.filter(|id|*id>0){
@@ -471,7 +486,7 @@ fn fetch_online_detail(track:&str,artist:&str,duration_secs:f64,skip:Skip)->(Res
     if track.trim().is_empty() || artist.trim().is_empty(){return (Err(FetchError::IncompleteMetadata),true);}
     let path=cache_path(track,artist,duration_secs);
     // 旧版本可能缓存过罗马音版本：忽略它重新查找原文。
-    if let Some(lyrics)=read_cache(&path).filter(|lyrics|!romanized(track,lyrics)){trace(||"本地缓存:命中".into());return (Ok(lyrics),false);}
+    if let Some(lyrics)=duration_cache(&path,track,artist,duration_secs){trace(||"本地缓存:命中".into());return (Ok(lyrics),false);}
     if let Some(remembered)=read_negative(&path){trace(||"近期已确认无同步歌词".into());return (remembered,false);}
     let netease=(skip!=Skip::Netease).then_some("https://music.163.com");
     let qq=(skip!=Skip::QqMusic).then_some("https://c.y.qq.com");
@@ -488,9 +503,30 @@ fn fetch_online_detail(track:&str,artist:&str,duration_secs:f64,skip:Skip)->(Res
 }
 
 fn cache_path(track:&str,artist:&str,duration:f64)->std::path::PathBuf {
-    let key=format!("{}|{}|{duration:.0}",normalized(track),normalized(artist));
+    crate::model::config_dir().join("lyrics").join(cache_file(&normalized(track),&normalized(artist),duration))
+}
+
+fn cache_file(track:&str,artist:&str,duration:f64)->String {
+    let key=format!("{track}|{artist}|{duration:.0}");
     let hash=key.bytes().fold(14695981039346656037u64,|h,b|(h^b as u64).wrapping_mul(1099511628211));
-    crate::model::config_dir().join("lyrics").join(format!("{hash:016x}.lrc"))
+    format!("{hash:016x}.lrc")
+}
+
+fn duration_cache(path:&std::path::Path,track:&str,artist:&str,duration:f64)->Option<Lyrics> {
+    let read=|p:&std::path::Path|read_cache(p).filter(|lyrics|!romanized(track,lyrics));
+    if let Some(exact)=read(path){return Some(exact);}
+    // 只复用同一来源的同步歌词。失败记录仍按精确时长读取，未知时长不参与匹配。
+    if !(3.0..=86400.0).contains(&duration) || artist.trim().is_empty(){return None;}
+    let (name,singer)=(normalized(track),normalized(artist));
+    let base=duration.round_ties_even();
+    let side=if duration<base {-1.0}else{1.0};
+    for step in [1.0,-1.0,2.0,-2.0,3.0,-3.0] {
+        let seconds=base+side*step;
+        if seconds<=0.0 || (seconds-duration).abs()>3.0 {continue;}
+        let candidate=path.with_file_name(cache_file(&name,&singer,seconds));
+        if let Some(lyrics)=read(&candidate){return Some(lyrics);}
+    }
+    None
 }
 
 fn valid_spans(text: &str, spans: &[TimedSpan]) -> bool {
@@ -989,6 +1025,18 @@ mod tests {
     }
 
     #[test]
+    fn qq_long_track_uses_the_recovered_duration_to_match_the_right_version() {
+        let track="Example (10 Minute Version|Explicit)";
+        let candidates=serde_json::json!([
+            {"songmid":"short","songname":track,"singer":[{"name":"Artist"}],"interval":184},
+            {"songmid":"long","songname":track,"singer":[{"name":"Artist"}],"interval":613},
+            {"songmid":"other","songname":track,"singer":[{"name":"Other"}],"interval":613}
+        ]);
+        let duration=crate::smtc::timeline_duration("QQMusic.exe",1_835_032_704,Some(1.0));
+        assert_eq!(qq_candidates(candidates.as_array().unwrap(),track,"Artist",duration),["long"]);
+    }
+
+    #[test]
     fn qq_matching_rejects_wrong_artist_version_duration_and_invalid_id() {
         let items=serde_json::json!([
             {"songmid":"wrongartist","songname":"Track","singer":[{"name":"Cover"}],"interval":215},
@@ -1243,6 +1291,30 @@ mod tests {
         std::fs::write(&path,"broken cache").unwrap();
         assert!(read_cache(&path).is_none());
         let _=std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn duration_jitter_reuses_only_positive_hits_in_the_same_player_cache() {
+        let root=std::env::temp_dir().join(format!("daozai-duration-{}-{:?}",std::process::id(),std::thread::current().id()));
+        let hit=|dir:&std::path::Path,duration|dir.join(cache_path("Track","Artist",duration).file_name().unwrap());
+        for dir in [root.join("qqmusic"),root.clone()] {
+            let path=hit(&dir,120.0);
+            let lookup=|seconds|duration_cache(&hit(&dir,seconds),"Track","Artist",seconds);
+            assert!(lookup(120.0).is_none());
+            write_negative(&hit(&dir,119.0),None);
+            write_cache(&hit(&dir,123.0),&parse_lrc("[00:01.00]far"));
+            assert_eq!(lookup(120.0).unwrap().lines[0].text,"far");
+            assert!(read_negative(&path).is_none());
+            write_cache(&hit(&dir,122.0),&parse_lrc("[00:01.00]near"));
+            assert_eq!(lookup(120.0).unwrap().lines[0].text,"near");
+            assert!(lookup(117.0).is_none());
+            write_cache(&path,&parse_lrc("[00:01.00]exact"));
+            assert_eq!(lookup(120.0).unwrap().lines[0].text,"exact");
+            assert_eq!(hit(&dir,120.5),path);
+            write_cache(&hit(&dir,1.0),&parse_lrc("[00:01.00]short"));
+            assert!(lookup(0.0).is_none());
+        }
+        let _=std::fs::remove_dir_all(root);
     }
 
     #[test]

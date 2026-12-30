@@ -49,6 +49,7 @@ pub(super) struct Pipeline {
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     pub(super) needs_backdrop: bool,
+    pub(super) animated_overlay: bool,
     backdrop: Option<BackdropTexture>,
 }
 
@@ -61,7 +62,8 @@ struct BackdropTexture {
 impl Pipeline {
     pub(super) fn new(state: &egui_wgpu::RenderState, shader: &str) -> Result<Self, String> {
         let source = format!("{PRELUDE}\n{shader}");
-        let (_, needs_backdrop) = validate_shader(&source)?;
+        let (module, needs_backdrop) = validate_shader(&source)?;
+        let animated_overlay = !needs_backdrop && reads_clock(&module);
         let device = &state.device;
         with_error_scopes(device, || {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -158,6 +160,7 @@ impl Pipeline {
                 uniform,
                 sampler,
                 needs_backdrop,
+                animated_overlay,
                 backdrop: None,
             }
         })
@@ -287,8 +290,20 @@ fn dock_code(dock: Dock) -> u32 {
 }
 
 #[cfg(feature = "sdk-js")]
-pub(crate) fn validate_plugin_shader(shader: &str) -> Result<(), String> {
-    validate_shader(&format!("{PRELUDE}\n{shader}")).map(|_| ())
+pub(crate) fn validate_plugin_shader(shader: &str) -> Result<bool, String> {
+    validate_shader(&format!("{PRELUDE}\n{shader}")).map(|(_, needs_backdrop)| needs_backdrop)
+}
+
+fn reads_clock(module: &wgpu::naga::Module) -> bool {
+    use wgpu::naga::Expression::{AccessIndex, GlobalVariable};
+    // 只识别材质主函数对 Frame 第五个字段 env.x（秒）的直接读取，避免静态描边持续刷新。
+    module.functions.iter().any(|(_, f)| f.name.as_deref() == Some("material") &&
+        f.expressions.iter().any(|(_, expr)| {
+            let AccessIndex { base, index: 0 } = *expr else { return false };
+            let AccessIndex { base, index: 4 } = f.expressions[base] else { return false };
+            let GlobalVariable(handle) = f.expressions[base] else { return false };
+            module.global_variables[handle].name.as_deref() == Some("frame")
+        }))
 }
 
 fn validate_shader(source: &str) -> Result<(wgpu::naga::Module, bool), String> {
@@ -378,6 +393,16 @@ mod tests {
     #[test]
     fn built_in_lens_shader_validates_with_the_material_prelude() {
         validate_shader(&format!("{PRELUDE}\n{}", super::super::GLASS_LENS_SHADER)).unwrap();
+    }
+
+    #[test]
+    fn material_clock_ignores_comments_scale_and_unused_helpers() {
+        for (value, animated) in [("frame.env.x", true), ("frame.env.z", false), ("0.5", false)] {
+            let source = format!("{PRELUDE}\n// frame.env.x\nfn unused() -> f32 {{ return frame.env.x; }}\nfn material(input: MaterialIn) -> vec4<f32> {{ return vec4<f32>({value}); }}");
+            let (module, needs_backdrop) = validate_shader(&source).unwrap();
+            assert!(!needs_backdrop);
+            assert_eq!(reads_clock(&module), animated);
+        }
     }
 
     #[test]
@@ -657,6 +682,85 @@ mod tests {
             }
             image::save_buffer(path, &lens, width, height, image::ColorType::Rgba8).unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "需要本机 Direct3D 12，检查落雪在各个停靠位置都积在下沿"]
+    fn dx12_snow_settles_on_the_bottom_everywhere() {
+        let state = dx12_state();
+        let mut pipeline = Pipeline::new(&state, super::super::GLASS_LENS_SHADER).unwrap();
+        let blue_first = matches!(state.target_format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        let mut revision = 0;
+        for dock in Dock::ALL { for pill in [false, true] {
+            for (name, size, open) in [("bar", if dock.is_side() { [64.0, 120.0] } else { [420.0, 60.0] }, 0.0), ("panel", [838.0, 380.0], 1.0)] {
+                let (width, height) = (1024_usize, 480_usize);
+                let gap = if pill { 12.0 } else { 0.0 };
+                let at = match dock {
+                    Dock::Top => [(1024.0 - size[0]) / 2.0, gap], Dock::Bottom => [(1024.0 - size[0]) / 2.0, 480.0 - size[1] - gap],
+                    Dock::Left => [gap, (480.0 - size[1]) / 2.0], Dock::Right => [1024.0 - size[0] - gap, (480.0 - size[1]) / 2.0],
+                };
+                let capture = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+                let body = egui::Rect::from_min_size(egui::pos2(at[0], at[1]), egui::vec2(size[0], size[1]));
+                let geometry = super::super::Geometry::from_rects(body, capture, (0, 0), 1.0).unwrap();
+                let mut bgra = Vec::new();
+                for y in 0..height { for x in 0..width {
+                    let page = x > 90 && x < 700;
+                    let ink = page && y % 26 > 16 && x > 140 && x < 560 + (y / 26 * 37) % 90;
+                    bgra.extend_from_slice(&if ink { [92, 78, 70, 255] } else if page { [250, 249, 248, 255] } else { [178, 132, 74, 255] });
+                } }
+                revision += 1;
+                let plate = CleanPlate { geometry, bgra, brightness: 0.7, revision };
+                let params = crate::weather_skin::lens_params(true, dock, pill);
+                let mut frame = Frame {
+                    capture: [0.0, 0.0, width as f32, height as f32], body: geometry.body, shape: [if open > 0.0 { 52.0 } else { 24.0 }, open, -1.0, -1.0],
+                    notch: [0.0, 20.0, if pill { 0.0 } else { 1.0 }, 0.0], env: [7.3, 0.7, 2.0, 1.0], ..Default::default()
+                };
+                for (index, value) in params.into_iter().enumerate() { frame.params[index / 4][index % 4] = value; }
+                let shape = pipeline.callback(capture, frame, Some(&plate), dock).unwrap();
+                let mut pixels = render_pixels(&state, capture, shape);
+                let mean = |x0: f32, x1: f32, y0: f32, y1: f32| {
+                    let (mut total, mut count) = (0_u64, 0_u64);
+                    for y in y0 as usize..y1 as usize { for x in x0 as usize..x1 as usize { let i = (y * width + x) * 4; total += pixels[i..i + 3].iter().map(|&v| u64::from(v)).sum::<u64>(); count += 3; } }
+                    total / count.max(1)
+                };
+                let (left, right) = (body.center().x - body.width() * 0.2, body.center().x + body.width() * 0.2);
+                let bottom = mean(left, right, body.bottom() - 3.0, body.bottom() - 1.0);
+                let top = mean(left, right, body.top() + 3.0, body.top() + 6.0);
+                assert!(bottom > 170 && bottom > top + 40, "{dock:?} {pill} {name}：下沿 {bottom}，上沿 {top}");
+                if open > 0.0 {
+                    let middle = mean(body.left() + 80.0, body.right() - 80.0, body.top() + 60.0, body.bottom() - 60.0);
+                    assert!(middle < 105, "{dock:?} 底色过亮：{middle}");
+                    if !pill && dock.is_side() {
+                        // 侧边贴边下方不应沿竖直边长出白色积雪条。
+                        let x = if dock == Dock::Left { body.left() + 1.0 } else { body.right() - 4.0 };
+                        let side_wall = mean(x, x + 3.0, body.bottom() - 36.0, body.bottom() - 16.0);
+                        assert!(side_wall < 120, "{dock:?} 侧边贴边处出现异常积雪条：{side_wall}");
+                    }
+                    // 均匀蓝底区域内，磨砂背景的相邻行均值不应出现晶格拼接跳变。
+                    let blue_x0 = (body.left().max(730.0)) as usize;
+                    let blue_x1 = (body.right() - 28.0).min(width as f32 - 1.0) as usize;
+                    let y0 = (body.top() + 26.0) as usize;
+                    let y1 = (body.bottom() - 26.0) as usize;
+                    if blue_x1 > blue_x0 + 40 && y1 > y0 + 40 {
+                        let row_mean = |y: usize| {
+                            let sum: u64 = (blue_x0..blue_x1).map(|x| u64::from(pixels[(y * width + x) * 4])).sum();
+                            sum as f32 / (blue_x1 - blue_x0) as f32
+                        };
+                        let max_row_jump = (y0..y1 - 1).map(|y| (row_mean(y + 1) - row_mean(y)).abs()).fold(0.0_f32, f32::max);
+                        assert!(max_row_jump < 3.5, "{dock:?} {pill} 背景出现横向拼接跳变：{max_row_jump:.2}");
+                    }
+                }
+                if let Some(dir) = std::env::var_os("DAOZAI_SNOW_PREVIEW") {
+                    for (pixel, behind) in pixels.chunks_exact_mut(4).zip(plate.bgra.chunks_exact(4)) {
+                        if blue_first { pixel.swap(0, 2); }
+                        let keep = 255 - u16::from(pixel[3]);
+                        for index in 0..3 { pixel[index] = pixel[index].saturating_add((u16::from(behind[2 - index]) * keep / 255) as u8); }
+                        pixel[3] = 255;
+                    }
+                    image::save_buffer(std::path::Path::new(&dir).join(format!("snow-{dock:?}-{}-{name}.png", if pill { "pill" } else { "notch" })), &pixels, width as u32, height as u32, image::ColorType::Rgba8).unwrap();
+                }
+            }
+        } }
     }
 
     #[test]

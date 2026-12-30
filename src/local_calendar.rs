@@ -10,6 +10,8 @@ pub(crate) struct Draft {
     pub end_date: String, pub end_time: String, pub all_day: bool, pub reminder: Option<u32>,
     pub error: String, pub focused: bool, pub confirm_delete: bool,
     pub picker: Option<crate::calendar_editor::Picker>,
+    /// 导入日程自带的入会链接，编辑时间和标题后仍保留。
+    pub join: Option<String>,
 }
 impl Draft {
     pub fn new(day: NaiveDate) -> Self {
@@ -19,14 +21,14 @@ impl Draft {
         let end=start+Duration::hours(1);
         Self{uid:None,title:String::new(),start_date:start.format("%Y-%m-%d").to_string(),start_time:start.format("%H:%M").to_string(),
             end_date:end.format("%Y-%m-%d").to_string(),end_time:end.format("%H:%M").to_string(),all_day:false,reminder:Some(15),
-            error:String::new(),focused:false,confirm_delete:false,picker:None}
+            error:String::new(),focused:false,confirm_delete:false,picker:None,join:None}
     }
     pub fn edit(entry:&Entry)->Self {
         let start=chrono::DateTime::from_timestamp(entry.event.start,0).unwrap().with_timezone(&Local);
         let end=chrono::DateTime::from_timestamp(entry.event.end.unwrap_or(entry.event.start+3600)-if entry.event.all_day{1}else{0},0).unwrap().with_timezone(&Local);
         Self{uid:Some(entry.event.uid.clone()),title:entry.event.title.clone(),start_date:start.format("%Y-%m-%d").to_string(),start_time:start.format("%H:%M").to_string(),
             end_date:end.format("%Y-%m-%d").to_string(),end_time:end.format("%H:%M").to_string(),all_day:entry.event.all_day,reminder:entry.reminder,
-            error:String::new(),focused:false,confirm_delete:false,picker:None}
+            error:String::new(),focused:false,confirm_delete:false,picker:None,join:entry.event.join.clone()}
     }
     pub fn entry(&self)->Result<Entry,String> {
         if self.title.trim().is_empty(){return Err(crate::tr!("请填写日程名称", "Enter an event title.").into());}
@@ -40,7 +42,7 @@ impl Draft {
         let (start,end)=(timestamp(start)?,timestamp(end)?);
         if end<=start{return Err(crate::tr!("结束时间必须晚于开始时间", "End time must be after start time.").into());}
         let uid=self.uid.clone().unwrap_or_else(||format!("local-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        Ok(Entry{event:Meeting{uid,title:self.title.trim().into(),start,end:Some(end),all_day:self.all_day,
+        Ok(Entry{event:Meeting{join:self.join.clone(),uid,title:self.title.trim().into(),start,end:Some(end),all_day:self.all_day,
             at:chrono::DateTime::from_timestamp(start,0).unwrap().with_timezone(&Local).format("%m-%d %H:%M").to_string()},reminder:self.reminder})
     }
 }
@@ -62,7 +64,7 @@ pub(crate) fn decode(raw:&[u8])->Result<Vec<Entry>,String> {
         let end=row["end"].as_i64().ok_or(crate::tr!("本机日程时间无效", "The local calendar file contains an invalid time."))?;
         let dt=chrono::DateTime::from_timestamp(start,0).ok_or(crate::tr!("本机日程时间无效", "The local calendar file contains an invalid time."))?;
         if end<=start || chrono::DateTime::from_timestamp(end,0).is_none(){return Err(crate::tr!("本机日程结束时间无效", "The local calendar file contains an invalid end time.").into());}
-        Ok(Entry{event:Meeting{uid:text("uid")?,title:text("title")?,start,end:Some(end),all_day:row["all_day"].as_bool().unwrap_or(false),
+        Ok(Entry{event:Meeting{join:row["join"].as_str().and_then(crate::meeting_link::find),uid:text("uid")?,title:text("title")?,start,end:Some(end),all_day:row["all_day"].as_bool().unwrap_or(false),
             at:dt.with_timezone(&Local).format("%m-%d %H:%M").to_string()},reminder:row["reminder"].as_u64().and_then(|n|u32::try_from(n).ok())})
     }).collect()
 }
@@ -73,7 +75,7 @@ pub(crate) fn load()->Result<Vec<Entry>,String> {
 }
 pub(crate) fn save(entries:&[Entry])->Result<(),String> {
     let rows:Vec<_>=entries.iter().map(|entry|serde_json::json!({"uid":entry.event.uid,"title":entry.event.title,"start":entry.event.start,
-        "end":entry.event.end,"all_day":entry.event.all_day,"reminder":entry.reminder})).collect();
+        "end":entry.event.end,"all_day":entry.event.all_day,"reminder":entry.reminder,"join":entry.event.join})).collect();
     let path=crate::model::config_dir().join("local-calendar.json");
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|_|crate::tr!("无法创建日程目录", "Couldn't create the calendar folder."))?;
     crate::model::atomic_write(&path,&serde_json::to_vec(&rows).map_err(|_|crate::tr!("日程序列化失败", "Couldn't encode the calendar events."))?).map_err(|_|crate::tr!("日程保存失败，请检查磁盘和文件权限", "Couldn't save events. Check disk space and file permissions.").into())

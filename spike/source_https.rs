@@ -3,6 +3,10 @@ use super::{
     source_read::{check_cancelled, read_text, SourceGrant},
     SourceInput, Values,
 };
+#[path = "account_access.rs"]
+pub(super) mod accounts;
+#[path = "service_adapters.rs"]
+pub(super) mod services;
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -293,6 +297,8 @@ impl Network {
     }
 
     pub(super) fn same_source_urls(&self, previous: &Values, current: &Values) -> bool {
+        if self.account()==Some(accounts::Account::WeRead)
+            && ["mode","show-top"].iter().any(|k| previous.get(*k)!=current.get(*k)){return false;}
         let now = chrono::Utc::now();
         self.sources.as_ref().is_some_and(|sources| sources.iter().all(|source| {
             self.expand_at(&source.url, previous, now).ok().is_some_and(|url| {
@@ -334,6 +340,11 @@ impl Network {
         let protected: Vec<_> = secrets.values().filter_map(|value| value.as_ref().ok()?.as_deref())
             .filter(|value| validate_secret(value).is_ok()).collect();
         fetch.read_sources(sources, Instant::now, interval, &protected, |source, cache| {
+            if self.reading(id) {
+                let key=secrets[""].as_ref().map_err(|_|io::Error::other("无法读取账号凭据"))?;
+                return match key {Some(key)=>services::reading(settings,key,cancelled),None=>Ok(None)};
+            }
+            if !has_template_values(&source.url, settings) { return Ok(None); }
             self.expand_at(&source.url, settings, now)
                 .and_then(|url| self.read_address(id, url, Some(source), None, cancelled, cache, || {
                     secrets[source.credential.as_deref().unwrap_or_default()].as_ref().cloned()
@@ -459,6 +470,7 @@ fn request_budget(deadline: Instant) -> io::Result<Duration> {
 #[serde(tag = "kind", content = "code", rename_all = "snake_case")]
 pub(super) enum SourceFailure {
     HttpStatus(u16),
+    InvalidResponse,
     Dns,
     PublicAddressRequired,
     PrivateAddressMismatch,
@@ -469,6 +481,12 @@ pub(super) enum SourceFailure {
 impl SourceFailure {
     pub(super) fn description(self) -> String {
         match self {
+            Self::InvalidResponse => crate::tr!("服务数据不完整，请检查版本和授权","Incomplete response. Check version and access.").into(),
+            Self::HttpStatus(401) => crate::tr!("401 · 登录已失效，请重新连接", "401 · Sign in again").into(),
+            Self::HttpStatus(403) => crate::tr!("403 · 服务拒绝访问，检查账号权限", "403 · Check account permissions").into(),
+            Self::HttpStatus(404) => crate::tr!("404 · 服务找不到该资源，检查所选项目", "404 · Resource missing, check your selection").into(),
+            Self::HttpStatus(429) => crate::tr!("429 · 请求过多，稍后自动重试", "429 · Rate limited, retrying later").into(),
+            Self::HttpStatus(code @ 500..=599) => crate::tr!("{} · 服务暂不可用，稍后重试", "{} · Service unavailable, try later"; code),
             Self::HttpStatus(code) => crate::tr!("服务返回 HTTP {}", "The service returned HTTP {}"; code),
             Self::Dns => crate::tr!("域名解析失败", "DNS resolution failed").into(),
             Self::PublicAddressRequired => crate::tr!("域名没有解析到允许的公网地址", "The domain did not resolve to an allowed public address").into(),
@@ -527,6 +545,26 @@ fn valid_key(key: &str) -> bool {
     key.len() <= 40
         && key.starts_with(|c: char| c.is_ascii_lowercase())
         && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+// 可选行留空时不发请求，避免向服务提交空运单或占位数据。
+fn has_template_values(raw: &str, settings: &Values) -> bool {
+    raw.split("{settings.").skip(1).all(|tail| tail.split_once('}')
+        .and_then(|(key, _)| settings.get(key)).is_some_and(|s| !s.trim().is_empty()))
+}
+
+#[test]
+fn first_use_empty_template_rows_never_send_requests() {
+    let mut v = Values::new();
+    let url = "https://example.org/{settings.company}?id={settings.number}";
+    v.insert("company".into(),"a".into());
+    for value in ["","  "] {
+        v.insert("number".into(), value.into());
+        assert!(!has_template_values(url,&v));
+    }
+    v.insert("number".into(),"123456".into());
+    assert!(has_template_values(url,&v));
+    assert!(has_template_values("https://example.org/", &Values::new()));
 }
 
 fn expand_url(raw: &str, settings: &Values, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
@@ -1060,7 +1098,8 @@ pub(super) fn secret_key(plugin_id: &str, slot: &str) -> String {
 }
 
 fn keyring_entry(id: &str) -> io::Result<keyring::Entry> {
-    keyring::Entry::new(SERVICE, id).map_err(|_| io::Error::other("无法访问 Windows 凭据管理器"))
+    let service=if crate::model::plugin_trial(){"Daozai/PluginTrial"}else{SERVICE};
+    keyring::Entry::new(service, id).map_err(|_| io::Error::other("无法访问 Windows 凭据管理器"))
 }
 
 pub(super) fn load_secret(id: &str) -> io::Result<Option<String>> {

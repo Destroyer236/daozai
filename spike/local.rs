@@ -47,6 +47,36 @@ mod market_metrics;
 #[path = "market_state.rs"]
 mod market_state;
 #[cfg(windows)]
+#[path = "upgrade.rs"]
+mod upgrade;
+#[cfg(windows)]
+#[path = "token_usage.rs"]
+mod token_usage;
+#[cfg(windows)]
+#[path = "import_once.rs"]
+mod import_once;
+#[cfg(windows)]
+#[path = "first_use.rs"]
+mod first_use;
+#[cfg(windows)]
+#[path = "codex_connection.rs"]
+mod codex_connection;
+#[cfg(windows)]
+#[path="first_use_health.rs"]
+mod first_use_health;
+#[cfg(all(windows, feature = "sdk-material"))]
+#[path = "material_preview.rs"]
+mod material_preview;
+#[cfg(windows)]
+#[path = "native_source.rs"]
+mod native_source;
+#[cfg(windows)]
+#[path = "component.rs"]
+mod component;
+#[cfg(windows)]
+#[path = "companion.rs"]
+mod companion;
+#[cfg(windows)]
 #[path = "source_https.rs"]
 mod source_https;
 #[cfg(windows)]
@@ -63,6 +93,8 @@ mod source_write;
 #[path = "wireless.rs"]
 mod wireless_output;
 pub(crate) use wireless_output::PluginWirelessDevice;
+#[path = "setup.rs"]
+mod setup;
 #[path = "script_settings.rs"]
 mod script_settings;
 #[path = "settings_info.rs"]
@@ -77,7 +109,7 @@ mod storage_backup;
 mod wireless_match;
 #[path = "local_ui.rs"]
 mod ui;
-pub(crate) use ui::{plugin_setting_switch_row, plugin_tag, sidebar_plugin_tag, SettingsNavigation};
+pub(crate) use ui::{plugin_setting_switch_row, plugin_tag, release_settings_covers, sidebar_plugin_tag, SettingsNavigation};
 use super::{fail, Result};
 use crate::plugin_status::{PluginStatus, StatusHealth, StatusLayout};
 use crate::plugin_canvas::Canvas;
@@ -206,6 +238,8 @@ struct Manifest {
     permissions: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "is_false")]
     source_file_optional: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    source_https_optional: bool,
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     write_sources: Vec<source_write::WriteSource>,
@@ -222,6 +256,10 @@ struct Manifest {
     #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
     attribution: Option<source_https::Attribution>,
     settings: Vec<Field>,
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    setup: Option<setup::Setup>,
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    focus_field: Option<String>,
     #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
     settings_info: Option<Vec<settings_info::Section>>,
     #[serde(default = "default_refresh")]
@@ -290,8 +328,11 @@ struct MusicBarEntry {
 }
 
 #[cfg(windows)]
-fn loopback_secret(plugin: &str, bearer: bool) -> std::io::Result<Option<String>> {
+fn loopback_secret(plugin: &str, bearer: bool, url:&str, cancel:&AtomicBool) -> std::io::Result<Option<String>> {
     if !bearer { return Ok(None); }
+    if plugin==companion::CONTROL_ID {
+        companion::process_service_ready(url,|endpoint|source_read::read_http(endpoint,None,cancel))?;
+    }
     source_https::load_secret(&source_https::secret_key(plugin, source_write::SECRET_SLOT))?
         .filter(|value| source_write::valid_token(value)).map(Some)
         .ok_or_else(|| std::io::Error::other("缺少本机数据源凭据"))
@@ -311,7 +352,7 @@ struct Package {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     data: PackageData,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    canvas_images: canvas_images::CanvasImages,
+    canvas_images: Arc<canvas_images::CanvasImages>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     font_assets: font_assets::Bundle,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -335,6 +376,8 @@ struct Record {
     presentation: Option<market::Presentation>,
     package: Option<Package>,
     enabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    setup_done: bool,
     values: Values,
     storage: Value,
     #[serde(default)]
@@ -390,9 +433,16 @@ impl Record {
         {
             let manifest = &self.package.as_ref()?.manifest;
             match grant {
+                _ if manifest.supports_codex_reader() && (self.codex_tasks_granted ||
+                    !matches!(grant,SourceGrant::Loopback(url) if url == codex_connection::READER)) => return None,
+                _ if !token_usage::compatible(&manifest.id,grant) => return None,
+                SourceGrant::Imported(text) if !manifest.source_file_optional || text.len()>128*1024 => return None,
+                SourceGrant::Native { provider, choice } if Some(*provider) != manifest.provider() || !choice.valid(*provider)
+                    || *provider == native_source::Provider::Creality && !native_source::printers::scope(&self.values,&choice.names) => return None,
                 SourceGrant::LoopbackActions { sources, bearer, .. }
                     if sources != &manifest.write_sources || *bearer != manifest.loopback_bearer => return None,
-                SourceGrant::Loopback(_) if !manifest.write_sources.is_empty() => return None,
+                SourceGrant::Companion(service) if companion::Service::for_manifest(manifest)!=Some(*service)=>return None,
+                SourceGrant::Loopback(_) if manifest.loopback_bearer || !manifest.write_sources.is_empty() => return None,
                 _ => {}
             }
         }
@@ -496,6 +546,8 @@ struct Output {
     status: Option<PluginStatus>,
     #[serde(default)]
     canvas: Option<Value>,
+    #[serde(rename = "previewLyrics")]
+    preview_lyrics: Option<Value>,
     #[serde(default)]
     notice: Option<ScriptNotice>,
     pinned: Option<pinned::Pinned>,
@@ -553,6 +605,17 @@ impl SourceInput {
     }
 }
 
+fn plugin_file_error(error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return crate::tr!("插件文件访问被拒绝，请检查文件占用、目录权限和系统防护记录。{error}", "Plugin file access denied. Check for file locks, folder permissions and protection history. {error}";);
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(32 | 33)) {
+        return crate::tr!("插件文件正被占用，请稍后重试。{error}", "Plugin file in use. Please try again later. {error}";);
+    }
+    error.to_string()
+}
+
 fn bounded(path: &Path, max: u64) -> Result<String> {
     let mut bytes = Vec::new();
     fs::File::open(path)?
@@ -563,6 +626,18 @@ fn bounded(path: &Path, max: u64) -> Result<String> {
     }
     Ok(String::from_utf8(bytes)?)
 }
+
+// 只有尚未保存的偏好和原来就不兼容的格式可以回退到默认值。临时读失败时，写入前需要重新加载。
+fn read_preference<T: serde::de::DeserializeOwned + Default>(path: &Path, max: u64) -> Result<T> {
+    match bounded(path, max) {
+        Ok(text) => Ok(serde_json::from_str(&text).unwrap_or_default()),
+        Err(error) => match error.downcast_ref::<std::io::Error>() {
+            Some(e) if e.kind() != std::io::ErrorKind::NotFound => Err(plugin_file_error(e).into()),
+            _ => Ok(T::default()),
+        },
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     id.len() <= 64
         && id.contains('.')
@@ -665,6 +740,8 @@ impl Manifest {
             "file" => Some(SourceKind::File),
             "loopback" => Some(SourceKind::Loopback),
             #[cfg(windows)]
+            _ if self.provider().is_some() => Some(SourceKind::Native),
+            #[cfg(windows)]
             "https" if self.network.as_ref().is_none_or(|network| !network.user_post) => Some(SourceKind::Https),
             _ => None,
         }
@@ -677,15 +754,28 @@ impl Manifest {
             && self.network.as_ref().is_some_and(|network| network.user_post)
     }
 
+    // 旧版统计助手与任务订阅二选一。插件无法指定其他地址或借此发起写入。
+    fn supports_codex_reader(&self) -> bool {
+        #[cfg(windows)]
+        return self.id == "yzq.codextask" && self.has_capability("codex.tasks")
+            && self.source_kind() == Some(SourceKind::Loopback) && self.permissions.len() == 1
+            && self.loopback_default_url.as_deref() == Some(codex_connection::READER)
+            && !self.loopback_bearer && self.write_sources.is_empty()
+            && !self.declares_device_use()
+            && !["apps.launch","selection.read","file.drop","browser.open"].iter().any(|name| self.has_capability(name));
+        #[cfg(not(windows))]
+        false
+    }
+
     fn requires_read_source(&self) -> bool {
         #[cfg(windows)]
         if self.https_post() { return false; }
         self.source_kind().is_some()
     }
 
-    // File authorization remains separate; this only controls rendering without a ready source.
+    // 可选来源只影响离线渲染。联网和后续读取仍然逐项授权。
     fn requires_ready_source(&self) -> bool {
-        self.requires_read_source() && !self.source_file_optional
+        self.requires_read_source() && !self.source_file_optional && !self.source_https_optional && !self.supports_codex_reader()
     }
 
     /// 这个插件的输出落在哪些位置，由能力表从能力和归属算出。
@@ -729,6 +819,9 @@ impl Manifest {
     }
 
     fn min_refresh_seconds(&self) -> u32 {
+        #[cfg(windows)]
+        if self.owner == "status" && self.has_capability("timer")
+            && (self.provider().is_some() || self.has_capability("codex.tasks")) { return 5; }
         if self.owner == "status" && self.has_capability("timer")
             && self.source_kind() == Some(SourceKind::Loopback)
         {
@@ -740,6 +833,9 @@ impl Manifest {
 
     fn validate(&self) -> Result<()> {
         let m = self;
+        if m.setup.as_ref().is_some_and(|setup| !setup.valid(m)) {
+            return Err(fail("请检查首次使用的设置项、格式和默认值"));
+        }
         if !valid_id(&m.id)
             || !(1..=API_VERSION).contains(&m.api)
             || m.data_version != 1
@@ -755,9 +851,20 @@ impl Manifest {
         {
             return Err(fail("请核对插件 ID、作者、版本和 API 版本"));
         }
+        #[cfg(windows)]
+        if let Some(provider) = m.provider() { provider.validate(m)?; }
         if m.source_file_optional && m.source_kind() != Some(SourceKind::File) {
             return Err(fail("sourceFileOptional 仅用于 source.read: file"));
         }
+        #[cfg(windows)]
+        if m.source_https_optional && (m.owner!="status" || !m.is_status_page() || m.https_post()
+            || m.source_kind()!=Some(SourceKind::Https) || !m.network.as_ref().is_some_and(|n|
+                !n.user_url && !n.allow_private && (n.url.is_some() || n.sources.is_some())
+                && n.credential.is_none() && n.credentials.is_none())) {
+            return Err(fail("可选联网只适用于自带离线内容、固定公开只读来源的独立状态页"));
+        }
+        #[cfg(not(windows))]
+        if m.source_https_optional {return Err(fail("当前系统不支持网络来源"));}
         let min_refresh = m.min_refresh_seconds();
         if !(min_refresh..=86400).contains(&m.refresh_seconds) {
             return Err(fail(&format!("refreshSeconds 须为 {min_refresh}～86400 秒")));
@@ -795,6 +902,11 @@ impl Manifest {
         {
             return Err(fail("device.use 需要 Windows 独立状态页"));
         }
+        if (m.has_capability("codex.tasks") || m.events.as_ref().is_some_and(|events| events.contains(&EventName::DeviceUse)))
+            && !m.permissions.is_empty() && !m.supports_codex_reader()
+        {
+            return Err(fail("设备占用与任务订阅仅适用于独立状态页，不能与其他来源共用"));
+        }
         let keyboard_event = m.events.as_ref().is_some_and(|events| events.contains(&EventName::KeyboardKey));
         if keyboard_event != m.keyboard_keys.is_some() || keyboard_event != m.has_capability("navigation.goto")
             || m.keyboard_keys.as_deref().is_some_and(|keys| m.owner != "status" || !plugin_keyboard::valid_keys(keys))
@@ -828,6 +940,12 @@ impl Manifest {
             return Err(fail("只有脚本插件可声明时区与包根目录中的 JSON 数据文件"));
         }
         settings_info::validate(m)?;
+        if let Some(key)=&m.focus_field {
+            if m.owner!="status" || !m.status_layout.as_ref().is_some_and(|layout|
+                layout.canvas_fields.iter().any(|f| &f.key==key && f.action.is_some())) {
+                return Err(fail("focusField 必须指向独立页里有提交动作的画布输入框"));
+            }
+        }
         if let Some(layout) = &m.status_layout {
             if !m.is_status_page() {
                 return Err(fail("statusLayout 只适用于声明了 status.page 的插件"));
@@ -937,10 +1055,14 @@ impl Manifest {
             return Err(fail("脚本插件的数据源权限或材质参数无效"));
         }
         #[cfg(windows)]
-        if (m.loopback_bearer || !m.write_sources.is_empty())
+        if m.loopback_bearer && m.source_kind() != Some(SourceKind::Loopback) {
+            return Err(fail("本机配对凭据需要回环读取权限"));
+        }
+        #[cfg(windows)]
+        if !m.write_sources.is_empty()
             && m.permissions.get(SOURCE_WRITE_PERMISSION).and_then(Value::as_str) != Some("loopback")
         {
-            return Err(fail("本机动作目标和凭据需要 source.write 权限"));
+            return Err(fail("本机动作目标需要 source.write 权限"));
         }
         #[cfg(windows)]
         if m.loopback_default_url.as_deref().is_some_and(|url|
@@ -1094,7 +1216,7 @@ impl Package {
             package.font_assets = font_assets::read_local(entry, &base, package.font_base_size()?)?;
         }
         if package.manifest.supports_canvas_images() {
-            package.canvas_images = canvas_images::read(&base)?;
+            package.canvas_images = Arc::new(canvas_images::read(&base)?);
         }
         Ok(package)
     }
@@ -1108,7 +1230,7 @@ impl Package {
             manifest,
             cover: Some(cover),
             data: BTreeMap::new(),
-            canvas_images: BTreeMap::new(),
+            canvas_images: Arc::default(),
             font_assets: BTreeMap::new(),
             pet_body_images: BTreeMap::new(),
             page_shortcut_colors: OnceLock::new(),
@@ -1384,8 +1506,9 @@ impl Package {
                 let value = previous
                     .get(&field.key)
                     .filter(|value| valid_field(field, value))
-                    .unwrap_or(&field.default);
-                (field.key.clone(), value.clone())
+                    .cloned().or_else(|| self.manifest.setup.as_ref()?.default_for(&field.key))
+                    .unwrap_or_else(||field.default.clone());
+                (field.key.clone(), value)
             })
             .collect()
     }
@@ -1435,6 +1558,9 @@ impl Package {
         logs: &mut Vec<String>,
     ) -> Result<(Output, String)> {
         let mut input = json!({"settings":values,"storage":storage,"today":today});
+        if self.manifest.has_capability("action") && self.manifest.is_status_page() {
+            input["multiline_max_chars"] = json!(crate::plugin_status::MULTILINE_MAX_CHARS);
+        }
         if self.manifest.has_capability("notice") && self.manifest.is_status_page() {
             input["supports_notice_open_page"] = Value::Bool(true);
         }
@@ -1513,6 +1639,7 @@ impl Package {
                 input["source"] = serde_json::to_value(source)?;
             }
         }
+        let preview_requested = matches!(&call,Call::Action{id,..} if id=="preview-lyrics");
         let keyboard_event = call.host_event_id(EventName::KeyboardKey).is_some();
         let track_form = call.action().is_some_and(|(_, form)| !form.is_empty());
         let invocation = call.prepare(&mut input);
@@ -1531,6 +1658,18 @@ impl Package {
         let mut output: Output = serde_json::from_value(output)?;
         output.storage = storage;
         output.form_reads = form_reads;
+        if let Some(style)=&output.preview_lyrics {
+            let raw=style.to_string();
+            if !preview_requested || !self.manifest.has_capability("lyrics.apply")
+                || output.status.is_none() || raw.len()>8192 || crate::lyrics_style::StylePack::decode(&raw).is_err() {
+                return Err(fail("previewLyrics 需要在 preview-lyrics 点击动作中返回有效配色，并声明 lyrics.apply"));
+            }
+            #[cfg(windows)]
+            if output.launch_app.is_some() || output.open_codex_task.is_some() || output.https_post.is_some()
+                || output.request.is_some() || !output.remove_local_apps.is_empty() {
+                return Err(fail("预览配色不能同时执行提交或应用操作"));
+            }
+        }
         if output.goto.as_deref().is_some_and(|page| {
             !keyboard_event || !self.manifest.has_capability("navigation.goto") || !plugin_keyboard::valid_page(page)
         }) {
@@ -1590,9 +1729,7 @@ impl Package {
             if !self.manifest.has_capability("action") && status.has_interactions() {
                 return Err(fail("此插件未声明状态页交互能力"));
             }
-            if !status.valid() {
-                return Err(fail("状态页需要返回格式有效的 status 或 null"));
-            }
+            status.validate()?;
             self.manifest.check_action_links(status)?;
         }
         if let Some(canvas) = output.canvas.take() {
@@ -1607,7 +1744,7 @@ impl Package {
             }) {
                 return Err(invalid("有自定义布局时，需要在 statusLayout 中加入 canvas 组件"));
             }
-            let canvas = Canvas::parse(canvas).map_err(|error| invalid(&error))?;
+            let mut canvas = Canvas::parse(canvas).map_err(|error| invalid(&error))?;
             canvas.validate_images(|name| self.canvas_images.contains_key(name)
                 || crate::plugin_canvas::app_image_key(name)
                     .is_some_and(|key| launch_apps.is_some_and(|apps| apps.contains_key(key))))
@@ -1619,7 +1756,9 @@ impl Package {
                     "state": "idle", "label": self.manifest.name
                 }))?);
             }
-            output.status.as_mut().unwrap().canvas = Some(Arc::new(canvas));
+            let status=output.status.as_mut().unwrap();
+            self.adapt_lyrics_editor(&mut canvas,status);
+            status.canvas = Some(Arc::new(canvas));
         }
         if let Some(quota) = &output.quota {
             if !has(Surface::Quota) {
@@ -1644,9 +1783,10 @@ impl Package {
         if output.pinned.as_ref().is_some_and(|pinned| !has(Surface::IslandPinned) || !pinned.valid()) {
             return Err(fail("常驻位需要声明 island.pinned 并返回符合格式的 pinned"));
         }
-        if let Some(pinned) = &output.pinned {
+        if let Some(pinned) = &mut output.pinned {
             pinned.validate_canvas(self)?;
             pinned.validate_primary(self, output.status.as_ref())?;
+            pinned.expires_at = output.status.as_ref().and_then(|status| status.expires_at);
         }
         if !ready {
             output.status = None;
@@ -1686,7 +1826,7 @@ impl Drop for Staged {
 }
 enum Rendered {
     Output(Output, Option<Staged>),
-    StatusOffline,
+    StatusOffline(Option<String>),
 }
 enum RefreshDeadline {
     Fixed(Instant),
@@ -1725,7 +1865,16 @@ impl RefreshDeadline {
     }
 }
 
+impl Job {
+    fn awaiting_submission(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(review) = &self.submission {return review.pending();}
+        false
+    }
+}
 struct Job {
+    #[cfg(windows)]
+    submission: Option<Arc<interactions::submission_prompt::Review>>,
     cancelled: Arc<AtomicBool>,
     reading_source: bool,
     action: Option<(String, Values)>,
@@ -1783,6 +1932,16 @@ pub struct LocalPlugins {
     #[cfg(windows)]
     market_job: Option<market_state::MarketJob>,
     #[cfg(windows)]
+    upgrade: upgrade::Center,
+    #[cfg(windows)]
+    first_use: Option<first_use::Request>,
+    #[cfg(windows)]
+    pub(crate) switch_trial: bool,
+    #[cfg(windows)]
+    health:first_use_health::Health,
+    #[cfg(windows)]
+    native: native_source::State,
+    #[cfg(windows)]
     market_file_update: Option<market_state::PendingFileUpdate>,
     #[cfg(windows)]
     market_favorites: BTreeMap<String, String>,
@@ -1794,6 +1953,8 @@ pub struct LocalPlugins {
     dir: PathBuf,
     records: BTreeMap<String, Record>,
     appearance: appearance_assets::Selection,
+    #[cfg(windows)]
+    appearance_trial: Option<appearance_assets::preview::Trial>,
     active_page_shortcuts: Option<String>,
     cards: BTreeMap<String, String>,
     markers: BTreeMap<String, String>,
@@ -1821,6 +1982,7 @@ pub struct LocalPlugins {
     source_fetch: BTreeMap<String, source_https::FetchState>,
     #[cfg(windows)]
     source_settings_pending: std::collections::BTreeSet<String>,
+    offline_hints: BTreeMap<String, String>,
     errors: BTreeMap<String, String>,
     notice: String,
     pending: Option<String>,
@@ -1829,6 +1991,8 @@ pub struct LocalPlugins {
     card_index: usize,
     #[cfg(feature = "sdk-material")]
     selected_material: Option<String>,
+    #[cfg(all(windows, feature = "sdk-material"))]
+    material_trial: Option<material_preview::Trial>,
 }
 impl LocalPlugins {
     pub fn open(dir: PathBuf) -> Self {
@@ -1847,6 +2011,16 @@ impl LocalPlugins {
             #[cfg(windows)]
             market_job: None,
             #[cfg(windows)]
+            upgrade: Default::default(),
+            #[cfg(windows)]
+            first_use: None,
+            #[cfg(windows)]
+            switch_trial: false,
+            #[cfg(windows)]
+            health:first_use_health::Health::open(&dir),
+            #[cfg(windows)]
+            native: Default::default(),
+            #[cfg(windows)]
             market_file_update: None,
             #[cfg(windows)]
             market_favorites: Default::default(),
@@ -1857,7 +2031,11 @@ impl LocalPlugins {
             invalid: Default::default(),
             #[cfg(feature = "sdk-material")]
             selected_material: Self::read_material_id(&dir),
+            #[cfg(all(windows, feature = "sdk-material"))]
+            material_trial: None,
             appearance: appearance_assets::Selection::read(&dir),
+            #[cfg(windows)]
+            appearance_trial: None,
             dir,
             records: BTreeMap::new(),
             active_page_shortcuts: None,
@@ -1886,6 +2064,7 @@ impl LocalPlugins {
             source_fetch: BTreeMap::new(),
             #[cfg(windows)]
             source_settings_pending: Default::default(),
+            offline_hints: BTreeMap::new(),
             errors: BTreeMap::new(),
             notice: String::new(),
             pending: None,
@@ -1894,8 +2073,8 @@ impl LocalPlugins {
             card_index: 0,
         };
         let read = (|| -> Result<()> {
-            fs::create_dir_all(&s.dir)?;
-            for item in fs::read_dir(&s.dir)? {
+            fs::create_dir_all(&s.dir).map_err(|e| plugin_file_error(&e))?;
+            for item in fs::read_dir(&s.dir).map_err(|e| plugin_file_error(&e))? {
                 let p = item?.path();
                 if p.extension().and_then(|v| v.to_str()) != Some("json") {
                     continue;
@@ -1909,8 +2088,13 @@ impl LocalPlugins {
                     continue;
                 }
                 // 快照中的脚本、包数据和设置字符串在 JSON 中还会转义。
-                let parsed = bounded(&p, font_assets::SNAPSHOT_LIMIT)
-                    .ok()
+                let contents = bounded(&p, font_assets::SNAPSHOT_LIMIT);
+                if let Some(error) = contents.as_ref().err().and_then(|e| e.downcast_ref::<std::io::Error>()) {
+                    // 暂时读不到文件时保留原记录，不能按损坏处理或允许重装覆盖。
+                    s.notice = plugin_file_error(error);
+                    continue;
+                }
+                let parsed = contents.ok()
                     .and_then(|v| {
                         let record = serde_json::from_str::<Record>(&v).ok()?;
                         (v.len() <= 4 * 1024 * 1024 || record.package.as_ref().is_some_and(|package| {
@@ -1936,6 +2120,9 @@ impl LocalPlugins {
         {
             s.restore_market_catalog();
             s.restore_official_revocations();
+            s.restore_upgrade_center();
+            #[cfg(feature = "sdk-material")]
+            s.resume_material_trial();
             s.sync_wireless();
         }
         s
@@ -1960,7 +2147,57 @@ impl LocalPlugins {
     fn path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("local-{id}.json"))
     }
+
+    // 未能读取的记录既不能被重装覆盖，也不能按已卸载清除外观和常驻位置。
+    fn unreadable_record(&self, id: &str) -> bool {
+        valid_id(id) && !self.records.contains_key(id) && !self.invalid.contains(id)
+            && self.path(id).try_exists().unwrap_or(true)
+    }
+
+    fn persist_record(&mut self, id: &str, record: Option<&Record>) -> Result<()> {
+        let encoded = record.map(serde_json::to_vec).transpose()?;
+        let removed = record.is_none_or(|r| r.package.is_none());
+        let appearance = if removed || record.is_some_and(|r| !r.enabled) {
+            self.forget_appearance(id)?
+        } else {
+            None
+        };
+        #[cfg(feature = "sdk-material")]
+        let material = removed && self.selected_material_id() == Some(id);
+        #[cfg(feature = "sdk-material")]
+        if material { self.activate_material(None, false)?; }
+        let path = self.path(id);
+        let result = match encoded {
+            Some(bytes) => crate::model::atomic_write(&path, &bytes),
+            None => fs::remove_file(path),
+        };
+        if let Err(error) = result {
+            // 外观选择和安装记录分开保存。写入或删除失败时恢复原来的选择。
+            if let Some(previous) = appearance { self.save_appearance(previous)?; }
+            #[cfg(feature = "sdk-material")]
+            if material { self.activate_material(Some(id), false)?; }
+            return Err(plugin_file_error(&error).into());
+        }
+        Ok(())
+    }
+
     fn put(&mut self, id: &str, r: Record) -> Result<()> {
+        #[cfg(all(windows, feature = "sdk-material"))]
+        let r = {
+            let mut r = r;
+            let shader = |record: &Record| record.material_package().map(|p| market::sha256(p.source.as_bytes()));
+            if let Some(old) = self.records.get(id).filter(|old| old.material_package().is_some()) {
+                if shader(old) != shader(&r) {
+                    if r.material_granted && r.material_package().is_some_and(|p|
+                        crate::material::validate_plugin_shader(&p.source).unwrap_or(true))
+                        && old.material_package().is_some_and(|p| !crate::material::validate_plugin_shader(&p.source).unwrap_or(false)) {
+                        r.material_granted = false;
+                    }
+                    if self.preview_material_id() == Some(id) { self.cancel_material_preview(); }
+                }
+            }
+            r
+        };
         if r.enabled && r.package.as_ref().is_some_and(|p| p.manifest.is_mail_view())
             && self.records.iter().any(|(other, record)| other != id && record.enabled
                 && record.package.as_ref().is_some_and(|p| p.manifest.is_mail_view()))
@@ -1981,20 +2218,18 @@ impl LocalPlugins {
         {
             return Err(fail("只能启用一个快捷切换插件，请先停用当前使用的插件"));
         }
-        if !r.enabled || r.package.is_none() {
-            self.forget_appearance(id)?;
-        }
-        let encoded = serde_json::to_vec(&r)?;
-        let pin_on_install = r.package.as_ref().is_some_and(|pkg| pkg.manifest.is_pinned_component())
-            && !self.is_pinned_component(id) && !self.pinned.order.iter().any(|item| item == id);
+        let new_component = r.package.as_ref().is_some_and(|pkg| pkg.manifest.is_pinned_component())
+            && !self.is_pinned_component(id);
+        if new_component { self.pinned.ensure_order(&self.dir)?; }
+        let pin_on_install = new_component && !self.pinned.order.iter().any(|item| item == id);
         if pin_on_install {
             let mut order = self.pinned.order.clone();
             order.push(id.to_owned());
             self.pinned.save(&self.dir, order)?;
         }
-        if let Err(error) = crate::model::atomic_write(&self.path(id), &encoded) {
+        if let Err(error) = self.persist_record(id, Some(&r)) {
             if pin_on_install { self.set_pinned(id, false)?; }
-            return Err(error.into());
+            return Err(error);
         }
         self.records.insert(id.into(), r);
         self.restore_pins();
@@ -2082,6 +2317,8 @@ impl LocalPlugins {
 
     #[cfg(feature = "sdk-material")]
     pub fn startup_material(dir: &Path) -> bool {
+        #[cfg(windows)]
+        if material_preview::pending(dir).is_some() { return true; }
         Self::read_material_id(dir).is_some_and(|id| {
             bounded(&dir.join(format!("local-{id}.json")), 2 * 1024 * 1024)
                 .ok()
@@ -2131,14 +2368,19 @@ impl LocalPlugins {
             crate::model::atomic_write(
                 &self.dir.join("active-material.json"),
                 &serde_json::to_vec(&id)?,
-            )?;
+            ).map_err(|e| plugin_file_error(&e))?;
             self.selected_material = id.map(str::to_owned);
         }
+        #[cfg(windows)]
+        self.cancel_material_preview();
         Ok(())
     }
 
     #[cfg(feature = "sdk-material")]
     pub fn active_material(&self) -> Option<MaterialSpec<'_>> {
+        #[cfg(windows)]
+        let id = self.preview_material_id().or_else(|| self.selected_material_id())?;
+        #[cfg(not(windows))]
         let id = self.selected_material_id()?;
         let record = self.records.get(id)?;
         let package = record.material_package()?;
@@ -2183,6 +2425,8 @@ impl LocalPlugins {
         Ok(())
     }
     fn forget_view(&mut self, id: &str) {
+        #[cfg(windows)]
+        self.health.clear_live(id);
         if let Some(job) = self.jobs.get(id) {
             job.cancelled.store(true, Ordering::Release);
         }
@@ -2199,12 +2443,17 @@ impl LocalPlugins {
             self.source_fetch.remove(id);
             self.source_settings_pending.remove(id);
             self.device_use.forget(id);
+            self.native.forget(id);
         }
+        self.offline_hints.remove(id);
         self.errors.remove(id);
         self.drafts.remove(id);
     }
     pub(crate) fn install(&mut self, path: &Path) -> Result<()> {
         let path = path.canonicalize()?;
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+            return Err(fail(crate::tr!("请先解压插件 ZIP，再选择解压目录中的 plugin.json。", "Extract the plugin ZIP first, then select plugin.json in the extracted folder.")));
+        }
         let pkg = Package::read(&path)?;
         if pkg.manifest.is_wireless() {
             return Err(fail("请从插件集市安装无线设备兼容包"));
@@ -2221,6 +2470,7 @@ impl LocalPlugins {
             presentation: None,
             values: Values::new(),
             enabled: false,
+            setup_done: false,
             package: None,
             storage: Value::Null,
             material_granted: false,
@@ -2251,7 +2501,7 @@ impl LocalPlugins {
             record.storage = old.storage.clone();
             record.notice_history = old.notice_history.clone();
             record.values = old.values.clone();
-        } else if self.path(&id).exists() && !self.invalid.contains(&id) {
+        } else if self.unreadable_record(&id) {
             return Err(fail("已有无法读取的插件记录"));
         }
         record.values = pkg.settings_values(&record.values);
@@ -2330,7 +2580,10 @@ impl LocalPlugins {
     }
 
     fn save(&mut self, id: &str, v: Values) -> Result<()> {
-        let mut r = self.installed(id)?;
+        self.save_settings(id,v,self.installed(id)?)
+    }
+
+    fn save_settings(&mut self, id: &str, v: Values, mut r:Record) -> Result<()> {
         #[cfg(windows)]
         let v = {
             let mut values = v;
@@ -2344,7 +2597,21 @@ impl LocalPlugins {
             }
             values
         };
-        if let Some((field, reason)) = script_settings::invalid_setting(&r.package.as_ref().unwrap().manifest.settings, &v) {
+        let manifest = &r.package.as_ref().unwrap().manifest;
+        let mut v = v;
+        #[cfg(windows)]
+        if manifest.provider()==Some(native_source::Provider::Creality) {
+            if !native_source::printers::valid(&v) {return Err(fail("请添加打印机并填写不重复的局域网 IPv4 地址"));}
+            if matches!(&r.source_grant,Some(SourceGrant::Native{choice,..}) if !native_source::printers::scope(&v,&choice.names)){
+                r.source_grant=None;
+            }
+        }
+        if let Some(setup) = &manifest.setup {
+            setup.normalize(&mut v);
+            if let Some(reason) = setup.problem(manifest, &v) { return Err(fail(&reason)); }
+            r.setup_done = true;
+        }
+        if let Some((field, reason)) = script_settings::invalid_setting(&manifest.settings, &v) {
             return Err(fail(&format!("「{}」{reason}", field.label)));
         }
         #[cfg(windows)]
@@ -2352,6 +2619,8 @@ impl LocalPlugins {
             && r.network().is_some_and(|network| network.same_source_urls(&r.values, &v));
         #[cfg(windows)]
         let interval = r.refresh_interval();
+        #[cfg(windows)]
+        if !keep_sources && r.network().is_some_and(|n|n.reading(id)) {r.storage=json!({});}
         // 重新保存置顶轮播时，解除便签内临时选择的单张常驻。
         if id == "daozai.notes" && v.get("pin_mode").is_some_and(|mode| mode == "rotate") {
             if let Some(storage) = r.storage.as_object_mut() {
@@ -2406,6 +2675,9 @@ impl LocalPlugins {
         }
         if record.codex_tasks_granted != granted {
             record.codex_tasks_granted = granted;
+            if granted && record.package.as_ref().unwrap().manifest.supports_codex_reader() {
+                record.source_grant = None;
+            }
             self.put(id, record)?;
             self.forget_view(id);
         }
@@ -2496,10 +2768,8 @@ impl LocalPlugins {
     }
 
     fn finish_uninstall(&mut self, id: &str, keep: bool, mut r: Record) -> Result<()> {
-        #[cfg(feature = "sdk-material")]
-        if self.selected_material.as_deref() == Some(id) {
-            self.activate_material(None, false)?;
-        }
+        #[cfg(windows)]
+        let installed_service=r.package.as_ref().and_then(|p|companion::Service::download_for(&p.manifest));
         if keep {
             r.package = None;
             r.enabled = false;
@@ -2517,8 +2787,7 @@ impl LocalPlugins {
             r.status_page_settings_hidden = false;
             self.put(id, r)?
         } else {
-            self.forget_appearance(id)?;
-            fs::remove_file(self.path(id))?;
+            self.persist_record(id, None)?;
             self.records.remove(id);
             if r.is_page_shortcuts() {
                 self.refresh_page_shortcuts();
@@ -2532,6 +2801,14 @@ impl LocalPlugins {
             }
         }
         self.forget_view(id);
+        #[cfg(windows)]
+        if id == "jerry.topbar" {self.native.topbar.remove(&self.dir);}
+        #[cfg(windows)]
+        if let Some(service)=installed_service{self.native.downloads.remove(service,&self.dir);}
+        #[cfg(windows)]
+        self.health.remove(id);
+        #[cfg(windows)]
+        self.remove_activity(id)?;
         self.restore_pins();
         Ok(())
     }
@@ -2584,7 +2861,7 @@ impl LocalPlugins {
             self.source_settings_pending.retain(|id| !belongs(id));
             self.device_use.retain(|id| !belongs(id));
         }
-        self.pinned.retain_outputs(|id| !belongs(id));
+        self.pinned.retain_outputs(|id, _| !belongs(id));
         for (id, job) in &self.jobs {
             if belongs(id) {
                 job.cancelled.store(true, Ordering::Release);
@@ -2724,8 +3001,11 @@ impl LocalPlugins {
                     }
                 }
             }
+            let mut offline_hint = None;
             let result = result.and_then(|rendered| {
                     let Rendered::Output(mut output, staged) = rendered else {
+                        let Rendered::StatusOffline(hint) = rendered else { unreachable!() };
+                        offline_hint = hint;
                         return Ok(None);
                     };
                     if let Some(staged) = staged {
@@ -2740,6 +3020,11 @@ impl LocalPlugins {
                     }
                     Ok(Some(output))
                 });
+            #[cfg(windows)]
+            if let Some(r) = self.records.get(&id) {
+                let received = if r.codex_tasks_granted { self.codex_snapshot.connected() } else { self.matched_wechat(&id) };
+                self.health.output(&id, r, &result, received);
+            }
             if is_action {
                 self.interactions.finish_pinned_action(&id, matches!(&result, Ok(Some(_))));
             }
@@ -2750,7 +3035,7 @@ impl LocalPlugins {
                 Ok(Some(ref output)) if preserve_status && output.status.as_ref().is_none_or(|status| {
                     status.state == crate::plugin_status::StatusState::Offline
                 }) => {}
-                Ok(Some(Output { card, marker, quota, wireless, status, notice, next_refresh_at, pinned, goto, form_reads, .. })) => {
+                Ok(Some(Output { card, marker, quota, wireless, status, notice, next_refresh_at, pinned, goto, form_reads, preview_lyrics, .. })) => {
                     if let Some((event, page)) = job.keyboard_event.zip(goto) {
                         self.keyboard_jump = Some((event, page));
                     }
@@ -2765,6 +3050,7 @@ impl LocalPlugins {
                     let previous = self.status.get(&id).and_then(|result| result.as_ref().ok()).map(|(_, status)| status);
                     let submitted = job.action.as_ref().map(|(_, form)| (form, &form_reads));
                     self.interactions.update_form(&id, previous, status.as_ref(), job.background_refresh, submitted);
+                    self.offline_hints.remove(&id);
                     self.errors.remove(&id);
                     let Some(manifest) = self
                         .records
@@ -2832,13 +3118,20 @@ impl LocalPlugins {
                             }
                         }
                     }
+                    // 只在原页面仍显示时响应本次点击，保存操作仍需用户在预览层明确确认。
+                    if let Some(style)=preview_lyrics.filter(|_| visible(&id) && !self.island_prompt_pending()) {
+                        if let (Some(ctx),Some(Ok((revision,_))))=(self.interactions.action_repaint.clone(),self.status.get(&id)){
+                            self.queue_lyrics_preview(&ctx,&id,*revision,&style);
+                        }
+                    }
                 }
                 _ if stale_view => {}
                 Ok(None) if preserve_status => {}
                 Ok(None) => {
                     self.wireless_outputs.remove(&id);
                     self.errors.remove(&id);
-                    if !job.background_refresh { self.interactions.forms.remove(&id); }
+                    self.offline_hints.remove(&id);
+                    if let Some(hint) = offline_hint { self.offline_hints.insert(id.clone(), hint); }
                     self.pinned.set_output(&id, None);
                     self.status.insert(id, Err(StatusHealth::Offline));
                 }
@@ -2882,6 +3175,7 @@ impl LocalPlugins {
                     && r.enabled
                     && r.package.as_ref().is_some_and(|pkg| {
                         r.owner_on(tasks_on, calendar_on, quota_on)
+                            && pkg.manifest.setup.as_ref().is_none_or(|s| !s.should_ask(r, &pkg.manifest))
                             && (!pkg.manifest.has_surface(Surface::WirelessDevices)
                                 || self.live.contains(&Surface::WirelessDevices))
                             && (settings_due || self.interactions.has_call(id) || self.next.get(*id).is_none_or(|next| {
@@ -2909,7 +3203,7 @@ impl LocalPlugins {
             let reading_source = cached_source.is_none() && record.source_grant().is_some()
                 && (record.package.as_ref().unwrap().manifest.requires_read_source() || self.interactions.has_call(&id));
             // 慢数据源只占一个后台名额，普通插件仍可刷新。
-            if reading_source && self.jobs.values().any(|job| job.reading_source) {
+            if reading_source && self.jobs.values().any(|job| job.reading_source && !job.awaiting_submission()) {
                 continue;
             }
             #[cfg(windows)]
@@ -2938,7 +3232,7 @@ impl LocalPlugins {
             let today = today.to_owned();
             let interval = r.refresh_interval();
             if cached_source.is_none() {
-                let next = if interval < standard_interval && r.source_kind() == Some(SourceKind::Loopback) {
+                let next = if interval < standard_interval {
                     let attempt_interval = if visible(&id) { interval } else { standard_interval };
                     RefreshDeadline::loopback(now, attempt_interval, self.next.get(&id))
                 } else {
@@ -2953,6 +3247,13 @@ impl LocalPlugins {
                 .with_extension(format!("{}-{seq}.pending", std::process::id()));
             let cancelled = Arc::new(AtomicBool::new(false));
             let worker_cancelled = Arc::clone(&cancelled);
+            #[cfg(windows)]
+            let submission = (requires_visible_action && r.package.as_ref().is_some_and(|p| p.manifest.https_post()))
+                .then(|| Arc::new(interactions::submission_prompt::Review::default()));
+            #[cfg(windows)]
+            let review = submission.clone();
+            #[cfg(windows)]
+            let wake = self.interactions.action_repaint.clone();
             #[cfg(windows)]
             let (send_fetch, fetch_report) = std::sync::mpsc::channel();
             #[cfg(windows)]
@@ -2970,7 +3271,15 @@ impl LocalPlugins {
                 .and(self.input_state.as_ref()).cloned();
             let quota_accounts = self.shared_quota(&r);
             let plugin_id = id.clone();
+            #[cfg(windows)]
+            let native = match r.source_grant() {
+                Some(SourceGrant::Native { provider, choice }) => Some(self.native.read(&id, *provider, choice, &r.values)),
+                _ => None,
+            };
             let run = move || {
+                #[cfg(windows)]
+                let cached_source = cached_source.or_else(|| native.map(|snapshot| snapshot.input(&worker_cancelled)));
+                let mut offline_hint = None;
                 let source = match (cached_source, r.source_grant()) {
                     (Some(source), _) => source,
                     #[cfg(windows)]
@@ -2995,16 +3304,33 @@ impl LocalPlugins {
                     (None, Some(SourceGrant::HttpsPost { .. })) => SourceInput::Ready { text: String::new() },
                     #[cfg(windows)]
                     (None, Some(SourceGrant::LoopbackActions { url, bearer, .. })) => {
-                        let result = loopback_secret(&plugin_id, *bearer)
+                        let result = loopback_secret(&plugin_id, *bearer, url, &worker_cancelled)
                             .and_then(|token| source_read::read_http(url, token.as_deref(), &worker_cancelled));
                         match result {
                             Ok(text) => SourceInput::Ready { text },
-                            Err(_) => SourceInput::Offline,
+                            Err(error) => {
+                                offline_hint = Some(if plugin_id==companion::CONTROL_ID {
+                                    companion::Service::Process.problem(&error)
+                                }else{source_read::failure_hint(SourceKind::Loopback, &error)});
+                                SourceInput::Offline
+                            }
                         }
                     }
                     (None, Some(grant)) => match grant.read(&worker_cancelled) {
                         Ok(text) => SourceInput::Ready { text },
-                        Err(_) => SourceInput::Offline,
+                        Err(error) => {
+                            offline_hint = Some(match grant{
+                                #[cfg(windows)]
+                                SourceGrant::TokenUsage if error.kind()==std::io::ErrorKind::InvalidData=>
+                                    crate::tr!("统计尚不完整，请等 Token Monitor 完成扫描或改用兼容快照","Wait for a full Token Monitor scan or select a compatible snapshot").into(),
+                                #[cfg(windows)]
+                                SourceGrant::TokenUsage=>crate::tr!("请启动 Token Monitor，在默认目录完成一次扫描","Start Token Monitor and run a scan in its default location").into(),
+                                #[cfg(windows)]
+                                SourceGrant::Companion(service)=>service.problem(&error),
+                                _=>source_read::failure_hint(grant.kind(), &error)
+                            });
+                            SourceInput::Offline
+                        }
                     },
                     (None, None) => SourceInput::Unconfigured,
                 };
@@ -3022,11 +3348,12 @@ impl LocalPlugins {
                     && package.manifest.requires_ready_source()
                     && matches!(&source, SourceInput::Offline | SourceInput::OfflineWithReason { .. })
                 {
-                    return Ok(Rendered::StatusOffline);
+                    return Ok(Rendered::StatusOffline(offline_hint));
                 }
                 let mut logs = Vec::new();
                 #[cfg(windows)]
                 let status_offline = package.manifest.is_status_page()
+                    && package.manifest.requires_ready_source()
                     && matches!(&source, SourceInput::Multiple(_))
                     && !source.ready();
                 #[cfg(windows)]
@@ -3057,10 +3384,15 @@ impl LocalPlugins {
                     let id = write_action_id.ok_or("网络提交需要用户点击")?;
                     let response = match (r.source_grant(), &output.request, &output.https_post) {
                         (Some(SourceGrant::LoopbackActions { url, sources, bearer }), Some(request), None) if source.ready() =>
-                            loopback_secret(&plugin_id, *bearer).and_then(|token|
+                            loopback_secret(&plugin_id, *bearer, url, &worker_cancelled).and_then(|token|
                                 source_write::execute(&plugin_id, url, sources, token.as_deref(), request, &worker_cancelled)),
-                        (Some(grant @ SourceGrant::HttpsPost { .. }), None, Some(body)) =>
-                            r.network().unwrap().post(&plugin_id, grant, body, &worker_cancelled),
+                        (Some(grant @ SourceGrant::HttpsPost { url }), None, Some(body)) => {
+                            if !review.as_ref().is_some_and(|review|review.confirm(url, body, &worker_cancelled, wake.as_ref())) {
+                                worker_cancelled.store(true, Ordering::Release);
+                                return Err("提交已取消".into());
+                            }
+                            r.network().unwrap().post(&plugin_id, grant, body, &worker_cancelled)
+                        },
                         _ => return Err("请先授权网络提交并连接数据源".into()),
                     };
                     let call = Call::WriteResult { id, result: response.unwrap_or_else(|err| json!({"error":err.to_string()})) };
@@ -3073,7 +3405,7 @@ impl LocalPlugins {
                 } else { output };
                 #[cfg(windows)]
                 if status_offline {
-                    return Ok(Rendered::StatusOffline);
+                    return Ok(Rendered::StatusOffline(offline_hint));
                 }
                 let record_changed = r.storage != output.storage;
                 #[cfg(windows)]
@@ -3108,6 +3440,8 @@ impl LocalPlugins {
                         pinned_entry,
                         settings_refresh,
                         keyboard_event,
+                        #[cfg(windows)]
+                        submission,
                         #[cfg(windows)]
                         fetch: fetch_report,
                         #[cfg(test)]
@@ -3265,6 +3599,9 @@ impl LocalPlugins {
             }
             Some(Ok(_)) => (None, StatusHealth::Stale),
             Some(Err(health)) => (None, *health),
+            None if package.manifest.setup.as_ref().is_some_and(|s| s.should_ask(record, &package.manifest)) => {
+                (None, StatusHealth::Unconfigured)
+            }
             None if package.manifest.requires_ready_source() && record.source_grant().is_none() => {
                 (None, StatusHealth::Unconfigured)
             }

@@ -150,7 +150,7 @@ fn query<T>(
     None
 }
 
-fn any_keyboard_key_pressed() -> bool {
+pub(super) fn any_keyboard_key_pressed() -> bool {
     for vk in 0x08..=0xfe {
         let state = unsafe { GetAsyncKeyState(vk) } as u16;
         if (state & 0x8000) != 0 {

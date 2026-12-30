@@ -7,6 +7,7 @@ mod realtime;
 pub(crate) use realtime::{CountdownFormat, StatusClock, StatusCountdown, StatusCounter};
 
 pub(super) const MAX_ITEMS: usize = 8;
+pub(crate) const MULTILINE_MAX_CHARS: usize = 1000;
 const MAX_REALTIME: usize = 4;
 const MAX_COMPONENTS: usize = 10;
 const MAX_TIMESTAMP: i64 = 253_402_300_799;
@@ -338,70 +339,113 @@ pub(crate) enum StatusIcon {
     Calendar,
 }
 
+pub(crate) fn validate_text(path: impl std::fmt::Display, text: &str, max: usize) -> Result<(), String> {
+    if valid_text(text, max) {
+        return Ok(());
+    }
+    Err(format!("{path} 共 {} 字，需 1 至 {max} 字，不能只含空白或包含控制字符", text.chars().count()))
+}
+
 impl PluginStatus {
+    #[cfg(test)]
     pub(crate) fn valid(&self) -> bool {
-        valid_text(&self.label, 40)
-            && self
-                .summary
-                .as_deref()
-                .is_none_or(|text| valid_text(text, 120))
-            && self
-                .alert
-                .as_deref()
-                .is_none_or(|text| valid_text(text, 120))
-            && self
-                .progress_pct
-                .is_none_or(|pct| (0.0..=100.0).contains(&pct))
-            && self.metrics.len() <= 6
-            && self
-                .metrics
-                .iter()
-                .all(|metric| valid_text(&metric.label, 28) && valid_text(&metric.value, 32))
-            && self.actions.len() <= 3
-            && self.actions.iter().enumerate().all(|(index, action)| {
-                valid_control_id(&action.id)
-                    && valid_text(&action.label, 6)
-                    && valid_host_action(action.open.as_deref(), action.copy.as_deref())
-                    && action.interaction.as_ref().is_none_or(|interaction|
-                        action.open.is_none() && action.copy.is_none() && interaction.valid())
-                    && self.actions[..index].iter().all(|other| other.id != action.id)
-            })
-            && self.items.len() <= MAX_ITEMS
-            && self.items.iter().all(|item| {
-                valid_text(&item.label, 28)
-                    && item.detail.as_deref().is_none_or(|text| valid_text(text, 80))
-                    && item.action.as_deref().is_none_or(valid_control_id)
-                    && valid_host_action(item.open.as_deref(), item.copy.as_deref())
-            })
-            && self.fields.len() <= 3
-            && self.fields.iter().enumerate().all(|(index, field)| {
-                valid_control_id(&field.key)
-                    && valid_text(&field.label, 28)
-                    && (1..=200).contains(&field.max)
-                    && field.value.as_deref().is_none_or(|value| field.accepts(value))
-                    && self.fields[..index].iter().all(|other| other.key != field.key)
-            })
-            && self.series.as_ref().is_none_or(|series| {
-                (2..=48).contains(&series.len()) && series.iter().all(|value| value.is_finite())
-            })
-            && self.series_label.as_deref().is_none_or(|label| {
-                self.series.is_some() && valid_text(label, 12)
-            })
-            && self.counter.len() <= MAX_REALTIME
-            && self.counter.iter().all(StatusCounter::valid)
-            && self.clock.len() <= MAX_REALTIME
-            && self.clock.iter().all(StatusClock::valid)
-            && self.countdown.len() <= MAX_REALTIME
-            && self.countdown.iter().all(StatusCountdown::valid)
-            && self.note.as_deref().is_none_or(valid_note)
-            && self.tags.len() <= 4
-            && self.tags.iter().all(|tag| valid_text(tag, 8))
-            && self.observed_at.is_none_or(valid_timestamp)
-            && self.expires_at.is_none_or(valid_timestamp)
-            && self
-                .observed_at
-                .zip(self.expires_at)
-                .is_none_or(|(at, expires)| at <= expires)
+        self.validate().is_ok()
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        fn limit(field: &str, count: usize, max: usize) -> Result<(), String> {
+            if count > max {
+                return Err(format!("status.{field} 共 {count} 项，最多 {max} 项"));
+            }
+            Ok(())
+        }
+
+        validate_text("status.label", &self.label, 40)?;
+        if let Some(text) = &self.summary { validate_text("status.summary", text, 120)?; }
+        if let Some(text) = &self.alert { validate_text("status.alert", text, 120)?; }
+        if self.progress_pct.is_some_and(|pct| !(0.0..=100.0).contains(&pct)) {
+            return Err("status.progress_pct 需在 0 至 100 之间".into());
+        }
+        limit("metrics", self.metrics.len(), 6)?;
+        for (i, metric) in self.metrics.iter().enumerate() {
+            validate_text(format_args!("status.metrics[{i}].label"), &metric.label, 28)?;
+            validate_text(format_args!("status.metrics[{i}].value"), &metric.value, 32)?;
+        }
+        limit("actions", self.actions.len(), 3)?;
+        for (i, action) in self.actions.iter().enumerate() {
+            if !valid_control_id(&action.id) || self.actions[..i].iter().any(|other| other.id == action.id) {
+                return Err(format!("status.actions[{i}].id 格式无效或重复"));
+            }
+            validate_text(format_args!("status.actions[{i}].label"), &action.label, 6)?;
+            if !valid_host_action(action.open.as_deref(), action.copy.as_deref()) {
+                return Err(format!("status.actions[{i}] 的 open 或 copy 无效，两者不能同时使用"));
+            }
+            if action.interaction.as_ref().is_some_and(|v| action.open.is_some() || action.copy.is_some() || !v.valid()) {
+                return Err(format!("status.actions[{i}].interaction 无效，不能与 open 或 copy 同用"));
+            }
+        }
+        limit("items", self.items.len(), MAX_ITEMS)?;
+        for (i, item) in self.items.iter().enumerate() {
+            validate_text(format_args!("status.items[{i}].label"), &item.label, 28)?;
+            if let Some(text) = &item.detail { validate_text(format_args!("status.items[{i}].detail"), text, 80)?; }
+            if item.action.as_deref().is_some_and(|id| !valid_control_id(id)) {
+                return Err(format!("status.items[{i}].action 格式无效"));
+            }
+            if !valid_host_action(item.open.as_deref(), item.copy.as_deref()) {
+                return Err(format!("status.items[{i}] 的 open 或 copy 无效，两者不能同时使用"));
+            }
+        }
+        limit("fields", self.fields.len(), 3)?;
+        for (i, field) in self.fields.iter().enumerate() {
+            if !valid_control_id(&field.key) || self.fields[..i].iter().any(|other| other.key == field.key) {
+                return Err(format!("status.fields[{i}].key 格式无效或重复"));
+            }
+            validate_text(format_args!("status.fields[{i}].label"), &field.label, 28)?;
+            let max = if field.multiline { MULTILINE_MAX_CHARS } else { 200 };
+            if !(1..=max).contains(&field.max) {
+                return Err(format!("status.fields[{i}].max 为 {}，需在 1 至 {max} 之间", field.max));
+            }
+            if let Some(value) = field.value.as_ref().filter(|value| !field.accepts(value)) {
+                return Err(format!("status.fields[{i}].value 共 {} 字，最多 {} 字，请检查换行和控制字符", value.chars().count(), field.max));
+            }
+        }
+        if let Some(series) = &self.series {
+            if !(2..=48).contains(&series.len()) || !series.iter().all(|value| value.is_finite()) {
+                return Err(format!("status.series 共 {} 项，需 2 至 48 个有限数值", series.len()));
+            }
+        }
+        if let Some(label) = &self.series_label {
+            if self.series.is_none() { return Err("status.series_label 需要同时提供 status.series".into()); }
+            validate_text("status.series_label", label, 12)?;
+        }
+        limit("counter", self.counter.len(), MAX_REALTIME)?;
+        limit("clock", self.clock.len(), MAX_REALTIME)?;
+        limit("countdown", self.countdown.len(), MAX_REALTIME)?;
+        if let Some(i) = self.counter.iter().position(|v| !v.valid()) {
+            return Err(format!("status.counter[{i}] 参数无效，请检查数值、时间和显示格式"));
+        }
+        if let Some(i) = self.clock.iter().position(|v| !v.valid()) {
+            return Err(format!("status.clock[{i}] 参数无效，请检查标签、时区和显示格式"));
+        }
+        if let Some(i) = self.countdown.iter().position(|v| !v.valid()) {
+            return Err(format!("status.countdown[{i}] 参数无效，请检查标签和目标时间"));
+        }
+        if let Some(note) = self.note.as_ref().filter(|text| !valid_note(text)) {
+            return Err(format!("status.note 共 {} 字，需 1 至 300 字，不能只含空白或含换行以外的控制字符", note.replace("\r\n", "\n").chars().count()));
+        }
+        limit("tags", self.tags.len(), 4)?;
+        for (i, tag) in self.tags.iter().enumerate() {
+            validate_text(format_args!("status.tags[{i}]"), tag, 8)?;
+        }
+        for (field, at) in [("observed_at", self.observed_at), ("expires_at", self.expires_at)] {
+            if at.is_some_and(|at| !valid_timestamp(at)) {
+                return Err(format!("status.{field} 需为 0 至 {MAX_TIMESTAMP} 之间的 Unix 秒数"));
+            }
+        }
+        if self.observed_at.zip(self.expires_at).is_some_and(|(at, expires)| at > expires) {
+            return Err("status.expires_at 不能早于 status.observed_at".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn has_interactions(&self) -> bool {
@@ -483,6 +527,22 @@ mod tests {
         let idle: PluginStatus =
             serde_json::from_value(json!({"state":"idle","label":"就绪"})).unwrap();
         assert!(idle.valid() && idle.fresh_at(MAX_TIMESTAMP));
+    }
+
+    #[test]
+    fn multiline_limits_count_unicode_without_relaxing_single_line_fields() {
+        let valid = |multiline, max, value: &str| {
+            serde_json::from_value::<PluginStatus>(json!({"state":"idle","label":"便签",
+                "fields":[{"key":"note","label":"正文","multiline":multiline,"max":max,"value":value}]
+            })).unwrap().valid()
+        };
+        let text = "🧷中\n文".repeat(250);
+        assert!(valid(true, 1000, &text));
+        assert!(!valid(true, 999, &text));
+        assert!(!valid(true, 1001, ""));
+        assert!(!valid(true, 1000, "内容\0"));
+        assert!(!valid(false, 201, "正文"));
+        assert!(!valid(false, 200, "正文\n"));
     }
 
     #[test]

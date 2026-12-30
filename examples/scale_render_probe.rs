@@ -45,13 +45,23 @@ impl eframe::App for Probe {
 fn main()->eframe::Result<()> {
     let wgpu=std::env::args().any(|arg|arg=="--wgpu");
     let mut options=eframe::NativeOptions{vsync:false,viewport:egui::ViewportBuilder::default().with_title("岛仔缩放渲染检查").with_inner_size([CANVAS_W,WIN_H]).with_position([-10000.0,-10000.0]).with_active(false).with_taskbar(false),..Default::default()};
+    // 同时启用两个后端时 eframe 默认选 WGPU，这里跟随本体的默认路径。
+    options.renderer=eframe::Renderer::Glow;
     if wgpu{
         options.renderer=eframe::Renderer::Wgpu;
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup)=&mut options.wgpu_options.wgpu_setup{
             setup.instance_descriptor.backends=eframe::wgpu::Backends::DX12;
         }
     }
-    eframe::run_native("缩放渲染检查",options,Box::new(|cc|{
+    eframe::run_native("缩放渲染检查",options,Box::new(move |cc|{
+        if wgpu {
+            let backend=cc.wgpu_render_state.as_ref().expect("未启用兼容渲染").adapter.get_info().backend;
+            assert_eq!(backend,eframe::wgpu::Backend::Dx12);
+            println!("renderer={backend:?}");
+        } else {
+            assert!(cc.gl.is_some(),"默认探针应使用岛仔的 OpenGL 渲染路径");
+            println!("renderer=OpenGL");
+        }
         cc.egui_ctx.on_begin_pass("检查窗口保持屏幕外",std::sync::Arc::new(|ctx|{
             if ctx.viewport_id()!=egui::ViewportId::ROOT{ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(-10000.0,-10000.0)));}
         }));

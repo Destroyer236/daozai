@@ -27,6 +27,10 @@ fn pet_body_example_survives_local_and_market_install_and_draws_the_png() -> Res
     let catalog = fixture.0.join("catalog.json");
     pack(&manifest, &archive)?;
     submit(&archive, &catalog)?;
+    let snapshot=Catalog::open(&catalog)?;
+    let entry=&snapshot.entries[0];
+    assert_eq!(snapshot.setup.len(),1);
+    assert!(snapshot.setup.contains_key(&entry.sha256));
     let storage = fixture.0.join("market");
     let mut host = LocalPlugins::open(storage.clone());
     host.set_market_catalog(&catalog)?;
@@ -370,6 +374,26 @@ fn market_author_template_is_valid_and_preserves_existing_files() -> Result<()> 
     let original = fs::read_to_string(&path)?;
     let manifest = Manifest::decode(&original)?;
     assert_eq!(manifest.name, "自定义倒计时");
+    let report=first_use_report(&path,None)?;
+    assert!(report.contains("离线自检通过") && report.contains("target"));
+    let fixtures=path.with_file_name("fixtures");
+    fs::create_dir(&fixtures)?;
+    let sample=fixtures.join("first-use.json");
+    fs::write(&sample,br#"{"actions":["missing-button"]}"#)?;
+    assert!(first_use_report(&path,None).is_err(),"作者自检漏掉了随项目提供的首次使用动作");
+    let alternate=fixtures.join("custom.json");
+    fs::write(&alternate,b"{}")?;
+    assert!(first_use_report(&path,Some(&alternate))?.contains("自定义模拟输入"));
+    fs::write(&sample,br#"{"settings":{"title":"demo"}}"#)?;
+    assert!(first_use_report(&path,None)?.contains("first-use.json"));
+    fs::remove_file(&sample)?;
+    fs::create_dir(&sample)?;
+    assert!(first_use_report(&path,None).is_err());
+    fs::remove_dir(&sample)?;
+    let package=Package::read(&path)?;
+    let values=package.settings_values(&Values::new());
+    assert_eq!(values["target"],chrono::Local::now().date_naive().succ_opt().unwrap().to_string());
+    assert!(manifest.setup.unwrap().problem(&package.manifest,&values).is_none());
     assert_eq!(manifest.author, "小明");
     assert_eq!(
         fs::read(path.with_file_name("LICENSE"))?.as_slice(),
@@ -1076,5 +1100,167 @@ fn update_removes_https_grant_when_host_is_removed() -> Result<()> {
     assert_eq!(host.records[id].package.as_ref().unwrap().manifest.version, "1.0.1");
     assert!(host.source_grant(id).is_none());
     assert!(host.records[id].source_grant.is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "按需使用客户端正式下载链路，核对已审目录中的包，只比对字节不执行"]
+fn upgrade_center_checks_public_packages_against_reviewed_catalog() -> Result<()> {
+    let path = PathBuf::from(std::env::var_os("DAOZAI_REVIEWED_UPDATES").expect("指定已审升级目录"));
+    let reviewed = Catalog::open(&path)?;
+    assert!(!reviewed.entries.is_empty());
+    let fixture = Fixture::new()?;
+    let index = official_index_url()?;
+    let cached = official_cache_path(&fixture.0, &index);
+    let online = Catalog::sync_official(cached.clone(), index.clone())?;
+    assert!(online.upgrades_synced, "缺少本次兼容目录");
+    let restored = Catalog::restore_official(cached, index.clone())?;
+    assert!(!restored.upgrades_synced);
+    for expected in &reviewed.entries {
+        for catalog in [&online, &restored] {
+            let entry = catalog.entries.iter().find(|e| e.id == expected.id).unwrap();
+            assert_eq!(entry.version, expected.version, "{}", expected.id);
+            assert_eq!(entry.sha256, expected.sha256, "{}", expected.id);
+            assert_eq!(entry.size, expected.size);
+            assert!(!entry.revokes(&entry.version));
+            assert!(catalog.first_use_tier(entry).is_some());
+        }
+    }
+    for expected in &reviewed.entries {
+        let data = download_catalog_asset(&index, &expected.zip_name(), expected.size)?;
+        assert_eq!(sha256(&data), expected.sha256, "{}", expected.id);
+        println!("已核验 {} {}", expected.id, expected.version);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    Ok(())
+}
+
+#[test]
+fn first_use_compatible_feed_is_separate_and_cannot_roll_back_or_revoke_in_secret()->Result<()> {
+    let f=Fixture::new()?;
+    let file=f.0.join("catalog.json");
+    let archive=f.0.join("p.zip");
+    pack(&f.project("1.0.0")?,&archive)?;
+    submit(&archive,&file)?;
+    let base=fs::read(&file)?;
+    let mut catalog=Catalog::restore_official(file.clone(),official_index_url()?)?;
+    let mut entry=catalog.entries[0].clone();
+    let feed=|e:&Entry|serde_json::to_vec(&serde_json::json!({
+        "catalog":{"format":1,"plugins":[e]},"setup":{(e.sha256.clone()):"personal"}
+    })).unwrap();
+    entry.version="1.1.0".into();
+    entry.sha256="a".repeat(64);
+    entry.revoked.insert("0.8.0".into());
+    catalog.entries[0].revoked.insert("0.9.0".into());
+    catalog.merge_first_use(&feed(&entry))?;
+    assert_eq!(catalog.entries.len(),1);
+    assert_eq!(catalog.entries[0].version,"1.1.0");
+    assert_eq!(catalog.first_use_tier(&entry),Some(super::super::first_use::Tier::Personal));
+    assert!(catalog.entries[0].revokes("0.9.0") && catalog.entries[0].revokes("0.8.0"));
+    entry.version="1.0.2".into();
+    catalog.merge_first_use(&feed(&entry))?;
+    assert_eq!(catalog.entries[0].version,"1.1.0");
+    entry.version="1.1.0".into();
+    entry.sha256="b".repeat(64);
+    assert!(catalog.merge_first_use(&feed(&entry)).is_err());
+    assert!(catalog.merge_first_use(br#"{"catalog":{"format":1,"plugins":[]},"setup":{"unknown":"ready"}}"#).is_err());
+    assert_eq!(fs::read(&file)?,base);
+    assert_eq!(Catalog::open(&file)?.entries[0].version,"1.0.0");
+    entry.version="1.2.0".into();
+    fs::write(first_use_path(&file),feed(&entry))?;
+    assert_eq!(Catalog::restore_official(file.clone(),official_index_url()?)?.entries[0].version,"1.2.0");
+    let mut preview=official_index_url()?;
+    preview.set_path(&official_index_path("preview"));
+    assert_eq!(Catalog::restore_official(file,preview)?.entries[0].version,"1.0.0");
+    Ok(())
+}
+
+#[test]
+fn first_use_detects_a_returned_field_without_a_visible_input()->Result<()>{
+    let fixture=Fixture::new()?;
+    let path=fixture.project("1.0.0")?;
+    let mut manifest:Value=serde_json::from_str(include_str!("examples/canvas-demo/plugin.json"))?;
+    manifest["capabilities"]=json!(["status.page","status.canvas","action"]);
+    manifest["statusLayout"]=json!({"components":[{"type":"canvas"}],
+        "canvasFields":[{"key":"sample","action":"save","rect":[1,1,150,24]}]});
+    fs::write(&path,manifest.to_string())?;
+    let script=r#"function refresh(){return {status:{state:"idle",label:"就绪",fields:[{key:"sample",label:"示例",max:7}],actions:[]},
+        canvas:{height:120,nodes:[{rect:[0,0,160,28],fill:"$card"}]}}} function action(){return refresh()}"#;
+    fs::write(fixture.0.join("main.js"),script)?;
+    let error=first_use_report(&path,None).unwrap_err().to_string();
+    assert!(error.contains("sample") && error.contains("save"),"{error}");
+    fs::write(fixture.0.join("main.js"),script.replace("actions:[]","actions:[{id:'save',label:'保存'}]"))?;
+    first_use_report(&path,None)?;
+    Ok(())
+}
+
+#[test]
+fn first_use_lyrics_dynamic_preview_requires_a_click_and_valid_palette()->Result<()>{
+    let fixture=Fixture::new()?;
+    let path=fixture.project("1.0.0")?;
+    let mut m:Value=serde_json::from_str(include_str!("examples/canvas-demo/plugin.json"))?;
+    m["capabilities"]=json!(["status.page","status.canvas","action","lyrics.apply"]);
+    fs::write(&path,m.to_string())?;
+    let script=r##"function refresh(){return {status:{state:"idle",label:"就绪",actions:[{id:"preview-lyrics",label:"预览"}]}}}
+        function action(){let result=refresh();result.previewLyrics={version:2,island:{base:"#123456"}};return result;}"##;
+    let mock=fixture.0.join("mock.json");
+    fs::write(&mock,r#"{"actions":[{"id":"preview-lyrics"}]}"#)?;
+    let entry=fixture.0.join("main.js");
+    fs::write(&entry,script)?;
+    test_project(&path,Some(&mock))?;
+    for bad in [script.replace("preview-lyrics","different"),script.replace("#123456","bad"),
+        script.replace("return {status:",r##"return {previewLyrics:{version:2,island:{base:"#123456"}},status:"##)]{
+        fs::write(&entry,&bad)?;
+        fs::write(&mock,if bad.contains("different"){r#"{"actions":[{"id":"different"}]}"#}else{r#"{"actions":[{"id":"preview-lyrics"}]}"#})?;
+        assert!(test_project(&path,Some(&mock)).is_err());
+    }
+    fs::write(&entry,script)?;
+    m["capabilities"]=json!(["status.page","status.canvas","action"]);
+    fs::write(&path,m.to_string())?;
+    assert!(test_project(&path,Some(&mock)).is_err());
+    Ok(())
+}
+
+#[test]
+fn upgrade_center_one_click_preserves_disabled_plugins_and_user_values() -> Result<()> {
+    use super::super::management_test::click;
+    let fixture=Fixture::new()?;
+    let catalog=fixture.0.join("catalog.json");
+    let id="example.payday";
+    let mut host=LocalPlugins::open(fixture.0.join("host"));
+    let publish=|version:&str|->Result<()>{
+        let path=fixture.project(version)?;
+        let zip=fixture.0.join(format!("{version}.zip"));
+        pack(&path,&zip)?;
+        submit(&zip,&catalog)
+    };
+    publish("1.0.0")?;
+    host.set_market_catalog(&catalog)?;
+    let wait=|h:&mut LocalPlugins|{
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while h.market_busy(){
+            h.poll_market();
+            assert!(Instant::now()<deadline);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    };
+    host.market_action(false,id)?;
+    wait(&mut host);
+    let mut values=host.records[id].values.clone();
+    values.insert("title".into(),"旅行".into());
+    host.save(id,values)?;
+    publish("1.1.0")?;
+    host.refresh_market_catalog()?;
+    let ctx=eframe::egui::Context::default();
+    crate::theme::load_fonts(&ctx);
+    ctx.style_mut(|s|s.animation_time=0.);
+    for button in ["插件升级中心","一键升级全部"] {
+        click(&ctx,button,|ui|{host.manage(ui,true,true,true,#[cfg(feature="sdk-material")] None);});
+    }
+    wait(&mut host);
+    let r=&host.records[id];
+    assert_eq!(r.package.as_ref().unwrap().manifest.version,"1.1.0");
+    assert!(!r.enabled);
+    assert_eq!(r.values["title"],"旅行");
     Ok(())
 }

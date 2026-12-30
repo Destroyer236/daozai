@@ -80,6 +80,19 @@ mod tests {
     }
 
     #[test]
+    fn settled_crop_can_retry_one_frame_later_unless_the_geometry_changed() {
+        let start = Instant::now();
+        let mut bounds = WindowBounds::default();
+        let ready = start + SETTLE;
+        bounds.target(FULL, COMPACT, FULL, false, start);
+        assert_eq!(bounds.target(FULL, COMPACT, FULL, false, ready), (COMPACT, None));
+        let retry = ready + Duration::from_millis(16);
+        assert_eq!(bounds.target(FULL, COMPACT, FULL, false, retry), (COMPACT, None));
+        assert_eq!(bounds.target(FULL, EXPANDED, FULL, false, retry), (FULL, Some(SETTLE)));
+        assert_eq!(bounds.target(FULL, COMPACT, FULL, true, retry), (FULL, None));
+    }
+
+    #[test]
     fn opening_and_closing_keep_the_expanded_outer_frame_through_each_transition() {
         let start = Instant::now();
         let mut bounds = WindowBounds::default();

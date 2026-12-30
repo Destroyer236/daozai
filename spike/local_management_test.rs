@@ -755,7 +755,7 @@ fn multiple_source_settings_confirm_authorization_once() -> Result<()> {
     host.enable(id, true)?;
     let ctx = egui::Context::default();
     crate::theme::load_fonts(&ctx);
-    click(&ctx, "授权数据源", |ui| host.standalone_settings(ui, id));
+    click(&ctx, "连接", |ui| host.standalone_settings(ui, id));
     click(&ctx, "授权读取这些来源", |ui| host.standalone_settings(ui, id));
     let confirmed = frame(&ctx, vec![], |ui| host.standalone_settings(ui, id));
     assert!(host.source_grant(id).is_some());
@@ -937,12 +937,10 @@ fn market_buttons_install_and_update_an_existing_sample() -> Result<()> {
         &frame(&ctx, vec![], |ui| draw(&mut host, ui)),
         "本地测试集市"
     ));
-    click_button(&mut host, "安装");
+    click_button(&mut host, "安装并启用");
     finish(&mut host);
-    assert!(!host.records["example.payday"].enabled);
-    click_button(&mut host, "已安装");
-    click_button(&mut host, "启用");
     assert!(host.records["example.payday"].enabled);
+    click_button(&mut host, "已安装");
 
     let mut manifest: Value = serde_json::from_slice(&fs::read(&sample)?)?;
     manifest["version"] = json!("1.1.0");
@@ -1170,7 +1168,7 @@ fn official_market_only_requests_uncached_data_or_explicit_refresh() -> Result<(
     click_button(&mut host, "刷新目录");
     finish(&mut host);
     assert_requests("手动刷新", &["目录 GET", "统计 GET"]);
-    click_button(&mut host, "安装");
+    click_button(&mut host, "安装并启用");
     finish(&mut host);
     assert_eq!(
         host.records[ID].package.as_ref().unwrap().manifest.version,
@@ -1222,7 +1220,7 @@ fn material_management_waits_for_permission_and_offers_to_enable_compatibility()
     )?;
     fs::write(
         package.join("material.wgsl"),
-        "fn material(i: MaterialIn) -> vec4<f32> { return vec4<f32>(i.px, 0.0, 1.0); }",
+        "fn material(i: MaterialIn) -> vec4<f32> { return vec4<f32>(sample_backdrop(i.px), 1.0); }",
     )?;
     fs::write(
         &manifest,
@@ -1274,16 +1272,21 @@ fn material_management_waits_for_permission_and_offers_to_enable_compatibility()
     assert!(host.selected_material_id().is_none());
     assert!(manage_click(&mut host, "启用").is_none());
     assert_eq!(
-        manage_click(&mut host, "允许并启用"),
+        manage_click(&mut host, "允许预览 20 秒"),
         Some(SettingsNavigation::Tab(crate::extras::SETTINGS_TAB_APPEARANCE))
     );
-    assert_eq!(host.selected_material_id(), Some("example.material"));
+    assert_eq!(host.preview_material_id(), Some("example.material"));
 
     let mut restart = false;
     click(&ctx, "开启并重启", |ui| {
         restart |= host.material_settings(ui, None, false)
     });
     assert!(restart);
+    assert_eq!(host.preview_material_id(), Some("example.material"));
+    host.poll_material_trial(Some("example.material"), Instant::now());
+    click(&ctx, "保留材质", |ui| {
+        host.material_settings(ui, Some("example.material"), true);
+    });
     assert_eq!(host.selected_material_id(), Some("example.material"));
     let settings = frame(&ctx, vec![], |ui| {
         host.material_settings(ui, None, false);
@@ -1846,5 +1849,249 @@ fn invalid_settings_show_where_the_problem_is() -> Result<()> {
     assert_eq!(host.records[ID].values["note"], "第一行", "保存失败时不能写入");
     drop(host);
     fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn first_use_form_keeps_draft_and_consent_opens_the_page_only_after_grant()->Result<()> {
+    let root=std::env::temp_dir().join(format!("daozai-form-{}-{}",std::process::id(),chrono::Utc::now().timestamp_micros()));
+    fs::create_dir_all(&root)?;
+    let id="example.canvas-demo";
+    let path=root.join("plugin.json");
+    let mut m:Value=serde_json::from_str(include_str!("examples/canvas-demo/plugin.json"))?;
+    m["permissions"]=json!({"source.read":"system.screen-time"});
+    m["capabilities"].as_array_mut().unwrap().push(json!("settings"));
+    m["settings"]=json!([{"type":"text","key":"name","default":"","label":"名称"}]);
+    m["setup"]=json!({"fields":["name"],"required":["name"],"hint":"填一个显示名称"});
+    fs::write(&path,serde_json::to_vec(&m)?)?;
+    fs::write(root.join("main.js"),include_bytes!("examples/canvas-demo/main.js"))?;
+    fs::write(root.join("cover.png"),include_bytes!("examples/canvas-demo/cover.png"))?;
+    let mut host=LocalPlugins::open(root.join("installed"));
+    host.install(&path)?;
+    let ctx=egui::Context::default();
+    crate::theme::load_fonts(&ctx);
+    ctx.style_mut(|style| style.animation_time=0.);
+    let mut route=None;
+    let mut draw=|host:&mut LocalPlugins,ui:&mut egui::Ui|{
+        if let Some(target)=host.manage(ui,true,true,true,#[cfg(feature="sdk-material")] None){
+            route=Some(target);
+        }
+    };
+    host.request_start(id);
+    click(&ctx,"继续授权",|ui|draw(&mut host,ui));
+    let out=frame(&ctx,vec![],|ui|draw(&mut host,ui));
+    assert!(has_text(&out,"请填写「名称」"));
+    host.drafts.get_mut(id).unwrap().insert("name".into(),"专注".into());
+    click(&ctx,"稍后填写",|ui|draw(&mut host,ui));
+    assert!(host.first_use.is_none() && !host.records[id].enabled);
+    host.request_start(id);
+    click(&ctx,"继续授权",|ui|draw(&mut host,ui));
+    assert_eq!(host.records[id].values["name"],"专注");
+    click(&ctx,"取消",|ui|draw(&mut host,ui));
+    assert!(host.source_grant(id).is_none() && !host.records[id].enabled);
+    host.request_start(id);
+    click(&ctx,"允许并连接",|ui|draw(&mut host,ui));
+    frame(&ctx,vec![],|ui|draw(&mut host,ui));
+    assert_eq!(route,Some(SettingsNavigation::OpenStatus(id.into())));
+    assert!(host.records[id].enabled && host.source_grant(id).is_some());
+    let file=host.dir.join(format!("{id}.activity"));
+    fs::write(&file,b"{}")?;
+    host.set_source_grant(id,None)?;
+    assert!(!file.exists());
+    assert_eq!(LocalPlugins::open(host.dir.clone()).records[id].values["name"],"专注");
+    drop(host);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// 在验收版的独立测试副本中验证再次启动时的配置隔离和两个切换按钮。
+#[cfg(all(windows,feature="sdk-material"))]
+#[test]
+#[ignore="需要已绑定的体验目录、测试版编译开关和隔离数据目录"]
+fn first_use_trial_open_and_return() -> Result<()> {
+    let base=PathBuf::from(std::env::var_os("DAOZAI_DATA_DIR").expect("指定隔离数据目录"));
+    let index=market::Catalog::trial_path().expect("在测试副本旁提供体验目录");
+    assert_eq!(market::sha256(&fs::read(&index)?),crate::model::plugin_trial_digest().unwrap());
+    let trial=crate::model::plugin_trial();
+    assert_eq!(crate::model::config_dir(),if trial {base.join("plugin-trial")}else{base});
+    let root=crate::model::config_dir().join(format!("switch-{}",std::process::id()));
+    fs::create_dir_all(&root)?;
+    let mut host=LocalPlugins::open(root.clone());
+    let ctx=egui::Context::default();
+    let label=if trial {
+        let outside=root.join("catalog.json");
+        fs::copy(&index,&outside)?;
+        assert!(market::Catalog::open(&outside).is_err());
+        assert!(host.market_catalog.as_ref().is_some_and(|c|c.entries.iter().any(|entry|entry.id=="pianai.wechat")),"{}",host.notice);
+        "重启并返回原配置"
+    }else{
+        assert!(host.market_catalog.is_none());
+        host.install(&Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples/payday/plugin.json"))?;
+        "重启体验新版插件"
+    };
+    click(&ctx,label,|ui|{
+        host.manage(ui,true,true,true,None);
+    });
+    assert!(host.switch_trial,"{}",host.notice);
+    drop(host);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// 使用验收版绑定的已审核目录，检查安装后的第一屏。无需运行用户名下的岛仔或连接真实设备。
+#[cfg(all(windows, feature="sdk-material"))]
+#[test]
+#[ignore="需提供本版体验集市和截图输出目录"]
+fn first_use_reviewed_market_previews() -> Result<()> {
+    let index=PathBuf::from(std::env::var_os("DAOZAI_REVIEWED_CATALOG").expect("指定体验目录 catalog.json"));
+    assert_eq!(market::sha256(&fs::read(&index)?),include_str!("trial_catalog.sha256").trim());
+    let output=PathBuf::from(std::env::var_os("DAOZAI_PREVIEW_OUTPUT").expect("指定输出目录"));
+    fs::create_dir_all(&output)?;
+    let root=output.join(format!("isolated-{}-{}",std::process::id(),chrono::Utc::now().timestamp_micros()));
+    fs::create_dir(&root)?;
+    let catalog=market::Catalog::open(&index)?;
+    for entry in &catalog.entries {
+        if entry.revokes(&entry.version){continue;}
+        let id=entry.id.as_str();
+        let mut host=LocalPlugins::open(root.join(id));
+        host.set_market_catalog(&index)?;
+        host.market_install_and_start(false,id)?;
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(8);
+        while host.market_busy() && std::time::Instant::now()<deadline {
+            host.poll_market();
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        assert_eq!(host.first_use.as_ref().map(|r|r.id.as_str()),Some(id),"{id} {}",host.notice);
+        let record=&host.records[id];
+        let m=&record.package.as_ref().unwrap().manifest;
+        let action=LocalPlugins::start_for_record(record);
+        let waiting=m.setup.as_ref().is_some_and(|s|s.should_ask(record,m))
+            || matches!(action,first_use::Start::Connect|first_use::Start::Authorize);
+        let is_page=m.is_status_page()&&m.owner=="status";
+        let ctx=egui::Context::default();
+        crate::theme::load_fonts(&ctx);
+        ctx.style_mut(|style| style.animation_time=0.);
+        let (w,h)=(576,580);
+        let mut raster=crate::preview_raster::Raster::new(w,h);
+        let mut route=None;
+        for step in 0..5{
+            let out=frame_in(&ctx,egui::vec2(w as f32,h as f32),vec![],|ui|{
+                if let Some(target)=host.manage(ui,true,true,true,#[cfg(feature="sdk-material")] None) {
+                    route=Some(target);
+                }
+            });
+            raster.update_textures(&out.textures_delta);
+            if step==4 {
+                assert!(host.source_grant(id).is_none() && !host.records[id].codex_tasks_granted && !host.records[id].device_use_granted,"{id} 不应有初始授权");
+                if action==first_use::Start::Preview{
+                    let capture=ctx.data(|d|d.get_temp::<String>(egui::Id::new("settings-material-permission")));
+                    assert!(host.appearance_trial_pending() || host.preview_material_id()==Some(id) || capture.as_deref()==Some(id),"{id} {}",host.notice);
+                }else if !waiting {
+                    assert!(host.records[id].enabled && route.is_some(),"{id} {}",host.notice);
+                    if is_page { assert_eq!(route,Some(SettingsNavigation::OpenStatus(id.to_owned())),"{id}"); }
+                }else{
+                    assert!(route.is_none() && !host.records[id].enabled && host.first_use.is_some(),"{id} {}",host.notice);
+                    raster.buf.fill([0.10,0.10,0.11,1.0]);
+                    raster.draw(&ctx.tessellate(out.shapes,out.pixels_per_point),out.pixels_per_point);
+                    let mut rgba=Vec::new();
+                    raster.to_rgba8(&mut rgba);
+                    image::save_buffer(output.join(format!("{id}.png")),&rgba,w as u32,h as u32,image::ColorType::Rgba8)?;
+                }
+            }
+            raster.free_textures(&out.textures_delta);
+        }
+        if id=="pianai.wechat" {
+            // 仅操作本地表单，既不打开系统选择器，也不请求真实微信通知。
+            let mut draw=|ui:&mut egui::Ui|{
+                if let Some(target)=host.manage(ui,true,true,true,None) {route=Some(target);}
+            };
+            click(&ctx,"微信备注或会话名",&mut draw);
+            let _=frame(&ctx,vec![egui::Event::Text("测试会话".into())],&mut draw);
+            click(&ctx,"允许并连接",&mut draw);
+            let _=frame(&ctx,vec![],&mut draw);
+            assert_eq!(route,Some(SettingsNavigation::OpenStatus(id.into())),"{}",host.notice);
+            assert!(host.records[id].enabled && host.pinned_items().any(|(key,_)|key==id));
+            assert!(matches!(host.source_grant(id),Some(SourceGrant::Native{choice,..}) if !choice.preview && choice.names==["测试会话"]));
+            host.set_source_grant(id,None)?;
+            assert!(host.source_grant(id).is_none());
+        }
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+impl LocalPlugins {
+    pub(crate) fn install_reviewed_lyrics_for_test(&mut self, base:bool) -> Result<()> {
+        let (var,expected) = if base {
+            ("DAOZAI_REVIEWED_BASE","70f07ed164e59a883d98856b24ebda448df72a6853aa5412df93a7d76aa286bb")
+        } else {("DAOZAI_REVIEWED_CATALOG",include_str!("trial_catalog.sha256").trim())};
+        let index=PathBuf::from(std::env::var_os(var).expect("需要已审的原版和体验目录"));
+        assert_eq!(market::sha256(&fs::read(&index)?),expected);
+        let id="senyu.lyrics-color";
+        self.set_market_catalog(&index)?;
+        self.market_action(false,id)?;
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(8);
+        while self.market_busy() && std::time::Instant::now()<deadline {
+            self.poll_market();
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        self.enable(id,true)
+    }
+}
+
+#[test]
+fn first_use_codex_offers_mutually_exclusive_sources_without_automatic_access()->Result<()>{
+    let root=std::env::temp_dir().join(format!("island-codex-choice-{}-{}",std::process::id(),chrono::Utc::now().timestamp_micros()));
+    fs::create_dir_all(&root)?;
+    let id="yzq.codextask";
+    let endpoint="http://127.0.0.1:17863/codex";
+    let mut manifest:Value=serde_json::from_str(include_str!("examples/codex-tasks/plugin.json"))?;
+    manifest["id"]=json!(id);
+    manifest["permissions"]=json!({"source.read":"loopback"});
+    manifest["loopbackDefaultUrl"]=json!(endpoint);
+    let invalid=|key:&str,value:Value|{
+        let mut bad=manifest.clone();
+        bad[key]=value;
+        assert!(serde_json::from_value::<Manifest>(bad).unwrap().validate().is_err(),"{key}");
+    };
+    invalid("id",json!("other.codex"));
+    invalid("loopbackDefaultUrl",json!("http://127.0.0.1:17863/status"));
+    invalid("permissions",json!({"source.read":"loopback","source.write":"loopback"}));
+    invalid("loopbackBearer",json!(true));
+    fs::write(root.join("plugin.json"),serde_json::to_vec(&manifest)?)?;
+    fs::write(root.join("main.js"),include_bytes!("examples/codex-tasks/main.js"))?;
+    fs::write(root.join("cover.png"),include_bytes!("examples/codex-tasks/cover.png"))?;
+    let mut host=LocalPlugins::open(root.join("plugins"));
+    host.install(&root.join("plugin.json"))?;
+    assert_eq!(LocalPlugins::start_for_record(&host.records[id]),first_use::Start::Authorize);
+    let ctx=egui::Context::default();
+    crate::theme::load_fonts(&ctx);
+    ctx.style_mut(|style|style.animation_time=0.);
+    let mut route=None;
+    let mut draw=|host:&mut LocalPlugins,ui:&mut egui::Ui|{
+        if let Some(target)=host.manage(ui,true,true,true,#[cfg(feature="sdk-material")] None){route=Some(target);}
+    };
+    host.request_start(id);
+    click(&ctx,"暂不开启",|ui|draw(&mut host,ui));
+    assert!(!host.codex_tasks_granted(id)&&host.source_grant(id).is_none());
+    host.request_start(id);
+    click(&ctx,"允许并打开",|ui|draw(&mut host,ui));
+    assert_eq!(route,Some(SettingsNavigation::OpenStatus(id.into())));
+    assert!(host.codex_tasks_granted(id)&&host.source_grant(id).is_none());
+    assert!(host.set_source_grant(id,Some(SourceGrant::Loopback("http://127.0.0.1:17863/status".into()))).is_err());
+    assert!(host.codex_tasks_granted(id));
+    host.set_source_grant(id,Some(SourceGrant::Loopback(endpoint.into())))?;
+    assert!(!host.codex_tasks_granted(id)&&host.source_grant(id).is_some());
+    assert_eq!(LocalPlugins::start_for_record(&host.records[id]),first_use::Start::Open);
+    host.set_codex_tasks_grant(id,true)?;
+    assert!(host.codex_tasks_granted(id)&&host.source_grant(id).is_none());
+    host.set_codex_tasks_grant(id,false)?;
+    host.request_start(id);
+    click(&ctx,"使用已有统计助手",|ui|{host.manage(ui,true,true,true,#[cfg(feature="sdk-material")] None);});
+    assert!(!host.codex_tasks_granted(id)&&host.source_grant(id).is_some());
+    drop(host);
+    fs::remove_dir_all(root)?;
     Ok(())
 }

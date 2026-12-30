@@ -12,6 +12,38 @@ use egui_winit::{EventResponse, WindowSettings};
 
 use crate::epi;
 
+// 主窗的动画也会调用同步子窗。保留上一帧的绘图指令，内容完全一致时复用窗口画面。
+// 仍运行界面逻辑、处理输入和平台命令。原生重绘、纹理变化、重建窗口时由后端清空记录。
+#[derive(Default)]
+pub(super) struct ImmediateFrame {
+    size: [u32; 2],
+    scale: f32,
+    shapes: Vec<egui::epaint::ClippedShape>,
+}
+
+impl ImmediateFrame {
+    pub fn unchanged(&mut self, size: [u32; 2], scale: f32, shapes: &[egui::epaint::ClippedShape]) -> bool {
+        fn reusable(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::Callback(_) => false,
+                egui::Shape::Vec(children) => children.iter().all(reusable),
+                _ => matches!(shape.texture_id(), egui::TextureId::Managed(_)),
+            }
+        }
+        if !cfg!(windows) || size.contains(&0) || !shapes.iter().all(|s| reusable(&s.shape)) {
+            *self = Self::default();
+            return false;
+        }
+        if self.size == size && self.scale == scale && self.shapes == shapes {
+            return true;
+        }
+        self.size = size;
+        self.scale = scale;
+        self.shapes = shapes.to_vec();
+        false
+    }
+}
+
 pub fn translate_root_output(
     platform: &mut egui::PlatformOutput,
     primitives: &mut [egui::ClippedPrimitive],
@@ -210,6 +242,7 @@ impl EpiIntegration {
         let frame = epi::Frame {
             root_window_offset: None,
             root_gl_front_ready: false,
+            root_layered_only: false,
             #[cfg(feature = "wgpu")]
             interactive_frame_start: None,
             info: epi::IntegrationInfo { cpu_usage: None },

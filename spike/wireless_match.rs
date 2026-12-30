@@ -4,7 +4,7 @@ use super::{
     LocalPlugins, WIRELESS_FEEDBACK_URL, WIRELESS_PLUGIN_ID,
 };
 use crate::{
-    bt::{BatterySource, Candidate, Device},
+    bt::{BatteryReading, BatterySource, Candidate, Device},
     extras::{settings_card, settings_hint, settings_label},
 };
 use eframe::egui;
@@ -39,7 +39,7 @@ pub(super) struct Session {
 }
 
 impl Candidate {
-    fn level(&self, devices: &[Device], start: Instant) -> Option<(u8, bool)> {
+    fn reading<'a>(&self, devices: &'a [Device]) -> Option<&'a BatteryReading> {
         if !self.known || self.route == "None" {
             return None;
         }
@@ -52,8 +52,7 @@ impl Candidate {
             return None;
         }
         let reading = device.reading.as_ref()?;
-        (reading.source == BatterySource::UsbReceiver && reading.observed >= start && reading.percent <= 100)
-            .then_some((reading.percent, reading.approximate))
+        (reading.source == BatterySource::UsbReceiver && reading.percent <= 100).then_some(reading)
     }
 
     fn key(&self) -> String {
@@ -242,7 +241,7 @@ impl Session {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(rows) => self.rows = rows,
-                Err(TryRecvError::Empty) if start.elapsed() < Duration::from_secs(12) => {
+                Err(TryRecvError::Empty) if start.elapsed() < crate::bt::MATCH_WINDOW => {
                     ui.ctx().request_repaint_after(Duration::from_millis(150));
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -269,8 +268,8 @@ impl Session {
             return;
         }
         let count = self.rows.iter().take_while(|row| row.known).count();
-        let ready = self.rows.iter().filter(|row| row.level(devices, start).is_some()).count();
-        ui.label(egui::RichText::new(crate::tr!("已识别 {} 个接收器 · {} 个读到电量","{} receivers found · {} with battery levels";count,ready)).strong());
+        let ready = self.rows.iter().filter(|row| row.reading(devices).is_some()).count();
+        ui.label(egui::RichText::new(crate::tr!("已识别 {} 个接收器 · {} 个有电量数据","{} receivers found · {} with battery levels";count,ready)).strong());
         for index in 0..count {
             self.row(ui, index, devices, start, dir);
         }
@@ -293,21 +292,28 @@ impl Session {
 
     fn row(&mut self, ui: &mut egui::Ui, index: usize, devices: &[Device], start: Instant, dir: &Path) {
         let item = &self.rows[index];
-        let level = item.level(devices, start);
-        let waiting = item.route != "None" && level.is_none() && start.elapsed() < Duration::from_secs(12);
+        let level = item.reading(devices);
+        // 休眠或限频期间沿用设备自己的有效期，只有本次扫描后的新读数可核对。
+        let previous = level.is_some_and(|r| r.observed < start);
+        let waiting = item.route != "None" && level.is_none() && start.elapsed() < crate::bt::MATCH_WINDOW;
         let saved = self.saved.get(&item.key()).cloned();
         ui.separator();
         ui.push_id(index, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&item.name);
                 ui.weak(&item.usb);
-                if let Some((value, approx)) = level {
+                if let Some(reading) = level {
+                    let value = format!("{}{}%", if reading.approximate { "≈" } else { "" }, reading.percent);
+                    if previous {
+                        ui.weak(crate::tr!("上次读取 {value}", "Last reading: {value}";));
+                        return;
+                    }
                     let color = crate::settings_theme::color(
                         ui.ctx(),
                         egui::Color32::from_rgb(100, 220, 166),
                         egui::Color32::from_rgb(12, 120, 74),
                     );
-                    ui.colored_label(color, format!("{}{value}%", if approx { "≈" } else { "" }));
+                    ui.colored_label(color, value);
                 } else if waiting {
                     ui.ctx().request_repaint_after(Duration::from_millis(250));
                     ui.spinner();
@@ -324,7 +330,13 @@ impl Session {
                 if let Some(model) = &saved {
                     settings_hint(ui, &crate::tr!("曾核对 · {}","Previously verified · {}";model));
                 }
-                if !waiting {
+                if previous {
+                    if self.selected == Some(index) {
+                        self.selected = None;
+                        self.outcome = None;
+                    }
+                    settings_hint(ui, crate::tr!("请保持设备唤醒，读到新电量后即可核对。", "Keep the device awake to verify the next reading."));
+                } else if !waiting {
                     let opened = self.selected == Some(index);
                     let label = if opened {
                         crate::tr!("取消", "Cancel")
@@ -344,7 +356,9 @@ impl Session {
                         self.save_failed = false;
                         self.copied = false;
                     }
-                    if item.known && level.is_none() {
+                    if item.known && item.route == "None" {
+                        settings_hint(ui, crate::tr!("当前仅能识别型号，无法读取电量。", "Device recognized. Battery readings are unavailable."));
+                    } else if item.known && level.is_none() {
                         settings_hint(
                             ui,
                             crate::tr!(
@@ -450,7 +464,6 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bt::{BatteryReading, BatterySource};
 
     fn sample() -> Candidate {
         Candidate {
@@ -464,7 +477,63 @@ mod tests {
     }
 
     #[test]
-    fn smart_match_never_confirms_a_cached_or_ambiguous_level() {
+    fn smart_match_keeps_valid_receiver_readings_between_polls() {
+        let start = Instant::now();
+        for (route, suffix, age, lifetime) in [
+            ("Halo", "#keyboard", 60, 900),
+            ("Halo", "#headset", 300, 390),
+            ("Halo", "#mouse", 30, 180),
+            ("InphicIn10", "", 30, 180),
+        ] {
+            let candidate = Candidate { route: route.into(), ..sample() };
+            let mut reading = BatteryReading::new(
+                72, BatterySource::UsbReceiver, start - Duration::from_secs(age), None,
+            );
+            reading.fresh_for = Duration::from_secs(lifetime);
+            let visible = |sample| {
+                candidate.reading(&[Device {
+                    id: format!("{}{suffix}", candidate.id),
+                    reading: Some(sample),
+                    ..Default::default()
+                }]).is_some()
+            };
+            assert!(visible(reading.clone()), "{route}{suffix}");
+            assert!(!visible(BatteryReading { fresh: false, ..reading.clone() }));
+            assert!(!visible(BatteryReading { source: BatterySource::Plugin, ..reading.clone() }));
+            reading.observed = start - Duration::from_secs(lifetime + 1);
+            assert!(!visible(reading));
+        }
+    }
+
+    #[test]
+    fn smart_match_cancels_missing_report_when_a_recent_reading_arrives_after_timeout() {
+        let start = Instant::now() - Duration::from_secs(13);
+        let device = Device {
+            id: sample().id,
+            reading: Some(BatteryReading::new(72, BatterySource::UsbReceiver, start - Duration::from_secs(60), None)),
+            ..Default::default()
+        };
+        let mut session = Session {
+            rows: vec![sample()],
+            selected: Some(0),
+            model: "迈从 K99 V3".into(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let frame = |session: &mut Session, devices: &[Device]| ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                session.row(ui, 0, devices, start, Path::new("."));
+            });
+        });
+        let _ = frame(&mut session, &[]);
+        assert_eq!(session.outcome, Some("missing"));
+        let _ = frame(&mut session, &[device]);
+        assert_eq!(session.outcome, None);
+        assert_eq!(session.selected, None);
+    }
+
+    #[test]
+    fn smart_match_rejects_ambiguous_or_invalid_levels() {
         let now = Instant::now();
         let candidate = sample();
         let mut device = Device {
@@ -472,10 +541,9 @@ mod tests {
             reading: Some(BatteryReading::new(0, BatterySource::UsbReceiver, now, None)),
             ..Default::default()
         };
-        let level = |device: &Device| candidate.level(std::slice::from_ref(device), now);
-        assert_eq!(level(&device), Some((0, false)));
-        assert!(candidate.level(&[device.clone(), device.clone()], now).is_none());
-        assert!(candidate.level(&[device.clone()], now + Duration::from_secs(1)).is_none());
+        let level = |device: &Device| candidate.reading(std::slice::from_ref(device)).map(|r| r.percent);
+        assert_eq!(level(&device), Some(0));
+        assert!(candidate.reading(&[device.clone(), device.clone()]).is_none());
         device.connected = false;
         assert!(level(&device).is_none());
         device.connected = true;

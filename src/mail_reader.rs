@@ -83,6 +83,8 @@ impl App {
         let folder=if self.mail.manage.reader_trash{crate::mail_manage::Folder::Trash}else{crate::mail_manage::Folder::Inbox};
         let ready=self.mail_reader_ready(&raw,folder);
         let seen=self.mail_seen(&raw,folder)==Some(true);
+        let webmail=self.mail.accounts.iter().find(|a|a.enabled && a.email.eq_ignore_ascii_case(&raw.account))
+            .and_then(crate::mail::Account::webmail_home);
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("daozai-mail-reader"),
             egui::ViewportBuilder::default().with_title(crate::tr!("邮件全文 · 岛仔", "Email · Daozai")).with_inner_size([700.0,620.0]).with_min_inner_size([500.0,380.0]),|ctx,_|{
             if focus{ctx.send_viewport_cmd(egui::ViewportCommand::Focus);}
@@ -97,12 +99,18 @@ impl App {
                         ui.label(egui::RichText::new(text).color(Color32::from_gray(220)));ui.end_row();
                     }
                 });
-                ui.horizontal(|ui|{
+                ui.horizontal_wrapped(|ui|{
                     if folder==crate::mail_manage::Folder::Trash{
                         if ui.add_enabled(ready,egui::Button::new(crate::tr!("恢复到收件箱", "Restore to inbox"))).clicked(){action=Some(crate::mail_manage::Action::Move{uid:raw.uid});}
                     }else{
                         if ui.add_enabled(ready,egui::Button::new(if seen{crate::tr!("标为未读", "Mark unread")}else{crate::tr!("标为已读", "Mark read")})).clicked(){action=Some(crate::mail_manage::Action::Read{uid:raw.uid,seen:!seen});}
                         if ui.add_enabled(ready,egui::Button::new(crate::tr!("移到回收站", "Move to trash"))).clicked(){action=Some(crate::mail_manage::Action::Move{uid:raw.uid});}
+                    }
+                    if let Some(url)=webmail{
+                        if ui.button(crate::tr!("打开网页邮箱","Open webmail"))
+                            .on_hover_text(crate::tr!("在浏览器中打开邮箱首页，可查看带图片的邮件","Open your inbox in the browser to view emails with images")).clicked(){
+                            link=Some(url.to_owned());
+                        }
                     }
                     if !self.mail.manage.message.is_empty(){ui.label(egui::RichText::new(&self.mail.manage.message).size(11.0).color(Color32::from_gray(160)));}
                 });

@@ -10,7 +10,7 @@
 //! - `Exit` 先摘图标再 `ExitProcess`；`TaskbarCreated` 广播时重建图标。
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -37,6 +37,7 @@ use crate::model::AutostartState;
 
 /// 原版的托盘回调消息。
 pub const WM_TRAY: u32 = WM_APP + 9;
+const WM_TRAY_NOTIFY: u32 = WM_APP + 10;
 /// 仅构建并导出当前菜单状态，不弹出菜单（自动化取证用）。
 pub const WM_TRAY_DUMP: u32 = WM_APP + 2;
 /// 在屏幕坐标 (wparam, lparam) 弹出菜单（隐藏桌面取证用）。
@@ -50,6 +51,7 @@ const CMD_ABOUT: u32 = 4;
 const CMD_MINIMAL: u32 = 5;
 const CMD_SETTINGS:u32=6;
 const TIMER_MENU: usize = 12;
+const TIMER_ICON: usize = 13;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("Daozai");
@@ -77,9 +79,67 @@ struct Ctx {
     before_exit: Box<dyn Fn() + Send>,
     added: AtomicBool,
     adds: AtomicU32,
+    retries: std::cell::Cell<usize>,
+    notices: Receiver<TrayNotice>,
+    resend: std::cell::Cell<Option<TrayNotice>>,
+}
+
+struct TrayNotice {
+    title: String,
+    body: String,
+    sound: bool,
+    queued: std::time::Instant,
+}
+
+impl TrayNotice {
+    fn show(&self, hwnd: HWND) -> bool {
+        let mut nid=NOTIFYICONDATAW {cbSize:std::mem::size_of::<NOTIFYICONDATAW>() as u32,hWnd:hwnd,uID:TRAY_UID,uFlags:NIF_INFO,dwInfoFlags:NIIF_INFO,..Default::default()};
+        fill_tip(&mut nid.szInfoTitle,&self.title);
+        fill_tip(&mut nid.szInfo,&self.body);
+        if !self.sound {nid.dwInfoFlags.0|=0x10;} // NIIF_NOSOUND
+        unsafe { Shell_NotifyIconW(NIM_MODIFY,&nid).as_bool() }
+    }
+}
+
+// 登记恢复后只重发一次失败的提醒，不补发休眠前或长时间阻塞时积压的内容。
+fn flush_notices(notices: &Receiver<TrayNotice>, retry: Option<TrayNotice>, mut send: impl FnMut(&TrayNotice) -> bool) -> Option<TrayNotice> {
+    let fresh = |n: &TrayNotice| n.queued.elapsed() < Duration::from_secs(10);
+    if let Some(n) = retry.filter(fresh) { send(&n); }
+    while let Ok(n) = notices.try_recv() {
+        if fresh(&n) && !send(&n) { return Some(n); }
+    }
+    None
+}
+
+fn icon_retry_delay(retries: &mut usize, added: bool) -> Option<u32> {
+    if added {
+        *retries = 0;
+        return None;
+    }
+    let delay = *[250, 500, 1000, 2000, 2000].get(*retries)?;
+    *retries += 1;
+    Some(delay)
 }
 
 impl Ctx {
+    fn register_icon(&self, hwnd: HWND) {
+        // 资源管理器重建时可能先广播、后就绪。只在登记失败时短暂重试。
+        unsafe { let _ = KillTimer(hwnd, TIMER_ICON); }
+        let added = add_icon(hwnd, self.hicon);
+        self.added.store(added, Ordering::Relaxed);
+        self.adds.fetch_add(1, Ordering::Relaxed);
+        let mut retries = self.retries.get();
+        let delay = icon_retry_delay(&mut retries, added);
+        if added {
+            unsafe { let _ = PostMessageW(hwnd, WM_TRAY_NOTIFY, WPARAM(0), LPARAM(0)); }
+        } else if !delay.is_some_and(|ms| unsafe { SetTimer(hwnd, TIMER_ICON, ms, None) != 0 }) {
+            self.resend.take();
+            while self.notices.try_recv().is_ok() {}
+            retries = 0;
+        }
+        self.retries.set(retries);
+    }
+
     fn state(&self) -> State {
         *self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -354,13 +414,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return LRESULT(0);
     }
     if ctx.taskbar_msg != 0 && msg == ctx.taskbar_msg {
-        let added = add_icon(hwnd, ctx.hicon);
-        ctx.added.store(added, Ordering::Relaxed);
-        ctx.adds.fetch_add(1, Ordering::Relaxed);
+        ctx.retries.set(0);
+        ctx.register_icon(hwnd);
         return LRESULT(0);
     }
     match msg {
+        WM_TRAY_NOTIFY => {
+            if ctx.added.load(Ordering::Relaxed) {
+                if let Some(failed) = flush_notices(&ctx.notices, ctx.resend.take(), |n| n.show(hwnd)) {
+                    ctx.resend.set(Some(failed));
+                    ctx.register_icon(hwnd);
+                }
+            } else if ctx.retries.get() == 0 {
+                ctx.register_icon(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_ICON => {
+            if ctx.retries.get() != 0 { ctx.register_icon(hwnd); }
+            LRESULT(0)
+        }
         WM_CLOSE => {
+            let _ = KillTimer(hwnd, TIMER_ICON);
             remove_icon(hwnd);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
@@ -376,6 +451,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 pub struct Tray {
     hwnd: HWND,
     events: Receiver<Event>,
+    notices: SyncSender<TrayNotice>,
     state: Arc<Mutex<State>>,
     _thread: JoinHandle<()>,
 }
@@ -393,6 +469,7 @@ impl Tray {
     pub(crate) fn start_with_exit(state: State,before_exit:impl Fn()+Send+'static) -> Option<Self> {
         let shared = Arc::new(Mutex::new(state));
         let (event_tx, event_rx) = channel();
+        let (notice_tx, notice_rx) = sync_channel(8);
         let (ready_tx, ready_rx) = channel();
         let thread_state = shared.clone();
         let thread = std::thread::Builder::new()
@@ -449,13 +526,18 @@ impl Tray {
                     hicon,
                     added: AtomicBool::new(false),
                     adds: AtomicU32::new(0),
+                    retries: std::cell::Cell::new(0),
+                    notices: notice_rx,
+                    resend: std::cell::Cell::new(None),
                 });
                 let ctx_ptr = Box::into_raw(ctx);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
-                let added = add_icon(hwnd, hicon);
-                (*ctx_ptr).added.store(added, Ordering::Relaxed);
-                (*ctx_ptr).adds.store(1, Ordering::Relaxed);
-                let _ = ready_tx.send(Ok((hwnd.0 as isize, added)));
+                // 先交回窗口句柄，避免等待 Explorer 响应时启动方超时丢掉托盘线程。
+                if ready_tx.send(Ok(hwnd.0 as isize)).is_ok() {
+                    (*ctx_ptr).register_icon(hwnd);
+                } else {
+                    let _ = DestroyWindow(hwnd);
+                }
 
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -470,7 +552,7 @@ impl Tray {
             Ok(t) => t,
             Err(_) => return None,
         };
-        let (hwnd, _added) = match ready_rx.recv_timeout(Duration::from_secs(3)) {
+        let hwnd = match ready_rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 eprintln!("tray: {e}");
@@ -481,7 +563,7 @@ impl Tray {
                 return None;
             }
         };
-        Some(Self { hwnd: HWND(hwnd as *mut _), events: event_rx, state: shared, _thread: thread })
+        Some(Self { hwnd: HWND(hwnd as *mut _), events: event_rx, notices: notice_tx, state: shared, _thread: thread })
     }
 
     #[allow(dead_code)]
@@ -490,11 +572,10 @@ impl Tray {
     }
 
     pub fn notify(&self,title:&str,body:&str,sound:bool) {
-        let mut nid=NOTIFYICONDATAW {cbSize:std::mem::size_of::<NOTIFYICONDATAW>() as u32,hWnd:self.hwnd,uID:TRAY_UID,uFlags:NIF_INFO,dwInfoFlags:NIIF_INFO,..Default::default()};
-        fill_tip(&mut nid.szInfoTitle,title);fill_tip(&mut nid.szInfo,body);
-        // NIIF_NOSOUND，默认安静提醒。
-        if !sound {nid.dwInfoFlags.0|=0x10;}
-        unsafe{let _=Shell_NotifyIconW(NIM_MODIFY,&nid);}
+        let notice = TrayNotice { title:title.into(), body:body.into(), sound, queued:std::time::Instant::now() };
+        if self.notices.try_send(notice).is_ok() {
+            unsafe { let _ = PostMessageW(self.hwnd, WM_TRAY_NOTIFY, WPARAM(0), LPARAM(0)); }
+        }
     }
     pub fn sync(&self, state: State) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -646,6 +727,31 @@ fn set_autostart_for(user: HKEY, on: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_notices_preserve_order_retry_once_and_skip_stale_items() {
+        let (tx, rx) = sync_channel(3);
+        for (title, age) in [("过期", 12), ("喝水", 0), ("久坐", 0)] {
+            tx.send(TrayNotice { title:title.into(), body:String::new(), sound:false,
+                queued:std::time::Instant::now() - Duration::from_secs(age) }).unwrap();
+        }
+        let mut sent = Vec::new();
+        let mut send = |n: &TrayNotice| { sent.push(n.title.clone()); n.title != "喝水" };
+        let retry = flush_notices(&rx, None, &mut send);
+        assert!(retry.is_some());
+        assert!(flush_notices(&rx, retry, &mut send).is_none());
+        assert_eq!(sent, ["喝水", "喝水", "久坐"]);
+    }
+
+    #[test]
+    fn failed_tray_registration_retries_only_until_success_or_limit() {
+        let mut retries = 0;
+        let delays: Vec<_> = (0..7).map(|_| icon_retry_delay(&mut retries, false)).collect();
+        assert_eq!(delays, [Some(250), Some(500), Some(1000), Some(2000), Some(2000), None, None]);
+        assert_eq!(icon_retry_delay(&mut retries, true), None);
+        assert_eq!(retries, 0);
+        assert_eq!(icon_retry_delay(&mut retries, false), Some(250));
+    }
 
     #[test]
     fn autostart_registry_tracks_windows_and_replaces_missing_target() {

@@ -1819,8 +1819,8 @@ mod tests {
 
     #[test]
     fn quality_different_meetings_without_uid_are_not_merged() {
-        let a=crate::mail::Meeting{ all_day:false,title:"设计评审".into(),start:100,end:None,at:String::new(),uid:String::new()};
-        let b=crate::mail::Meeting{ all_day:false,title:"客户会议".into(),..a.clone()};
+        let a=crate::mail::Meeting{join:None, all_day:false,title:"设计评审".into(),start:100,end:None,at:String::new(),uid:String::new()};
+        let b=crate::mail::Meeting{join:None, all_day:false,title:"客户会议".into(),..a.clone()};
         assert_ne!(dedupe_key(&a),dedupe_key(&b));
     }
     #[test]
@@ -2168,10 +2168,10 @@ mod tests {
 
     #[test]
     fn dedupe_key_uses_uid_and_start() {
-        let a = crate::mail::Meeting { all_day:false, end:None, title: "周会".into(), start: 100, at: "01-01 09:00".into(), uid: "evt-1".into() };
-        let b = crate::mail::Meeting { all_day:false, end:None, title: "周会（日历）".into(), start: 100, at: "01-01 09:00".into(), uid: "evt-1".into() };
+        let a = crate::mail::Meeting {join:None, all_day:false, end:None, title: "周会".into(), start: 100, at: "01-01 09:00".into(), uid: "evt-1".into() };
+        let b = crate::mail::Meeting {join:None, all_day:false, end:None, title: "周会（日历）".into(), start: 100, at: "01-01 09:00".into(), uid: "evt-1".into() };
         assert_eq!(dedupe_key(&a), dedupe_key(&b));
-        let c = crate::mail::Meeting { all_day:false, end:None, title: "无 UID".into(), start: 100, at: "".into(), uid: String::new() };
+        let c = crate::mail::Meeting {join:None, all_day:false, end:None, title: "无 UID".into(), start: 100, at: "".into(), uid: String::new() };
         assert_eq!(dedupe_key(&c), "t100|无 UID");
     }
 

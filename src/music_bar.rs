@@ -298,9 +298,7 @@ pub fn draw_quick_controls(
                     tip: &str,
                     #[cfg(all(windows, feature = "sdk-material"))] role: ControlRole|
      -> (egui::Response, Card<'_>) {
-        let response = c
-            .hit(x - 9.0, cy - 11.0, 18.0, 22.0, id)
-            .on_hover_text(tip)
+        let response = crate::quota_ui::bar_tooltip(c.hit(x - 9.0, cy - 11.0, 18.0, 22.0, id), tip.into())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let (hover, pressed) = c.hover_t(&response);
         #[cfg(all(windows, feature = "sdk-material"))]

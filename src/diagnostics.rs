@@ -21,14 +21,30 @@ fn message(directory: &Path, title: &str, details: &str) -> String {
     }
 }
 
+#[cfg(any(windows, test))]
+fn wait_for_dialog(timeout: std::time::Duration, show: impl FnOnce() + Send + 'static) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("daozai-error-dialog".into()).spawn(move || {
+        show();
+        let _ = tx.send(());
+    }).is_ok() && rx.recv_timeout(timeout).is_ok()
+}
+
 pub fn report(title: &str, details: &str) {
     let text = message(&daozai::model::config_dir().join("diagnostics"), title, details);
     #[cfg(windows)]
     {
         use windows::core::{w, PCWSTR};
-        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST};
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-        unsafe { MessageBoxW(None, PCWSTR(wide.as_ptr()), w!("岛仔"), MB_OK | MB_ICONERROR); }
+        if std::thread::panicking() && std::thread::current().name() == Some("main") {
+            // 渲染异常时主线程可能无法再处理窗口消息。日志已落盘，弹窗不可见也要允许进程结束。
+            wait_for_dialog(std::time::Duration::from_secs(30), move || unsafe {
+                MessageBoxW(None, PCWSTR(wide.as_ptr()), w!("岛仔"), MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+            });
+        } else {
+            unsafe { MessageBoxW(None, PCWSTR(wide.as_ptr()), w!("岛仔"), MB_OK | MB_ICONERROR); }
+        }
     }
     #[cfg(not(windows))]
     eprintln!("{text}");
@@ -78,6 +94,10 @@ pub fn spawn_replacement_with_args(args: &[&str]) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut command = std::process::Command::new(exe);
     command.arg("--restart-after").arg(std::process::id().to_string()).args(args).env_remove("DAOZAI_TEST_CRASH");
+    #[cfg(all(windows,feature="sdk-js"))]
+    if daozai::model::plugin_trial() && !args.contains(&"--leave-plugin-trial") && !args.contains(&"--plugin-trial") {
+        command.arg("--plugin-trial");
+    }
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) { command.current_dir(dir); }
     command.spawn().is_ok()
 }
@@ -270,6 +290,25 @@ mod tests {
 
     fn directory(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("daozai-diagnostics-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn fatal_dialog_runs_off_the_crashing_thread_and_waits_for_confirmation() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let caller = std::thread::current().id();
+        assert!(wait_for_dialog(std::time::Duration::from_secs(3), move || {
+            let _ = tx.send(std::thread::current().id());
+        }));
+        assert_ne!(rx.try_recv().unwrap(), caller);
+    }
+
+    #[test]
+    fn unresponsive_fatal_dialog_cannot_prevent_exit() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        assert!(!wait_for_dialog(std::time::Duration::from_millis(30), move || {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(3));
+        }));
+        drop(tx);
     }
 
     #[test]

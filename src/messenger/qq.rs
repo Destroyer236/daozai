@@ -5,17 +5,64 @@ use windows::{core::{w,PCWSTR},Win32::{Foundation::{HWND,LPARAM,WPARAM},System::
 use std::path::PathBuf;
 
 pub(crate) const ADAPTER:NativeAdapter=NativeAdapter{paths,main_frame,accounts:Some(accounts),ready,strict_window:true,
-    open:|target,paths,allow_tray|open(target.unread,paths,allow_tray).map(|_|target),taskbar:None};
-fn main_frame(class:&str,style:u32,extended:u32)->bool{matches!(class,"Chrome_WidgetWin_1"|"TXGuiFoundation") && frame_style(class,style,extended)}
-fn open(unread:Unread,paths:&[String],_:bool)->Result<(),OpenError>{unsafe{
+    open:|target,paths,allow_tray|open(target.unread,paths,allow_tray).map(|_|target),taskbar:Some(|ctx|Ok(Box::new(crate::wechat::Listener::for_client(Messenger::Qq,ctx)?)))};
+
+// 闪动只辅助归属，不单独生成通知。仅短时保留进程号与系统时间。
+static FLASHES:std::sync::Mutex<Vec<(i64,u32)>>=std::sync::Mutex::new(Vec::new());
+pub(super) fn flash(pid:u32){
+    let Ok(now)=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else{return;};
+    let at=(now.as_nanos()/100) as i64+116444736000000000;
+    if let Ok(mut items)=FLASHES.lock(){
+        items.retain(|(time,other)|*other!=pid && time.abs_diff(at)<30_000_000);
+        items.push((at,pid));
+    }
+}
+pub(super) fn flashes(choices:&[Target])->Vec<(i64,Target)>{
+    let Ok(items)=FLASHES.lock() else{return vec![];};
+    items.iter().filter_map(|&(at,pid)|{
+        let target=choices.iter().find(|t|t.unread.pid==pid && t.started<=at as u64)?;
+        Some((at,*target))
+    }).collect()
+}
+// 无法从系统通知确认归属时只列出当时在场的客户端，必须明确点选，退出后不自动改绑。
+pub(super) fn choose(owner:HWND,choices:&[Target])->Result<Option<Target>,OpenError>{unsafe{
+    use windows::Win32::Foundation::POINT;
+    let live=accounts(&client_paths(Messenger::Qq)).ok_or(OpenError::Unavailable)?;
+    let mut pos=POINT::default();
+    GetCursorPos(&mut pos).map_err(|_|OpenError::Unavailable)?;
+    let menu=CreatePopupMenu().map_err(|_|OpenError::Unavailable)?;
+    let mut available=false;
+    for (offset,target) in choices.iter().enumerate(){
+        if !live.contains(target){continue;}
+        let index=offset+1;
+        let pid=target.unread.pid;
+        let label=crate::tr!("QQ 账号 {index}  ·  进程 {pid}","QQ account {index}  ·  PID {pid}";);
+        let text=windows::core::HSTRING::from(label);
+        available|=AppendMenuW(menu,MF_STRING,index,PCWSTR(text.as_ptr())).is_ok();
+    }
+    if !available{let _=DestroyMenu(menu);return Err(OpenError::Exited);}
+    let _=SetForegroundWindow(owner);
+    let selected=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pos.x,pos.y,0,owner,None).0;
+    let _=DestroyMenu(menu);
+    Ok(selected.checked_sub(1).and_then(|index|choices.get(index as usize)).copied())
+}}
+
+pub(super) fn main_class(class:&str)->bool{matches!(class,"Chrome_WidgetWin_1"|"TXGuiFoundation")}
+fn main_frame(class:&str,style:u32,extended:u32)->bool{main_class(class) && frame_style(class,style,extended)}
+fn open(unread:Unread,paths:&[String],allow_tray:bool)->Result<(),OpenError>{unsafe{
     let window=HWND(unread.window as *mut _);
     if unread.window==0 || !IsWindow(window).as_bool() || window_pid(window)!=unread.pid{wake_step("提醒窗口已不属于该账号");return Err(OpenError::Unavailable);}
     let target=if usable_main_frame(window,unread.source) && matches(window,paths){Some(window)}else{visible_main_window_of(unread.pid,unread.source,paths)};
-    if let Some(target)=target{
+    if let Some(target)=target.or_else(||hidden_chat_host(unread,paths,allow_tray)){
         wake_step(format!("切前台 {}",describe_window(target)));
-        if IsIconic(target).as_bool(){let _=ShowWindowAsync(target,SW_RESTORE);}
-        if SetForegroundWindow(target).as_bool(){wake_step("系统已接受");return Ok(());}
-        wake_step("系统拒绝切前台");
+        if class_name(target)=="FocusWindow.Host"{
+            if activate_embedded_host(target,unread,paths,allow_tray){wake_step("目标账号的主窗口已到前台");return Ok(());}
+            wake_step("未确认宿主显示目标 QQ 账号");
+        }else{
+            if IsIconic(target).as_bool(){let _=ShowWindowAsync(target,SW_RESTORE);}
+            if SetForegroundWindow(target).as_bool(){wake_step("系统已接受");return Ok(());}
+            wake_step("系统拒绝切前台");
+        }
     }else{wake_step("没有可见的 QQ 主窗口");}
     if class_name(window)=="Electron_NotifyIconHostWindow" && matches(window,paths){
         let icons=host_icons(&[(unread.pid,window)],unread.pid);
@@ -60,27 +107,31 @@ fn paths()->Vec<String>{
 
 fn ready(target:Target)->bool{ready_with_paths(target,&client_paths(Messenger::Qq))}
 fn ready_with_paths(target:Target,paths:&[String])->bool{
-    accounts(paths).is_some_and(|accounts|{
-        let mine=accounts.iter().filter(|account|account.unread.pid==target.unread.pid).collect::<Vec<_>>();
-        matches!(mine.as_slice(),[one] if **one==target)
-    })
+    accounts(paths).is_some_and(|accounts|ready_in(target,&accounts))
+}
+pub(super) fn ready_in(target:Target,accounts:&[Target])->bool{
+    let mut mine=accounts.iter().filter(|account|account.unread.pid==target.unread.pid);
+    mine.next()==Some(&target) && mine.next().is_none()
 }
 
-pub(crate) fn accounts(paths:&[String])->Option<Vec<Target>>{unsafe{
+pub(crate) fn accounts(paths:&[String])->Option<Vec<Target>>{
+    accounts_with_parents(paths).map(|(accounts,_)|accounts)
+}
+pub(super) fn accounts_with_parents(paths:&[String])->Option<(Vec<Target>,std::collections::HashMap<u32,u32>)>{unsafe{
     use windows::Win32::Foundation::BOOL;
     struct Search<'a>{paths:&'a [String],hosts:Vec<HWND>,mains:Vec<HWND>}
     unsafe extern "system" fn visit(hwnd:HWND,data:LPARAM)->BOOL{
         let search=&mut *(data.0 as *mut Search);
         let class=class_name(hwnd);
         let tray=class=="Electron_NotifyIconHostWindow";
-        let main=client_main_frame(Messenger::Qq,&class,GetWindowLongW(hwnd,GWL_STYLE)as u32,GetWindowLongW(hwnd,GWL_EXSTYLE)as u32)
+        let main=main_class(&class) && frame_style(&class,GetWindowLongW(hwnd,GWL_STYLE)as u32,GetWindowLongW(hwnd,GWL_EXSTYLE)as u32)
             && GetWindow(hwnd,GW_OWNER).is_err();
         if (tray || main) && matches(hwnd,search.paths){if tray{search.hosts.push(hwnd);}else{search.mains.push(hwnd);}}
         true.into()
     }
     let mut search=Search{paths,hosts:Vec::new(),mains:Vec::new()};
     EnumWindows(Some(visit),LPARAM((&mut search as *mut Search)as isize)).ok()?;
-    if search.hosts.is_empty() && search.mains.is_empty(){return Some(Vec::new());}
+    if search.hosts.is_empty() && search.mains.is_empty(){return Some((Vec::new(),Default::default()));}
     for &host in &search.hosts{if host_icons(&[(window_pid(host),host)],window_pid(host)).len()!=1{return None;}}
     let owners:Vec<_>=search.hosts.iter().map(|&hwnd|window_pid(hwnd)).collect();
     let parents=parent_processes();let mut windows=search.hosts;let mut main_pids=std::collections::HashSet::new();
@@ -94,11 +145,12 @@ pub(crate) fn accounts(paths:&[String])->Option<Vec<Target>>{unsafe{
             if !windows.iter().any(|&hwnd|window_pid(hwnd)==pid){windows.push(main);}
         }
     }
-    windows.into_iter().map(|hwnd|{
+    let accounts=windows.into_iter().map(|hwnd|{
         let pid=window_pid(hwnd);
         let process=windows::core::Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid).ok()?);
         Some(Target{unread:Unread{source:Messenger::Qq,pid,window:hwnd.0 as isize},started:process_started(*process)?})
-    }).collect()
+    }).collect::<Option<_>>()?;
+    Some((accounts,parents))
 }}
 
 #[cfg(test)]

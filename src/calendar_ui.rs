@@ -10,10 +10,15 @@ const AGENDA_ROWS: usize = 7;
 const AGENDA_TOP: f32 = 53.0;
 const AGENDA_ROW_H: f32 = 22.0;
 const DAY_ROWS: usize = 4;
+const ROW_H: f32 = 18.8;
 fn short_weekday(day: NaiveDate) -> &'static str {
     let labels = if crate::locale::is_english() {["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]} else {["周一","周二","周三","周四","周五","周六","周日"]};
     labels[day.weekday().num_days_from_monday() as usize]
 }
+
+/// 入会按钮的强调色，白字对比度高于 4.5:1。
+pub(crate) const JOIN_BLUE:Color32=Color32::from_rgb(10,96,214);
+pub(crate) const JOIN_BLUE_HOVER:Color32=Color32::from_rgb(28,112,230);
 
 pub(crate) struct State {
     pub month: NaiveDate,
@@ -82,7 +87,7 @@ pub(crate) fn marker_colors(sources:&[Source<'_>])->Vec<Color32> {
     colors
 }
 
-pub(crate) struct Entry<'a> {pub event:&'a mail::Meeting,pub sources:Vec<Source<'a>>}
+pub(crate) struct Entry<'a> {pub event:&'a mail::Meeting,pub sources:Vec<Source<'a>>,pub join:Option<&'a str>}
 fn merge_entries<'a>(items: impl IntoIterator<Item=(&'a mail::Meeting, Source<'a>)>) -> Vec<Entry<'a>> {
     let mut events:Vec<Entry<'_>>=vec![];
     let mut seen=HashMap::<String,usize>::new();
@@ -91,7 +96,9 @@ fn merge_entries<'a>(items: impl IntoIterator<Item=(&'a mail::Meeting, Source<'a
         if let Some(&index)=seen.get(&key) {
             let entry=&mut events[index];
             if !entry.sources.contains(&source){entry.sources.push(source);}
-        }else{seen.insert(key,events.len());events.push(Entry{event,sources:vec![source]});}
+            // 同一场会议可能只有一个来源带入会链接。
+            entry.join=entry.join.or(event.join.as_deref());
+        }else{seen.insert(key,events.len());events.push(Entry{event,sources:vec![source],join:event.join.as_deref()});}
     }
     events.sort_by(|a,b|(!a.event.all_day,a.event.start,&a.event.title,&a.event.uid).cmp(&(!b.event.all_day,b.event.start,&b.event.title,&b.event.uid)));
     events
@@ -117,7 +124,7 @@ fn draw_calendar_annotation(c:&Card,lunar:&crate::lunar_calendar::LunarDate) {
     }
 }
 
-fn calendar_today(env: &Env) -> NaiveDate {
+pub(crate) fn calendar_today(env: &Env) -> NaiveDate {
     NaiveDate::parse_from_str(&env.today,"%Y-%m-%d").unwrap_or_else(|_|chrono::Local::now().date_naive())
 }
 
@@ -127,7 +134,7 @@ fn event_time(event: &mail::Meeting, day: NaiveDate) -> String {
     else {chrono::DateTime::from_timestamp(event.start,0).unwrap().with_timezone(&chrono::Local).format("%H:%M").to_string()}
 }
 
-fn calendar_now(env:&Env)->i64{
+pub(crate) fn calendar_now(env:&Env)->i64{
     chrono::NaiveDateTime::parse_from_str(&format!("{} {}",env.today,env.clock),"%Y-%m-%d %H:%M:%S").ok()
             .and_then(|at|at.and_local_timezone(chrono::Local).earliest()).map(|at|at.timestamp()).unwrap_or_else(||chrono::Local::now().timestamp())
 }
@@ -177,9 +184,9 @@ mod tests {
     use super::*;
     #[test]
     fn featured_calendar_excludes_ended_and_all_day_events() {
-        let make=|uid:&str,start,end,all_day|mail::Meeting{uid:uid.into(),title:uid.into(),start,end:Some(end),all_day,at:String::new()};
+        let make=|uid:&str,start,end,all_day|mail::Meeting{join:None,uid:uid.into(),title:uid.into(),start,end:Some(end),all_day,at:String::new()};
         let events=[make("全天",0,86400,true),make("已结束",10,20,false),make("下一场",200,300,false),make("进行中",80,150,false)];
-        let entries:Vec<_>=events.iter().map(|event|Entry{event,sources:vec![Source::Local]}).collect();
+        let entries:Vec<_>=events.iter().map(|event|Entry{event,sources:vec![Source::Local],join:None}).collect();
         assert_eq!(featured_index(&entries,None,100),Some(3));
         assert_eq!(featured_index(&entries,None,160),Some(2));
         assert_eq!(featured_index(&entries,Some(entry_key(&events[0]).as_str()),160),Some(2));
@@ -232,13 +239,13 @@ mod tests {
 }
 
 impl App {
-    pub(crate) fn calendar_scroll(&mut self,cursor:egui::Pos2,env:&Env)->Option<(&mut usize,usize)>{
+    pub(crate) fn calendar_scroll(&mut self,cursor:egui::Pos2,env:&Env,extra:usize)->Option<(&mut usize,usize)>{
         let left=if self.calendar.agenda {34.0}else{163.0};
-        if !egui::Rect::from_min_max(egui::pos2(left,52.0),egui::pos2(378.0,208.0)).contains(cursor) {
+        if !egui::Rect::from_min_max(egui::pos2(left,52.0),egui::pos2(378.0,208.0+extra as f32*ROW_H)).contains(cursor) {
             return None;
         }
         if self.calendar.agenda {
-            let max=self.agenda_entries(calendar_today(env)).len().saturating_sub(AGENDA_ROWS);
+            let max=self.agenda_entries(calendar_today(env)).len().saturating_sub(AGENDA_ROWS+extra);
             return Some((&mut self.calendar.agenda_first,max));
         }
         let now=calendar_now(env);
@@ -246,7 +253,7 @@ impl App {
             .filter(|entry|self.calendar.view.show_ended || !has_ended(entry.event,now)).collect();
         let featured=featured_index(&events,self.calendar.view.focus.as_deref(),now).is_some();
         let upcoming=self.calendar_upcoming_entries(self.calendar.view.day,calendar_today(env),now);
-        let max=(events.len()+upcoming.len()).saturating_sub(usize::from(featured)+DAY_ROWS);
+        let max=(events.len()+upcoming.len()).saturating_sub(usize::from(featured)+DAY_ROWS+extra);
         Some((&mut self.calendar.view.first,max))
     }
 
@@ -264,13 +271,18 @@ impl App {
         if !self.module_on(CALENDAR_PAGE) {self.show_page(CALENDAR_PAGE);return;}
         if let Some(meeting)=meeting {
             self.calendar.agenda=false;
-            if let Some(day)=event_day(&meeting){self.select_calendar_day(day);}
-            self.calendar.view.show_ended=has_ended(&meeting,chrono::Local::now().timestamp());
-            self.calendar.view.focus=Some(entry_key(&meeting));
-            self.calendar.view.scroll_to_focus=true;
+            self.open_calendar_at(&meeting);
         }
         self.show_page(CALENDAR_PAGE);
         self.request_calendar_month(false);
+    }
+
+    /// 日历转到这条日程的当天并选中它。
+    pub(crate) fn open_calendar_at(&mut self, meeting:&mail::Meeting) {
+        if let Some(day)=event_day(meeting){self.select_calendar_day(day);}
+        self.calendar.view.show_ended=has_ended(meeting,chrono::Local::now().timestamp());
+        self.calendar.view.focus=Some(entry_key(meeting));
+        self.calendar.view.scroll_to_focus=true;
     }
 
     pub(crate) fn select_calendar_day(&mut self, day:NaiveDate) {
@@ -377,7 +389,9 @@ impl App {
         if !self.calendar_configs().is_empty() && !self.calendar.view.loading && c.hit(326.0,33.0,52.0,15.0,"calendar-sync").on_hover_text(sync_hint).clicked(){self.request_calendar_month(true);}
     }
 
-    pub(crate) fn page_calendar(&mut self,c:&Card,header:&Card,env:&Env) {
+    pub(crate) fn page_calendar(&mut self,c:&Card,header:&Card,env:&Env,extra:usize) {
+        let day_rows=DAY_ROWS+extra;
+        let floor=208.0+extra as f32*ROW_H;
         let accent=Color32::from_rgb(82,162,255);
         let muted=Color32::from_rgb(142,142,150);
         let today=calendar_today(env);
@@ -415,11 +429,11 @@ impl App {
         self.draw_calendar_sync(c,muted);
         if self.calendar.agenda {
             if c.live && self.calendar.view.month<current_month {self.show_calendar_agenda(current_month);}
-            self.draw_calendar_agenda(c,today,now,accent,muted);
+            self.draw_calendar_agenda(c,today,now,accent,muted,AGENDA_ROWS+extra);
             return;
         }
 
-        c.seg((155.0,36.0),(155.0,208.0),0.6,Color32::from_gray(38));
+        c.seg((155.0,36.0),(155.0,floor),0.6,Color32::from_gray(38));
         let day=self.calendar.view.day;
         let weekday=if crate::locale::is_english() { short_weekday(day) } else {
             ["星期一","星期二","星期三","星期四","星期五","星期六","星期日"][day.weekday().num_days_from_monday() as usize]
@@ -490,7 +504,7 @@ impl App {
         let featured_index=featured_index(&events,focus.as_deref(),now);
         let upcoming=self.calendar_upcoming_entries(day,today,now);
         let remaining_count=events.len()+upcoming.len()-usize::from(featured_index.is_some());
-        let max=remaining_count.saturating_sub(DAY_ROWS);
+        let max=remaining_count.saturating_sub(day_rows);
         if scroll_to_focus {
             first=events.iter().enumerate().filter(|(index,_)|Some(*index)!=featured_index)
                 .position(|(_,entry)|focus.as_deref()==Some(entry_key(entry.event).as_str())).unwrap_or(0);
@@ -516,13 +530,13 @@ impl App {
             c.centered_text(248.0,44.0,&crate::tr!("{sign} 已结束 {ended_count}", "{sign} Ended {ended_count}"; sign=if show_ended{"-"}else{"+"}),8.0,W::Regular,muted,H::Left);
             if c.hit(242.0,34.0,76.0,18.0,"calendar-toggle-ended").clicked(){toggle_ended=true;}
         }
-        let mut clicked=None;let mut ignored=None;let mut edit_local=None;
+        let mut clicked=None;let mut ignored=None;let mut edit_local=None;let mut join_link=None;
         let featured=featured_index.and_then(|i|events.get(i)).into_iter().map(|entry|(day,entry,true));
         let remaining=events.iter().enumerate().filter(|(index,_)|Some(*index)!=featured_index).map(|(_,entry)|(day,entry,false))
-            .chain(upcoming.iter().map(|(date,entry)|(*date,entry,false))).skip(first).take(DAY_ROWS);
+            .chain(upcoming.iter().map(|(date,entry)|(*date,entry,false))).skip(first).take(day_rows);
         for (i,(date,entry,featured)) in featured.chain(remaining).enumerate() {
             let event=entry.event;
-            let (y,height,cy,size,mut x,icon_size)=if featured{(52.0,68.0,93.0,14.0,168.0,16.0)}else{let y=130.0+(i-usize::from(featured_index.is_some())) as f32*18.8;(y,18.8,y+8.0,10.2,204.0,13.0)};
+            let (y,height,cy,size,mut x,icon_size)=if featured{(52.0,68.0,93.0,14.0,168.0,16.0)}else{let y=130.0+(i-usize::from(featured_index.is_some())) as f32*ROW_H;(y,ROW_H,y+8.0,10.2,204.0,13.0)};
             let key=entry_key(event);
             let selected=focus.as_deref()==Some(key.as_str());
             let hit=c.hit(164.0,y,214.0,height,("calendar-event",&key));
@@ -538,6 +552,16 @@ impl App {
                 if let Some(end)=event.end.and_then(|end|chrono::DateTime::from_timestamp(end,0)).map(|end|end.with_timezone(&chrono::Local)) {
                     let label=if event.all_day {crate::tr!("截至 {date}", "Through {date}"; date=(end-chrono::Duration::seconds(1)).format(crate::tr!("%m-%d", "%b %-d")))}else{crate::tr!("{date} 结束", "Ends {date}"; date=end.format(if end.date_naive()==day{"%H:%M"}else{crate::tr!("%m-%d %H:%M", "%b %-d %H:%M")}))};
                     c.centered_text(168.0,110.0,&label,8.4,W::Regular,muted,H::Left);
+                }
+                if let Some((link,service)) = entry.join.filter(|_|!ended).and_then(|link|Some((link,crate::meeting_link::service(link)?))) {
+                    // 开始前 15 分钟起用强调色，更早时保持安静。
+                    let soon=event.start-now<=15*60;
+                    let label=service.join_label();
+                    let width=c.text_w(&label,8.4,W::Semibold)+16.0;
+                    let (join,bc)=paint::capsule(c,376.0-width,102.0,width,16.0,"calendar-join",
+                        if soon{JOIN_BLUE}else{theme::BTN},if soon{JOIN_BLUE_HOVER}else{theme::BTN_HOVER});
+                    bc.centered_text(376.0-width/2.0,110.0,&label,8.4,W::Semibold,theme::WHITE,H::Center);
+                    if join.clicked(){join_link=Some(link.to_owned());}
                 }
                 c.seg((167.0,121.0),(376.0,121.0),0.6,Color32::from_gray(39));
             }else{
@@ -572,7 +596,7 @@ impl App {
             }
             if hit.on_hover_text(format!("{}\n{}\n{}",event.title,event.at,sources)).clicked(){clicked=Some((date,key));}
         }
-        if remaining_count>DAY_ROWS {c.text(376.0,208.0,&crate::tr!("列表 {start}–{end} / {remaining_count}", "List {start}–{end} / {remaining_count}"; start=first+1,end=(first+DAY_ROWS).min(remaining_count)),7.0,W::Regular,muted,H::Right);}
+        if remaining_count>day_rows {c.text(376.0,floor,&crate::tr!("列表 {start}–{end} / {remaining_count}", "List {start}–{end} / {remaining_count}"; start=first+1,end=(first+day_rows).min(remaining_count)),7.0,W::Regular,muted,H::Right);}
         self.calendar.view.first=first;
         if toggle_ended{self.calendar.view.show_ended=!show_ended;self.calendar.view.first=0;}
         if let Some((date,key))=clicked{
@@ -582,6 +606,7 @@ impl App {
             }
             self.calendar.view.focus=Some(key);
         }
+        if let Some(url)=join_link{self.pending.push(crate::app::Cmd::OpenUrl(url));}
         if let Some(uid)=edit_local{self.open_calendar_editor(Some(&uid));}
         if add_local{self.open_calendar_editor(None);}
         if let Some(event)=ignored{self.toggle_mail_event(&event);}
@@ -589,7 +614,7 @@ impl App {
         if connect {self.settings_tab=8;self.calendar.form.show_add_dialog();self.open_settings();}
     }
 
-    fn draw_calendar_agenda(&mut self,c:&Card,today:NaiveDate,now:i64,accent:Color32,muted:Color32) {
+    fn draw_calendar_agenda(&mut self,c:&Card,today:NaiveDate,now:i64,accent:Color32,muted:Color32,rows:usize) {
         let month=self.calendar.view.month;
         let one_month=chrono::Months::new(1);
         let previous=month.checked_sub_months(one_month).filter(|date|*date>=calendar::month_start(today));
@@ -608,7 +633,7 @@ impl App {
         c.seg((34.0,52.0),(378.0,52.0),0.6,Color32::from_gray(38));
 
         let entries=self.agenda_entries(today);
-        let max=entries.len().saturating_sub(AGENDA_ROWS);
+        let max=entries.len().saturating_sub(rows);
         let first=self.calendar.agenda_first.min(max);
         if entries.is_empty() {
             let message=if self.calendar.view.loading {crate::tr!("正在获取日程…", "Loading events…")}
@@ -619,7 +644,7 @@ impl App {
         }
         let mut previous_day=None;
         let mut selected=None;
-        for (index,(day,entry)) in entries.iter().skip(first).take(AGENDA_ROWS).enumerate() {
+        for (index,(day,entry)) in entries.iter().skip(first).take(rows).enumerate() {
             let event=entry.event;
             let y=AGENDA_TOP+index as f32*AGENDA_ROW_H;
             let cy=y+AGENDA_ROW_H/2.0;
@@ -647,8 +672,8 @@ impl App {
             }
         }
         if max>0 {
-            let height=AGENDA_ROWS as f32*AGENDA_ROW_H;
-            let thumb=(height*AGENDA_ROWS as f32/entries.len() as f32).max(16.0);
+            let height=rows as f32*AGENDA_ROW_H;
+            let thumb=(height*rows as f32/entries.len() as f32).max(16.0);
             let y=AGENDA_TOP+(height-thumb)*first as f32/max as f32;
             c.fill(376.0,y,2.0,thumb,1.0,theme::BTN_HOVER);
         }

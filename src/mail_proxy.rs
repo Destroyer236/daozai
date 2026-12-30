@@ -8,10 +8,61 @@ const PROXY_RESPONSE_LIMIT: usize = 8 * 1024;
 
 pub(super) fn connect(host: &str, port: u16, use_windows_proxy: bool) -> Result<TcpStream, String> {
     if !use_windows_proxy {
-        return connect_tcp((host, port)).map_err(|error| crate::tr!("无法连接 {host}：{error}", "Could not connect to {host}: {error}";));
+        return connect_tcp((host, port)).map_err(|error| connection_error(host, port, &error));
     }
-    let proxy = windows_proxy().ok_or(crate::tr!("未检测到可用的 Windows 手动 HTTP 代理，请检查系统代理设置", "No manual HTTP proxy was found. Check your Windows proxy settings."))?;
+    let proxy = windows_proxy().ok_or_else(|| missing_proxy(automatic_proxy()))?;
     connect_via_proxy(host, port, &proxy, PROXY_HANDSHAKE_TIMEOUT)
+}
+
+fn automatic_proxy() -> (bool,bool) {
+    use windows_sys::Win32::{Foundation::GlobalFree,Networking::WinHttp::*};
+    let mut config = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
+    unsafe {
+        if WinHttpGetIEProxyConfigForCurrentUser(&mut config)==0 {return (false,false);}
+        let flags=(!config.lpszAutoConfigUrl.is_null(),config.fAutoDetect!=0);
+        for ptr in [config.lpszAutoConfigUrl,config.lpszProxy,config.lpszProxyBypass]{
+            if !ptr.is_null(){GlobalFree(ptr.cast());}
+        }
+        flags
+    }
+}
+
+fn missing_proxy(flags:(bool,bool)) -> String {
+    match flags {
+        (true,_)=>crate::tr!("检测到 Windows 自动配置脚本（PAC），未找到手动 HTTP 代理。IMAP 暂不支持 PAC，请联系管理员确认连接方式。","Windows uses a PAC script. IMAP requires a manual HTTP proxy. Check with your administrator."),
+        (_,true)=>crate::tr!("Windows 已开启自动检测，未找到手动 HTTP 代理。请向管理员确认代理是否支持 IMAP。","Windows auto-detection is on. No manual HTTP proxy was found. Ask your administrator about IMAP."),
+        _=>crate::tr!("未检测到 Windows 手动 HTTP 代理，请检查系统代理设置或选择直连。","No manual HTTP proxy was found. Check Windows settings or use a direct connection."),
+    }.into()
+}
+
+fn connection_error(host:&str,port:u16,e:&io::Error)->String {
+    let hint=match (e.kind(),e.raw_os_error()) {
+        (io::ErrorKind::TimedOut,_)=>crate::tr!("连接超时，请检查网络或确认是否允许 IMAP","Connection timed out. Check the network and IMAP access"),
+        (io::ErrorKind::ConnectionRefused,_)=>crate::tr!("连接被拒绝，请核对主机、端口和网络策略","Connection refused. Check host, port and network policy"),
+        (_,Some(11001|11004))=>crate::tr!("无法解析服务器地址，请核对主机名和 DNS","Cannot resolve the server. Check the hostname and DNS"),
+        _=>crate::tr!("无法连接邮件服务器，请检查网络或代理","Cannot reach the mail server. Check the network or proxy"),
+    };
+    format!("{hint}（{host}:{port}） · {e}")
+}
+
+pub(super) fn tls_error(port:u16,detail:&str)->String {
+    let hint=if detail.contains("10054"){
+        crate::tr!("TLS 握手被中断（10054）。当前网络可能限制 IMAP，请向管理员确认端口 {port} 是否可用。","TLS connection reset (10054). Ask your administrator whether IMAP port {port} is allowed.";)
+    }else if detail.contains("10060"){
+        crate::tr!("TLS 握手超时，请检查网络和代理是否支持 IMAP。","TLS timed out. Check network and proxy access to IMAP.").to_string()
+    }else{
+        crate::tr!("TLS 握手失败，请检查主机名、系统时间及证书信任。","TLS handshake failed. Check hostname, clock and certificate trust.").to_string()
+    };
+    format!("{hint} · {detail}")
+}
+
+#[test]
+fn mail_network_hints_distinguish_pac_reset_and_certificate(){
+    assert!(missing_proxy((true,true)).contains("PAC"));
+    assert!(missing_proxy((false,true)).contains("自动检测"));
+    assert!(tls_error(1993,"os error 10054").contains("1993"));
+    assert!(!tls_error(993,"bad certificate").contains("限制"));
+    assert!(connection_error("host",993,&io::ErrorKind::TimedOut.into()).contains("超时"));
 }
 
 fn windows_proxy() -> Option<String> {

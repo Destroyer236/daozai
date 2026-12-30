@@ -20,12 +20,12 @@ const TODO_TITLE_X: f32 = 150.0;
 const TODO_TITLE_WIDTH: f32 = 179.0;
 
 pub(crate) struct ShelfReorder {
-    from: usize,
-    to: usize,
-    first: usize,
-    grab_x: f32,
-    edge: i8,
-    step_at: f64,
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    pub(crate) first: usize,
+    pub(crate) grab_x: f32,
+    pub(crate) edge: i8,
+    pub(crate) step_at: f64,
 }
 
 const SHELF_SLOT: f32 = 68.0;
@@ -141,6 +141,7 @@ impl App {
         if glassy {
             c.stroke(44.0,art_y,art_size,art_size,10.0,1.2,Color32::from_white_alpha(70));
         }
+        if song {self.music_cover_button(c,44.0,art_y,art_size,false,cmds);}
 
         let text_x=if with_lyrics {99.0}else{121.0};
         let text_width=if with_lyrics {123.0}else{220.0};
@@ -232,18 +233,18 @@ impl App {
         };
         let lyrics_button=song.then(||{
             let (response,card)=btn(74.0,26.0,"m-lyr",true,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Lyric);
-            card.text(74.0,y+5.0,crate::tr!("词", "Lyrics"),14.0,W::Semibold,if self.show_lyrics {theme::WHITE}else{theme::GRAY},H::Center);
+            card.centered_text(74.0,y,crate::tr!("词", "Lyrics"),if crate::locale::is_english(){9.0}else{11.5},W::Semibold,if self.show_lyrics {theme::WHITE}else{theme::GRAY},H::Center);
             response
         });
         let (previous,previous_card)=btn(162.0,30.0,"m-prev",true,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Prev);
-        paint::skip(&previous_card,162.0,y,-1.0,ic);
+        paint::skip(&previous_card.scaled(162.0,y,0.76),162.0,y,-1.0,ic);
         let (play,play_card)=btn(210.5,30.0,"m-play",true,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Play);
-        paint::play_pause(&play_card,211.0,y,if glassy {12.5}else{15.0},playing_t,ic);
+        paint::play_pause(&play_card,210.5,y,if glassy {10.8}else{12.2},playing_t,ic);
         let (next,next_card)=btn(258.0,30.0,"m-next",true,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Next);
-        paint::skip(&next_card,258.0,y,1.0,ic);
+        paint::skip(&next_card.scaled(258.0,y,0.76),258.0,y,1.0,ic);
         let (volume_button,volume_card)=btn(367.0,26.0,"m-volume",self.music_volume_ui.is_some(),#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Volume);
         let (volume,muted)=self.music_volume_ui.unwrap_or((0,false));
-        paint::speaker(&volume_card,367.0,y,muted,if self.music_volume_ui.is_some(){ic}else{theme::GRAY});
+        paint::speaker(&volume_card.scaled(367.0,y,0.76),367.0,y,muted,if self.music_volume_ui.is_some(){ic}else{theme::GRAY});
         let hint=if self.music_volume_ui.is_some(){crate::tr!("音乐应用音量 {volume}%{mute} · 点击展开 · 滚轮调节", "Music volume {volume}%{mute} · Click for controls · Scroll to adjust"; mute=if muted{crate::tr!("（已静音）", " (muted)")}else{""})}else{crate::tr!("暂无可调节的音乐音频会话", "No music session to adjust").into()};
         let volume_button=volume_button.on_hover_text(hint);
         if c.live && self.music_volume_ui.is_some() {
@@ -1258,7 +1259,7 @@ impl App {
         }
     }
 
-    fn file_icon_at(&mut self, c: &Card, p: &std::path::Path, cx: f32, cy: f32, sz: f32) {
+    pub(crate) fn file_icon_at(&mut self, c: &Card, p: &std::path::Path, cx: f32, cy: f32, sz: f32) {
         let tex=self.icons.get(c.ui.ctx(),p).and_then(|preview|preview.image);
         if let Some(tex) = tex {
             let s = tex.size_vec2();
@@ -1340,14 +1341,24 @@ impl App {
         }
 
         let can_add = self.editing.is_none();
+        let clear = glassy || self.effective_skin().is_glass() || self.effective_skin().is_lens();
+        let compose = (!self.adding && can_add).then(|| c.hit(128.0, 34.0, 193.0, 18.0, "todo-compose").on_hover_cursor(egui::CursorIcon::Text));
+        let compose_hover = compose.as_ref().map_or(0.0, |hit| c.hover_t(hit).0);
+        if clear { paint::input_plate(c, egui::Rect::from_min_size(egui::pos2(129.0, 34.0), egui::vec2(192.0, 18.0)), 6.0, true, compose_hover); }
         let button = if can_add { c.clone() } else { c.faded(0.45).ghost() };
         let (add, face) = if glassy {
-            paint::glass_capsule(&button, 326.0, 34.0, 45.0, 18.0, "t-add", 0.16, 0.42)
+            {
+            // 按钮上有字，玻璃下也先垫深色；悬停只加亮描边。
+            let (hit, face) = capsule(&button, 326.0, 34.0, 45.0, 18.0, "t-add", Color32::from_black_alpha(158), Color32::from_black_alpha(190));
+            let (hover, _) = button.hover_t(&hit);
+            face.stroke(326.75, 34.75, 43.5, 16.5, 8.25, 1.0, paint::alpha(Color32::from_gray(200), 0.45 + 0.4 * hover));
+            (hit, face)
+        }
         } else {
             capsule(&button, 326.0, 34.0, 45.0, 18.0, "t-add", theme::BTN, theme::BTN_HOVER)
         };
         face.centered_text(348.5, 43.0, crate::tr!("添加", "Add"), size::SMALL, W::Regular, theme::WHITE, H::Center);
-        let compose = !self.adding && can_add && c.hit(128.0, 34.0, 193.0, 18.0, "todo-compose").clicked();
+        let compose = compose.is_some_and(|hit| hit.clicked());
         if add.clicked() || compose {
             if self.adding {
                 self.save_todo_input();
@@ -1362,7 +1373,7 @@ impl App {
             c.stroke(145.0, 34.0, 176.0, 18.0, 5.0, 1.0, paint::alpha(theme::BLUE, 0.65));
             if c.live { self.todo_input_rect = Some(c.rect(TODO_TITLE_X, 35.0, 168.0, 17.0)); }
         } else {
-            c.centered_text(TODO_TITLE_X, 43.0, crate::tr!("记一条待办…", "Add a task…"), size::BODY, W::Regular, theme::GRAY, H::Left);
+            c.centered_text(TODO_TITLE_X, 43.0, crate::tr!("记一条待办…", "Add a task…"), size::BODY, W::Regular, paint::hint_ink(compose_hover), H::Left);
         }
         c.fill(129.0, 54.0, 241.0, 1.0, 0.0, Color32::from_white_alpha(20));
 
@@ -1668,7 +1679,9 @@ impl App {
             c.text(46.0,108.0,if hidden{crate::tr!("已隐藏 · 点击查看", "Click to reveal")}else{crate::tr!("点击复制", "Click to copy")},10.5,W::Regular,theme::DIM,H::Left);
             c.text(166.0,108.0,item.time.rsplit(' ').next().unwrap_or(&item.time),10.0,W::Regular,theme::GRAY,H::Right);
             c.hit(42.0,38.0,128.0,16.0,"mail-code-source").on_hover_text(crate::tr!("来自：{from}\n{subject}\n收件邮箱：{account}\n{time}", "From: {from}\n{subject}\nTo: {account}\n{time}"; from=item.from,subject=item.subject,account=item.account,time=item.time));
-            if c.hit(40.0,56.0,132.0,38.0,("mail-code",item.uid)).on_hover_text(crate::tr!("复制 {from} 的验证码", "Copy code from {from}"; from=item.from)).clicked(){if hidden{self.reveal_mail_code(raw);}else{cmds.push(Cmd::Copy(value.to_string()));self.code_copied(value);}}
+            if c.hit(40.0,56.0,132.0,64.0,("mail-code",item.uid)).on_hover_text(crate::tr!("复制 {from} 的验证码", "Copy code from {from}"; from=item.from)).clicked(){
+                if hidden {self.reveal_mail_code(raw);} else {cmds.push(Cmd::CopyCode(value.to_string()));}
+            }
         }
         use crate::mail_manage::{Action,Folder};
         let folder=self.mail.manage.folder();let trash=folder==Folder::Trash;
@@ -1890,8 +1903,7 @@ impl App {
             c.text(46.0 + w + 6.0, y, crate::tr!("点击复制", "Click to copy"), 10.5, W::Regular, theme::DIM, H::Left);
             let hit = c.hit(42.0, y - 14.0, w + 14.0 + c.text_w(crate::tr!("点击复制", "Click to copy"), 10.5, W::Regular), 24.0, ("mail-detail-code", item.uid));
             if hit.clicked() {
-                cmds.push(Cmd::Copy(code.clone()));
-                self.code_copied(code);
+                cmds.push(Cmd::CopyCode(code.clone()));
             }
         } else if let Some(url) = crate::mail::verify_link(&item.subject, item.summary.as_ref(), &item.links) {
             // 只有链接的验证邮件：点一下交给默认浏览器，不复制、不猜测。

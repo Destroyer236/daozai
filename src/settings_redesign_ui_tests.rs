@@ -452,6 +452,27 @@ fn settings_sidebar_keeps_icons_separated_when_resized() {
     }
 }
 
+#[test]
+fn settings_redraw_reuses_unchanged_lists_without_saving_external_updates() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ui = SettingsSearchUi::new(crate::locale::Language::Chinese);
+    ui.h.app.settings.save();
+    let original = crate::model::Settings::load().ignored_mail_events;
+    ui.h.app.settings.ignored_mail_events = (0..128).map(|i| format!("测试日程-{i}")).collect();
+    ui.frame(vec![]);
+    let first = ui.h.app.settings_snapshot.as_deref().unwrap().ignored_mail_events.as_ptr();
+    for _ in 0..8 {
+        ui.frame(vec![]);
+        let snapshot = ui.h.app.settings_snapshot.as_deref().unwrap();
+        assert_eq!(snapshot.ignored_mail_events.as_ptr(), first);
+        assert_eq!(snapshot.ignored_mail_events, ui.h.app.settings.ignored_mail_events);
+    }
+    assert_eq!(crate::model::Settings::load().ignored_mail_events, original);
+    ui.h.app.settings_open = false;
+    ui.frame(vec![]);
+    assert!(ui.h.app.settings_snapshot.is_none());
+}
+
 struct SettingsSearchUi {
     h: H,
     size: [u32; 2],
@@ -1387,6 +1408,32 @@ fn settings_search_term_matrix_reports_real_candidate_order() {
 }
 
 #[test]
+fn office_settings_expand_only_when_enabled() {
+    use crate::{locale::Language::{Chinese, English}, settings_theme::SettingsTheme::{Dark, Light}};
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (language, theme, name) in [(Chinese, Light, "office-settings-zh.png"), (English, Dark, "office-settings-en.png")] {
+        let mut ui = SettingsSearchUi::at_size(language, theme, [690, 1500]);
+        ui.h.app.settings_tab = 0;
+        for _ in 0..3 { ui.frame(vec![]); }
+        let wrap = crate::tr!("下班前提醒收尾", "Remind me to wrap up");
+        assert!(ui.text(wrap, false).is_none());
+        ui.h.app.settings.visible_pages[crate::app::OFFICE_PAGE] = true;
+        ui.type_query("");
+        ui.h.app.settings_search_focus = Some(crate::settings_search_focus::Focus { page: 0, tab: 0, target: crate::settings_search_focus::Target::OfficeMode, phase: crate::settings_search_focus::Phase::Find });
+        for _ in 0..60 { ui.frame(vec![]); }
+        for _ in 0..3 { ui.frame(vec![]); }
+        assert!(ui.text(wrap, false).is_some());
+        ui.capture(name);
+        // 关着的时候，搜索里面的功能也能找到总开关。
+        ui.h.app.settings.visible_pages[crate::app::OFFICE_PAGE] = false;
+        ui.type_query(crate::tr!("演示保护", "Presentation guard"));
+        ui.click_result(crate::tr!("工作台", "Workbench"));
+        for _ in 0..3 { ui.frame(vec![]); }
+        assert_eq!(ui.h.app.settings_tab, 0);
+    }
+}
+
+#[test]
 fn settings_search_locates_new_rows_without_changing_settings_or_running_actions() {
     use crate::locale::Language::{Chinese, English};
     use crate::settings_search_focus::{Phase, Target};
@@ -2261,5 +2308,37 @@ fn settings_search_only_shows_visible_standalone_plugin_names() {
     for query in ["世界时钟", "画布图元"] {
         ui.type_query(query);
         assert!(ui.text("未找到匹配的设置", true).is_some(), "不应搜到 {query}");
+    }
+}
+
+#[test]
+fn hover_switch_general_settings_toggle() {
+    use crate::locale::Language::{Chinese,English};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (language,suffix) in [(Chinese,"zh"),(English,"en")] {
+        let mut ui=SettingsSearchUi::new(language);
+        let label=crate::tr!("悬停切换页面","Switch pages on hover");
+        ui.type_query(label);
+        ui.click_result(label);
+        for _ in 0..3 {ui.frame(vec![]);}
+        assert_eq!(ui.h.app.settings_tab,0,"应位于通用设置");
+        let row_y=ui.text(label,false).expect("通用设置应显示悬停开关").y;
+        ui.capture(&format!("hover-switch-{suffix}-off.png"));
+        let switches:Vec<_>=ui.h.shapes.iter().filter_map(|shape|match &shape.shape {
+            egui::Shape::Rect(r) if (r.rect.size()-Vec2::new(34.,20.)).length()<0.1
+                && shape.clip_rect.contains_rect(r.rect) && r.rect.center().x>400.
+                =>Some(r.rect.center()),_=>None,
+        }).collect();
+        let switch=*switches.iter().filter(|p|p.y>=row_y-4. && p.y-row_y<55.)
+            .min_by(|a,b|(a.y-row_y).abs().total_cmp(&(b.y-row_y).abs()))
+            .unwrap_or_else(||panic!("应绘制悬停切换开关：标题 y={row_y}, 开关={switches:?}"));
+        assert!(!ui.h.app.settings.hover_switch_pages);
+        ui.click_at(switch);
+        assert!(ui.h.app.settings.hover_switch_pages);
+        assert!(crate::model::Settings::load().hover_switch_pages);
+        for _ in 0..15 {ui.frame(vec![]);}
+        ui.capture(&format!("hover-switch-{suffix}-on.png"));
+        ui.click_at(switch);
+        assert!(!ui.h.app.settings.hover_switch_pages);
     }
 }

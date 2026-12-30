@@ -32,6 +32,20 @@ pub fn image_is(pid:u32,exe:&str)->bool {
     image_path(pid).is_some_and(|path|exe_name(&path).eq_ignore_ascii_case(exe))
 }
 
+/// 商店应用用完整的包与应用标识核对，不能只凭进程名。
+pub fn app_id_is(pid:u32,source:&str)->bool {
+    use windows::{core::PWSTR,Win32::Storage::Packaging::Appx::GetApplicationUserModelId};
+    if pid==0 || !source.contains('!'){return false;}
+    unsafe {
+        let Ok(process)=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid) else{return false;};
+        let mut id=[0u16;512];let mut length=id.len() as u32;
+        let result=GetApplicationUserModelId(process,&mut length,PWSTR(id.as_mut_ptr()));
+        let _=CloseHandle(process);
+        result.is_ok() && length>0 && (length as usize)<=id.len()
+            && String::from_utf16_lossy(&id[..length as usize-1]).eq_ignore_ascii_case(source)
+    }
+}
+
 /// 用“查询有限信息”权限读取进程的可执行文件路径；只用于核对身份和读取版本号。
 pub fn image_path(pid:u32)->Option<String> {
     if pid==0 {return None;}

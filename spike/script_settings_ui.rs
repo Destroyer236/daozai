@@ -6,6 +6,87 @@ use crate::{
 };
 use chrono::{Datelike, Local, Months, NaiveDate, Timelike};
 
+fn choose_code(current: &str, code: &str, multiple: bool) -> String {
+    if !multiple {return code.to_owned();}
+    let mut codes=super::super::setup::stock_codes(current);
+    if codes.last().is_some_and(|v| v.len()==6 && code.get(2..)==Some(v.as_str())) {
+        codes.pop();
+    }
+    if codes.iter().any(|s| s==code) {codes.retain(|s|s!=code);}
+    else {codes.push(code.to_owned());}
+    codes.join(",")
+}
+
+pub(super) fn suggestions(ui: &mut egui::Ui, manifest:&super::Manifest, key: &str, value: &mut String) {
+    let Some(setup)=&manifest.setup else{return;};
+    let id=&manifest.id;
+    if setup.websites(key) {
+        for (index,row) in serde_json::from_str::<Vec<Values>>(value).unwrap_or_default().iter().enumerate() {
+            let Some(host)=row.get("url").and_then(|s| super::super::setup::website_domain(s)) else{
+                ui.colored_label(ui.visuals().error_fg_color,crate::tr!("第 {} 条网址无效","Invalid site in row {}";index+1));
+                continue;
+            };
+            #[cfg(windows)]
+            let known=manifest.network.as_ref().is_some_and(|net|net.hosts.iter().any(|v|
+                v.eq_ignore_ascii_case(&host) || id=="tony.web" && v.strip_prefix("www.")==Some(&host)));
+            #[cfg(not(windows))]
+            let known=false;
+            let scope=if known {crate::tr!("可按开关直接打开","Can open if enabled")}
+                else if manifest.has_capability("browser.open"){crate::tr!("打开前确认","Confirm before opening")}
+                else{crate::tr!("仅可复制","Copy only")};
+            settings_hint(ui,&format!("{} · {host} · {scope}",index+1));
+        }
+    }
+    let stock=setup.stock_list(key);
+    let multiple=stock.unwrap_or(false);
+    let options=setup.suggestions.get(key).map(Vec::as_slice).unwrap_or_default();
+    if options.is_empty() && stock.is_none(){return;}
+    let filter=ui.make_persistent_id(("setup-filter",id,key));
+    let mut query=ui.data(|data|data.get_temp::<String>(filter)).unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        if options.len()>8 || stock.is_some() {
+            let hint=if stock.is_some(){crate::tr!("搜名称或六位代码","Name or six-digit code")}
+                else{crate::tr!("搜索选项","Search")};
+            ui.add(egui::TextEdit::singleline(&mut query).hint_text(hint).desired_width(126.));
+        }
+        let term=query.trim().to_lowercase();
+        let parts=super::super::setup::stock_codes(value);
+        let typed=if term.is_empty(){parts.last().map(String::as_str).unwrap_or_default()}else{&term};
+        let mut choices=Vec::new();
+        if stock.is_some() && typed.len()==6 && typed.bytes().all(|c| c.is_ascii_digit()){
+            for (prefix,name) in [("sh","沪"),("sz","深"),("bj","北")] {
+                let code=format!("{prefix}{typed}");
+                choices.push((code.clone(),format!("{name} {code}")));
+            }
+        } else {
+            for code in options {
+                let text=setup.suggestion_labels.get(code).map(|label|format!("{label} {code}")).unwrap_or_else(||code.clone());
+                if text.to_lowercase().contains(&term) {choices.push((code.clone(),text));}
+                if choices.len()==8 {break;}
+            }
+        }
+        if choices.is_empty() && !term.is_empty() {
+            settings_hint(ui,if stock.is_some(){crate::tr!("示例中未找到，请填六位代码选择市场","Enter the six-digit code to choose a market")}
+                else{crate::tr!("未找到匹配项","No matches")});
+        }
+        for (code,text) in choices {
+            let selected=if multiple{parts.contains(&code)}else{value==&code};
+            if ui.selectable_label(selected,text).clicked(){
+                *value=choose_code(value,&code,multiple);
+                query.clear();
+            }
+        }
+    });
+    ui.data_mut(|data|data.insert_temp(filter,query));
+}
+
+#[test]
+fn first_use_multi_select_keeps_existing_codes() {
+    assert_eq!(choose_code("sh600519,000001","sz000001",true),"sh600519,sz000001");
+    assert_eq!(choose_code("sh600519,sz000001","sh600519",true),"sz000001");
+    assert_eq!(choose_code("sh600519","sz000001",false),"sz000001");
+}
+
 pub(super) fn field_row(ui: &mut egui::Ui, plugin: &str, field: &Field, value: &mut String) -> bool {
     let problem = super::super::script_settings::invalid_reason(field, value);
     let scroll_id = egui::Id::new(("plugin-setting-scroll", plugin, field.key.as_str()));
@@ -134,7 +215,7 @@ fn editor(ui: &mut egui::Ui, plugin: &str, field: &Field, value: &mut String) {
         "time" => {
             let time = chrono::NaiveTime::parse_from_str(value, "%H:%M").unwrap_or_default();
             let mut minutes = time.hour() * 60 + time.minute();
-            if time_stepper(ui, &mut minutes, &field.key) {
+            if ui.horizontal(|ui|time_stepper(ui, &mut minutes, &field.key)).inner {
                 *value = format!("{:02}:{:02}", minutes / 60, minutes % 60);
             }
         }
@@ -348,8 +429,9 @@ fn multiline_text(ui: &mut egui::Ui, value: &mut String) -> bool {
 fn list_add_label(plugin: &str, key: &str) -> Option<&'static str> {
     match (plugin, key) {
         ("daozai.live-pay", "breaks") => Some("添加休息时段"),
-        ("daozai.world-clock", "cities") => Some("添加城市"),
+        ("daozai.world-clock" | "liuh.world-clock" | "apple.shizhong", "cities") => Some("添加城市"),
         ("daozai.days", "days") => Some("添加日子"),
+        ("tony.web","links") => Some("添加网站"),
         _ => None,
     }
 }
@@ -357,11 +439,12 @@ fn list_add_label(plugin: &str, key: &str) -> Option<&'static str> {
 fn list_item_summary(plugin: &str, row: &Values) -> (String, String) {
     let get = |key| row.get(key).map(String::as_str).unwrap_or("");
     match plugin {
+        "tony.web" => (get("name").to_owned(),super::super::setup::website_domain(get("url")).unwrap_or_else(||"请填写有效网址".into())),
         "daozai.live-pay" => {
             let paid = if get("paid") == "true" { "计薪" } else { "不计薪" };
             (format!("{}–{}", get("from"), get("to")), paid.to_owned())
         }
-        "daozai.world-clock" => {
+        "daozai.world-clock" | "liuh.world-clock" | "apple.shizhong" => {
             let zone = get("zone");
             let name = get("name");
             let name = if name.is_empty() || name == "时区默认名" {
@@ -404,7 +487,9 @@ fn list_field(ui: &mut egui::Ui, plugin: &str, field: &Field, value: &mut String
     let mut edit = None;
     let mut submit = false;
     let max_items = field.max_items.unwrap();
-    let city_list = plugin == "daozai.world-clock" && field.key == "cities";
+    let city_list = matches!(plugin,"daozai.world-clock"|"liuh.world-clock"|"apple.shizhong")
+        && field.key=="cities" && children.iter().any(|f|f.key=="zone" && f.kind=="timezone")
+        && children.iter().any(|f|f.key=="name" && f.kind=="text");
     let day_list = plugin == "daozai.days" && field.key == "days";
     let search = ui.make_persistent_id("add-city-search");
     let mut new_city = None;
@@ -443,6 +528,8 @@ fn list_field(ui: &mut egui::Ui, plugin: &str, field: &Field, value: &mut String
         }
         if day_list {
             row.insert("date".into(), Local::now().date_naive().to_string());
+        } else if plugin == "chentaoxing.credit-expiry-page" && field.key == "credits" && row.contains_key("expires") {
+            row.insert("expires".into(), Local::now().date_naive().to_string());
         }
         open = if city_list { None } else { Some(rows.len()) };
         rows.push(row);
@@ -484,7 +571,18 @@ fn list_field(ui: &mut egui::Ui, plugin: &str, field: &Field, value: &mut String
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.add(egui::Label::new(egui::RichText::new(&title).strong()).truncate())
                                 .on_hover_text(title);
-                            settings_hint(ui, &info);
+                            if city_list {
+                                let zone=info.as_str();
+            let detail=zone.parse::<chrono_tz::Tz>().ok().map(|tz|{
+                let now=chrono::Local::now();
+                let remote=now.with_timezone(&tz);
+                use chrono::Offset;
+                let delta=(remote.offset().fix().local_minus_utc()-now.offset().local_minus_utc())/60;
+                let sign=if delta<0 {"−"}else{"+"};
+                format!("{}  {sign}{}:{:02}",remote.format("%H:%M"),delta.abs()/60,delta.abs()%60)
+            });
+                                settings_hint(ui, &detail.map_or_else(||info.clone(),|t|format!("{info} · {t}")));
+                            }else{settings_hint(ui, &info);}
                         });
                         edit
                     }).inner

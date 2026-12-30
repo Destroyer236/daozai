@@ -149,7 +149,14 @@ impl App {
         let day=if self.calendar.agenda {view.month.max(chrono::Local::now().date_naive())}else{view.day};
         let draft=uid.and_then(|uid|self.calendar.local.iter().find(|entry|entry.event.uid==uid)).map(Draft::edit)
             .unwrap_or_else(||Draft::new(day));
-        self.show_page(CALENDAR_PAGE);self.calendar.draft=Some(draft);
+        if self.page!=crate::app::OFFICE_PAGE {self.show_page(CALENDAR_PAGE);}self.calendar.draft=Some(draft);
+    }
+    /// 从时间轴的空档新建，时间已经填好。
+    pub(crate) fn open_calendar_editor_at(&mut self,start:i64,end:i64){
+        self.open_calendar_editor(None);
+        let local=|at:i64|chrono::DateTime::from_timestamp(at,0).map(|at|at.with_timezone(&Local)).map(|at|(at.format("%Y-%m-%d").to_string(),at.format("%H:%M").to_string()));
+        let (Some(draft),Some((from_day,from)),Some((to_day,to)))=(self.calendar.draft.as_mut(),local(start),local(end)) else{return;};
+        (draft.start_date,draft.start_time,draft.end_date,draft.end_time)=(from_day,from,to_day,to);
     }
     pub(crate) fn save_calendar_editor(&mut self){
         let Some(mut draft)=self.calendar.draft.take() else{return;};

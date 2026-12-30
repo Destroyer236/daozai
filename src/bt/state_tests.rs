@@ -89,6 +89,33 @@ fn phone_records_stay_out_of_wireless_devices_and_battery_targets() {
 }
 
 #[test]
+fn atk_a87pro_prefers_only_fresh_windows_battery() {
+    let now = Instant::now();
+    let mut state = State::default();
+    let mut kb = endpoint("ble", "AABBCCDDEE01", None);
+    kb.ble = true;
+    kb.kind = DeviceKind::Keyboard;
+    kb.name = "ATK A87Pro".into();
+    state.discover(vec![kb], now);
+    let t = state.targets().remove(0);
+    state.ingest(sample(&t.key, t.session, BatterySource::Gatt, 51, now));
+    assert_eq!(state.devices(now)[0].battery, Some(51));
+    for (secs, percent) in [(1, 100), (3, 99), (5, 0)] {
+        let at = now + Duration::from_secs(secs);
+        state.ingest(sample(&t.key, t.session, BatterySource::Windows, percent, at));
+        let later = at + Duration::from_secs(1);
+        state.ingest(sample(&t.key, t.session, BatterySource::Gatt, 51, later));
+        let d = state.devices(later).remove(0);
+        assert_eq!(d.battery, Some(percent));
+        assert_eq!(d.reading.unwrap().source, BatterySource::Windows);
+    }
+    let expired = now + FRESH_FOR + Duration::from_secs(6);
+    let d = state.devices(expired).remove(0);
+    assert_eq!(d.battery, Some(51));
+    assert_eq!(d.reading.unwrap().source, BatterySource::Gatt);
+}
+
+#[test]
 fn fresh_gatt_wins_cached_pnp_and_zero_is_valid(){
     let now=Instant::now();let mut state=State::default();
     let mut ble=endpoint("ble","AABBCCDDEE01",None);ble.ble=true;

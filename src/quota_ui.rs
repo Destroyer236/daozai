@@ -16,6 +16,7 @@ pub(crate) struct State {
     pub config:Config,pub rows:HashMap<String,Result<Snapshot,String>>,pub busy:HashSet<String>,
     #[cfg(feature = "sdk-js")]
     selected_plugin: Option<(String, String)>,
+    pub(crate) hover_account:Option<String>,
     pub provider:Provider,pub alias:String,pub source:String,pub note:String,
     pub relay_manual:bool,
     pub relay_user_token:bool,pub relay_user_id:String,
@@ -33,12 +34,15 @@ pub(crate) struct State {
     pub cursor_connecting:Option<quota::cursor::Connect>,pub cursor_token:String,
 }
 impl State {
+    fn shows_balance(&self,a:&Account)->bool{
+        a.provider.balance()&&!self.rows.get(&a.id).is_some_and(|row|row.as_ref().is_ok_and(Snapshot::sub2api_periods))
+    }
     fn balance_text(&self,id:&str)->Option<String>{
         let s=self.rows.get(id)?.as_ref().ok()?;
         let decimals=self.config.balance_decimals;
         s.wallet.as_ref().map(|w|w.primary().compact(decimals))
             .or_else(||s.credits.as_ref().map(|c|c.compact(decimals)))
-            .or_else(||s.relay.as_ref().map(|q|q.pinned(decimals.unwrap_or(4))))
+            .or_else(||s.relay.as_ref().filter(|_|!s.sub2api_periods()).map(|q|q.pinned(decimals.unwrap_or(4))))
     }
     fn balance_loading(&self,id:&str)->bool{self.balance_text(id).is_none()&&(self.busy.contains(id)||!self.rows.contains_key(id))}
     /// 环类账号跟随在图标右侧的数字：有具体点数时取主周期剩余点数（如 Kiro 的 904）。
@@ -237,7 +241,7 @@ fn relay_icon_picker(ui:&mut egui::Ui,provider:Provider,icon:&mut RelayIcon){
 }
 fn deepseek_badge_svg(skin:crate::model::Skin)->String{
     use crate::model::Skin;
-    let (fill,rim)=match skin{Skin::Classic|Skin::StarRain|Skin::GlassLens|Skin::DeepSea=>("#e9edff","#cfd7ff"),Skin::Cream=>("#e9edff","#dce2fc"),Skin::GlassLight=>("#f5f7ff","#dfe5fa"),Skin::GlassDark|Skin::Fluid=>("#dce4fa","#b8c9ec")};
+    let (fill,rim)=match skin{Skin::Classic|Skin::StarRain|Skin::GlassLens|Skin::DeepSea|Skin::Snow|Skin::Rain=>("#e9edff","#cfd7ff"),Skin::Cream=>("#e9edff","#dce2fc"),Skin::GlassLight=>("#f5f7ff","#dfe5fa"),Skin::GlassDark|Skin::Fluid=>("#dce4fa","#b8c9ec")};
     let whale=include_str!("../assets/ai-icons/deepseek.svg").replace("currentColor","#4d6bfe").replace("width=\"1em\"","x=\"12.5\" width=\"75\"").replace("height=\"1em\"","y=\"12.5\" height=\"75\"");
     format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"48\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"3\"/>{whale}</svg>")
 }
@@ -281,12 +285,12 @@ fn quota_ring_number(c:&Card,x:f32,y:f32,value:&str){
     let left=x-width/2.0;c.centered_text(left,y,value,large,W::Bold,theme::WHITE,H::Left);
     c.centered_text(left+number_width+2.0,y+3.0,"%",11.0,W::Semibold,theme::GRAY,H::Left);
 }
-fn ring(c:&Card,a:&Account,snapshot:Option<&Snapshot>,x:f32,y:f32,size:f32,colors:[Color32;2]){
+fn ring(c:&Card,a:&Account,snapshot:Option<&Snapshot>,x:f32,y:f32,size:f32,config:&Config){
     let windows=snapshot.map(Snapshot::rings).unwrap_or_default();let dual=windows.len()>1;
-    quota_rings(c,x,y,size,colors,windows.iter().map(|w|w.remaining));
+    quota_rings(c,x,y,size,accent_colors(config,a),windows.iter().map(|w|w.remaining));
     if a.provider==Provider::Kiro{logo(c,a.provider,x,y,if size<35.0{if dual{10.0}else{12.0}}else if dual{24.0}else{34.0});}
     else if matches!(a.provider,Provider::ZCode|Provider::Antigravity)&&windows.is_empty(){logo(c,a.provider,x,y,if size<35.0{size-3.0}else{size*0.72});}
-    else if size<35.0 {logo(c,a.provider,x,y,if dual{10.0}else{12.0});}else if dual {logo(c,a.provider,x,y,24.0);}else if let Some(w)=windows.first(){
+    else if size<35.0||dual {account_logo(c,a.provider,config.relay_icon(a),x,y,if size>=35.0{24.0}else if dual{10.0}else{12.0});}else if let Some(w)=windows.first(){
         let value=if a.provider==Provider::Antigravity{w.value_text().trim_end_matches('%').to_owned()}else{format!("{:.0}",w.remaining)};
         quota_ring_number(c,x,y,&value);
     }else{c.centered_text(x,y,"—",24.0,W::Semibold,theme::DIM,H::Center);}
@@ -389,12 +393,12 @@ fn draw_plugin_quota(c:&Card,name:&str,quota:&crate::quota_plugin::PluginQuota){
     }
 }
 fn snapshot_details(snapshot:&Snapshot)->String{
-    if let Some(relay)=&snapshot.relay{return relay.full();}
+    if let Some(relay)=snapshot.relay.as_ref().filter(|_|!snapshot.sub2api_periods()){return relay.full();}
     if snapshot.kiro.is_some(){return kiro_details(snapshot);}
     let mut lines=Vec::new();let now=chrono::Local::now();
     if snapshot.antigravity.as_ref().is_none_or(|details| details.groups.is_empty()) {
         for w in snapshot.windows.iter().chain(snapshot.extra.iter()){
-            let value=if snapshot.antigravity.is_some(){w.value_text()}else{format!("{:.1}%",w.remaining)};
+let value=if snapshot.antigravity.is_some()||w.amount.is_some(){w.value_text()}else{format!("{:.1}%",w.remaining)};
             // 没有周期的额度只会「到期」，开始使用后计时的额度不写具体时间。
             lines.push(crate::tr!("{}：剩余 {} · {}", "{}: {} left · {}";w.display_label(),value,window_reset_text(w,&now)));
         }
@@ -587,7 +591,7 @@ impl App {
         self.quota_bar_indices().iter().enumerate().filter_map(|(position,index)|{
             let account=&self.quota.config.accounts[*index];
             let extra=if let Some(text)=self.quota.tail_text(&account.id){ctx.fonts(|fonts|fonts.layout_no_wrap(text,theme::font(theme::size::PILL_CLOCK,W::Bold),theme::WHITE).size().x).ceil()+6.0}
-                else if account.provider.balance()&&self.quota.balance_loading(&account.id){22.0}
+                else if self.quota.shows_balance(account)&&self.quota.balance_loading(&account.id){22.0}
                 else{return None;};
             Some((position,extra))
         }).collect()
@@ -601,7 +605,7 @@ impl App {
             let Some(x)=layout.x[crate::bar_layout::quota_slot(position)] else{continue;};
             let a=&self.quota.config.accounts[*i];let x=cx+x;
             let snapshot=self.quota.rows.get(&a.id).and_then(|r|r.as_ref().ok());
-            if a.provider.balance(){
+            if self.quota.shows_balance(a){
                 let wide=true;let extra=if wide{layout.widths[crate::bar_layout::quota_slot(position)]-27.0}else{0.0};let icon_x=x-extra/2.0;
                 if a.provider!=Provider::DeepSeek{account_logo(c,a.provider,self.quota.config.relay_icon(a),icon_x,15.0,22.0);}else{deepseek_badge(c,self.quota_badge_skin(),icon_x,15.0,24.0);}
                 let loading=self.quota.balance_loading(&a.id);let stale=self.quota.stale.contains_key(&a.id);
@@ -620,19 +624,28 @@ impl App {
                         c.ui.ctx().request_repaint_after(std::time::Duration::from_millis(160));
                     }
                 }
-                if c.hit(x-(27.0+extra)/2.0,1.0,27.0+extra,28.0,("quota-pin",&a.id)).clicked(){chosen=Some(a.id.clone());}continue;
+                let hit=c.hit(x-(27.0+extra)/2.0,1.0,27.0+extra,28.0,("quota-pin",&a.id));
+                if self.settings.hover_switch_pages && !self.open && c.live && hit.interact_rect.is_positive() {
+                    self.hover_page_rects.push((self.settings.dock,false,hit.interact_rect,crate::hover_navigation::HoverTarget::Quota(a.id.clone())));
+                }
+                if hit.clicked(){chosen=Some(a.id.clone());}continue;
             }
             // 有具体点数的额度（如 Kiro）在环右侧跟一段剩余点数，与余额类的排布一致。
             let extra=(layout.widths[crate::bar_layout::quota_slot(position)]-27.0).max(0.0);
             let x=if extra>0.0{x-extra/2.0}else{x};
-            ring(c,a,snapshot,x,15.0,27.0,accent_colors(&self.quota.config,a));
+            ring(c,a,snapshot,x,15.0,27.0,&self.quota.config);
             if extra>0.0{let stale=self.quota.stale.contains_key(&a.id);if let Some(text)=self.quota.tail_text(&a.id){c.text(x+15.5,21.0,&text,theme::size::PILL_CLOCK,W::Bold,if stale{theme::GRAY}else{theme::WHITE},H::Left);}}
             let mut same=self.quota.config.accounts.iter().filter(|other|other.provider==a.provider && other.enabled);
             if same.clone().count()>1{let n=same.position(|other|other.id==a.id).unwrap_or(0)+1;c.circle(x+10.0,24.0,4.5,Color32::from_gray(225));c.text(x+10.0,26.8,&n.to_string(),6.5,W::Bold,Color32::BLACK,H::Center);}
             let summary=self.quota_ring_summary(a,snapshot);
-            if bar_tooltip(c.hit(x-14.0,1.0,28.0+extra,28.0,("quota-pin",&a.id)),format!("{} · {}\n{}",a.provider.display_name(),a.alias,summary)).clicked(){chosen=Some(a.id.clone());}
+            let hit=bar_tooltip(c.hit(x-14.0,1.0,28.0+extra,28.0,("quota-pin",&a.id)),format!("{} · {}\n{}",a.provider.display_name(),a.alias,summary));
+            if self.settings.hover_switch_pages && !self.open && c.live && hit.interact_rect.is_positive() {
+                self.hover_page_rects.push((self.settings.dock,false,hit.interact_rect,crate::hover_navigation::HoverTarget::Quota(a.id.clone())));
+            }
+            if hit.clicked(){chosen=Some(a.id.clone());}
         }
         if let Some(id)=chosen{
+            self.quota.hover_account=None;
             #[cfg(feature = "sdk-js")]
             {self.quota.selected_plugin=None;}
             self.quota.config.selected=id;self.quota.config.save();self.show_page(6);
@@ -654,7 +667,10 @@ impl App {
         let sources:Vec<_>=self.quota.config.ordered_indices(false).into_iter().map(Source::Account).collect();
         #[cfg(feature = "sdk-js")]
         let plugin_sources:Vec<_>=self.plugins.quota_sources().collect();
-        let selected_account=self.quota.config.selected_index();
+        // 预览只影响当前页面，保留已选的内置账号或插件。
+        let preview=self.quota.hover_account.as_ref().and_then(|id|
+            self.quota.config.accounts.iter().position(|a|a.enabled && a.id==*id));
+        let selected_account=preview.or_else(||self.quota.config.selected_index());
         let builtin_position=selected_account.and_then(|selected|sources.iter().position(|source|matches!(source,Source::Account(index) if *index==selected)));
         #[cfg(feature = "sdk-js")]
         let (sources,position)={
@@ -667,7 +683,7 @@ impl App {
             let mut sources=sources;
             let plugin_start=sources.len();
             sources.extend((0..plugin_sources.len()).map(Source::Plugin));
-            let position=selected.map(|index|plugin_start+index).or(builtin_position);
+            let position=selected.filter(|_|preview.is_none()).map(|index|plugin_start+index).or(builtin_position);
             (sources,position)
         };
         #[cfg(not(feature = "sdk-js"))]
@@ -702,6 +718,7 @@ impl App {
             if r.on_hover_text(tip).clicked(){picked=Some(start+column);}
         }
         if let Some(index)=picked{
+            self.quota.hover_account=None;
             match sources[index]{
                 Source::Account(i)=>{
                     #[cfg(feature = "sdk-js")]
@@ -734,7 +751,7 @@ impl App {
                     else if a.provider==Provider::Claude{crate::tr!("本地记录 · {time}", "Local record · {time}";)}
                     else if let Some(wallet)=&s.wallet{let b=wallet.primary();if wallet.balances.len()>1{let other=wallet.balances.iter().find(|other|other.currency!=b.currency).unwrap();crate::tr!("另有 {} {} · {time}", "Plus {} {} · {time}";other.currency,other.full(other.total))}else{crate::tr!("{} · {time} 更新", "{} · updated {time}";b.currency)}}
                     else{crate::tr!("{time} 更新", "Updated {time}";)};
-                let x=if a.provider.balance(){125.0}else{157.0};let width=357.0-x;let y=154.0;
+                let x=if self.quota.shows_balance(a){125.0}else{157.0};let width=357.0-x;let y=154.0;
                 c.centered_text(x,y,&c.fit(&status,10.0,W::Regular,width),10.0,W::Regular,if stale.is_some()&&!busy{Color32::from_rgb(255,166,77)}else{theme::DIM},H::Left);
                 let tooltip=match stale{
                     Some(reason) if !busy=>crate::tr!("上次记录 · {time}\n{reason}", "Last record · {time}\n{reason}";),
@@ -768,7 +785,7 @@ impl App {
             }else{let text=if self.quota.busy.contains(&a.id){crate::tr!("正在更新余额…", "Updating balance…")}else{result.and_then(|r|r.as_ref().err()).map(String::as_str).unwrap_or(crate::tr!("等待更新余额", "Waiting for balance"))};for (i,line) in c.wrap(text,11.0,W::Regular,226.0,3).iter().enumerate(){c.text(125.0,92.0+i as f32*17.0,line,11.0,W::Regular,theme::GRAY,H::Left);}}
             return;
         }
-        if a.provider.relay(){
+        if a.provider.relay()&&self.quota.shows_balance(a){
             account_logo(c,a.provider,self.quota.config.relay_icon(a),85.0,105.0,44.0);
             if let Some(q)=snapshot.and_then(|s|s.relay.as_ref()){
                 if let Some(amount)=q.primary(){
@@ -799,19 +816,20 @@ impl App {
         }
         if a.provider.api_key()||matches!(a.provider,Provider::Doubao|Provider::Antigravity){
             let antigravity=a.provider==Provider::Antigravity;
-            let label=match snapshot.map(|s|s.plan.as_str()).filter(|s|!s.is_empty()){Some(plan)=>format!("{} · {plan}",a.provider.display_name()),None=>a.provider.display_name().into()};
+            let label=match snapshot.map(|s|s.plan.as_str()).filter(|s|!s.is_empty()&&*s!=a.provider.display_name()){Some(plan)=>format!("{} · {plan}",a.provider.display_name()),None=>a.provider.display_name().into()};
             c.text(157.0,64.0,&c.fit(&label,12.0,W::Semibold,145.0),12.0,W::Semibold,theme::WHITE,H::Left);
             if let Some(snapshot)=snapshot{
-                let main=if antigravity{snapshot.antigravity_windows()}else{
+                let periods=snapshot.sub2api_periods();
+                let main=if antigravity{snapshot.antigravity_windows()}else if periods{snapshot.rings()}else{
                     let mut main=snapshot.windows.iter().collect::<Vec<_>>();
                     main.sort_by(|a,b|a.remaining.total_cmp(&b.remaining));main
                 };
                 let meter;
-                let ring_snapshot=if antigravity{snapshot}else{
+                let ring_snapshot=if antigravity||periods{snapshot}else{
                     meter=Snapshot{windows:main.iter().take(2).map(|w|(**w).clone()).collect(),..Default::default()};
                     &meter
                 };
-                ring(c,a,Some(ring_snapshot),103.0,105.0,70.0,colors);
+                ring(c,a,Some(ring_snapshot),103.0,105.0,70.0,&self.quota.config);
                 if antigravity && draw_antigravity_windows(c, snapshot, colors) {
                     let details = c.hit(309.0, 51.0, 48.0, 20.0, ("api-quota-details", &a.id))
                         .on_hover_text(snapshot_details(snapshot)).clicked();
@@ -820,7 +838,7 @@ impl App {
                     return;
                 }
                 let displayed=ring_snapshot.rings();
-                let mut rows=if antigravity{main.iter().take(3).copied().collect()}
+                let mut rows=if antigravity||periods{main.iter().take(3).copied().collect()}
                     else{snapshot.windows.iter().chain(snapshot.extra.iter()).take(3).collect::<Vec<_>>()};
                 if antigravity&&rows.is_empty(){
                     let status=antigravity_status(snapshot);
@@ -828,7 +846,8 @@ impl App {
                         c.text(157.0,105.0+i as f32*17.0,line,12.0,W::Regular,theme::GRAY,H::Left);
                     }
                 }
-                if let Some(limit)=main.first(){
+                let limit=if periods{main.iter().min_by(|a,b|a.remaining.total_cmp(&b.remaining))}else{main.first()};
+                if let Some(limit)=limit{
                     if rows.len()==3&&!rows.contains(limit){rows[2]=limit;}
                     let exhausted=limit.remaining<=0.0;
                     let label=if exhausted{crate::tr!("{}已用尽", "{} exhausted";quota::display_label(&limit.label))}else{crate::tr!("{}剩余", "{} remaining";quota::display_label(&limit.label))};
@@ -838,10 +857,22 @@ impl App {
                 for (i,w) in rows.iter().enumerate(){
                     let y=83.0+i as f32*23.0;let color=if w.remaining<=0.0{Color32::from_rgb(255,166,77)}else{displayed.iter().position(|v|**v==**w).map(|slot|colors[slot]).unwrap_or(theme::GRAY)};
                     c.circle(159.0,y-4.0,2.5,color);
-                    c.text(168.0,y,&c.fit(&w.display_label(),11.0,W::Semibold,114.0),11.0,W::Semibold,theme::WHITE,H::Left);
-                    let value=if antigravity{w.value_text()}else{format!("{:.0}%",w.remaining)};
-                    c.text(355.0,y,&value,17.0,W::Semibold,if w.remaining<=0.0{color}else{theme::WHITE},H::Right);
-                    c.text(168.0,y+12.0,&c.fit(&reset_text(w.reset,&now),9.0,W::Regular,187.0),9.0,W::Regular,theme::GRAY,H::Left);
+                    let amount=w.amount.as_ref().map(Amount::full);
+                    let width=amount.as_ref().map_or(0.0,|text|c.text_w(text,13.0,W::Semibold));
+                    let clipped=width>118.0;
+                    let (value,size,label_width)=match amount {
+                        Some(text) if !clipped=>(text,13.0,114.0_f32.min(180.0-width)),
+                        None if antigravity=>(w.value_text(),17.0,114.0),
+                        _=>(format!("{:.0}%",w.remaining),17.0,114.0),
+                    };
+                    c.text(168.0,y,&c.fit(&w.display_label(),11.0,W::Semibold,label_width),11.0,W::Semibold,theme::WHITE,H::Left);
+                    c.text(355.0,y,&value,size,W::Semibold,if w.remaining<=0.0{color}else{theme::WHITE},H::Right);
+                    let reset=if a.provider==Provider::Doubao&&w.reset.is_none(){
+                        if w.amount.is_none(){crate::tr!("未获取完整点数，仅显示百分比", "Point totals unavailable, showing percentage only").into()}
+                        else if clipped{crate::tr!("完整点数见明细", "See details for exact values").into()}
+                        else{crate::tr!("剩余点数 / 总点数", "Remaining / total points").into()}
+                    }else{reset_text(w.reset,&now)};
+                    c.text(168.0,y+12.0,&c.fit(&reset,9.0,W::Regular,187.0),9.0,W::Regular,theme::GRAY,H::Left);
                 }
                 let details=c.hit(309.0,51.0,48.0,20.0,("api-quota-details",&a.id)).on_hover_text(snapshot_details(snapshot)).clicked();
                 c.text(355.0,64.0,crate::tr!("明细 ›", "Details ›"),10.0,W::Regular,theme::GRAY,H::Right);
@@ -859,7 +890,7 @@ impl App {
             }
             return;
         }
-        ring(c,a,snapshot,103.0,105.0,70.0,colors);
+        ring(c,a,snapshot,103.0,105.0,70.0,&self.quota.config);
         let raw_plan=snapshot.map(|s|s.plan.as_str()).unwrap_or_default();let plan=match raw_plan{"pro"|"prolite"|"pro_lite"=>"Pro","plus"=>"Plus","free"=>"Free","team"|"business"=>"Business","enterprise"=>"Enterprise",other=>other};let label=if a.provider==Provider::Claude{crate::tr!("Claude · 本地记录", "Claude · Local record").into()}else if plan.is_empty(){a.provider.display_name().to_owned()}else{format!("{} · {}",a.provider.display_name(),plan)};
         c.text(157.0,64.0,&c.fit(&label,12.0,W::Semibold,145.0),12.0,W::Semibold,theme::WHITE,H::Left);
         if let Some(s)=snapshot{
@@ -1022,7 +1053,7 @@ impl App {
                         }
                         if let Some(s)=snapshot{let time=chrono::DateTime::from_timestamp(s.at,0).map(|at|at.with_timezone(&chrono::Local).format(if a.provider==Provider::Claude{crate::tr!("%m-%d %H:%M 本地记录", "Local record %m-%d %H:%M")}else{crate::tr!("%H:%M 更新", "Updated %H:%M")}).to_string()).unwrap_or_default();ui.label(egui::RichText::new(time).size(10.0).color(ui.visuals().weak_text_color()));}
                     });
-                    if !a.provider.balance(){
+                    if !self.quota.shows_balance(&a){
                         let mut color=self.quota.config.colors.get(&a.id).copied().unwrap_or_default();color_picker(ui,a.provider,&mut color);
                         if color==Accent::Brand{self.quota.config.colors.remove(&a.id);}else{self.quota.config.colors.insert(a.id.clone(),color);}
                     }
@@ -1392,6 +1423,27 @@ mod tests {
         assert!(icon[(13,1)].a()>180);
         assert!(icon.pixels.iter().filter(|p|p.r()>230&&p.a()>240).count()>35);
     }
+    #[test]
+    fn sub2api_rings_show_periods_without_hiding_other_limits_or_replacing_explicit_balances(){
+        let mut reply=serde_json::json!({"mode":"quota_limited","quota":{"unit":"USD","limit":10,"used":2,"remaining":8},
+            "rate_limits":[{"window":"7d","limit":8,"used":8,"remaining":0}]});
+        let parse=|reply:&serde_json::Value|quota::relay::parse_sub2api(reply).unwrap();
+        let single=parse(&reply);
+        assert!(single.sub2api_periods());
+        assert_eq!(single.rings().len(),1);
+        assert_eq!(single.rings()[0].remaining,0.0);
+        let rows=reply["rate_limits"].as_array_mut().unwrap();
+        rows.push(serde_json::json!({"window":"1d","limit":8,"used":4,"remaining":4}));
+        rows.push(serde_json::json!({"window":"5h","limit":8,"used":2,"remaining":6}));
+        let combined=parse(&reply);
+        assert_eq!(combined.rings().iter().map(|w|w.seconds.unwrap()).collect::<Vec<_>>(),[18000,604800]);
+        let text=snapshot_details(&combined);
+        for s in ["总额度：剩余 80.0%","每周：剩余 0.0%","每日：剩余 50.0%","5 小时：剩余 75.0%"] {assert!(text.contains(s),"{text}");}
+        reply["remaining"]=serde_json::json!(0);
+        assert!(!parse(&reply).sub2api_periods());
+        assert!(!parse(&serde_json::json!({"mode":"unrestricted","unit":"USD","balance":8})).sub2api_periods());
+    }
+
     #[test] fn relay_key_icons_remain_visible_in_light_skins(){
         let ctx=egui::Context::default();
         for provider in [Provider::NewApi,Provider::OneApi,Provider::Sub2Api]{
@@ -1508,7 +1560,7 @@ mod tests {
                 remaining_pct: None, remaining_amount: amount, disabled });
         }
         snapshot.antigravity.as_mut().unwrap().groups = vec![UsageGroup { id: None, name: None, windows }];
-        assert_eq!(snapshot.rings().iter().map(|row|row.label.as_str()).collect::<Vec<_>>(),["Argon · 每周","Gemini · 每周"]);
+        assert_eq!(snapshot.rings().iter().map(|row|row.label.as_str()).collect::<Vec<_>>(),["Gemini · 5 小时","Gemini · 每周"]);
         let details=snapshot_details(&snapshot);
         for row in ["Gemini · 5 小时：剩余 76%","Gemini · 每周：剩余 <1%","Argon · 每周：剩余 0%",
             "Claude / GPT · 5 小时：已停用","Claude / GPT · 每周：不可用","其他额度：剩余 42.5","AI 积分：12.5","重置时间未知"]{
@@ -1580,30 +1632,30 @@ pub(crate) const SIDE_QUOTA_BALANCE_H:f32=38.0;
 impl App {
     pub(crate) fn quota_side_items(&self)->Vec<(usize,f32)>{
         self.quota_bar_indices().into_iter().map(|i|{
-            let balance=self.quota.config.accounts[i].provider.balance();
+            let balance=self.quota.shows_balance(&self.quota.config.accounts[i]);
             (i,if balance{SIDE_QUOTA_BALANCE_H}else{SIDE_QUOTA_RING_H})
         }).collect()
     }
 
     pub(crate) fn draw_quota_side(&mut self,c:&Card,cx:f32,mid:f32,height:f32,i:usize){
-        let Some(a)=self.quota.config.accounts.get(i).cloned() else{return};
-        let snapshot=self.quota.rows.get(&a.id).and_then(|r|r.as_ref().ok()).cloned();
+        let Some(a)=self.quota.config.accounts.get(i) else{return};
+        let snapshot=self.quota.rows.get(&a.id).and_then(|r|r.as_ref().ok());
         let summary;
-        if a.provider.balance(){
+        if self.quota.shows_balance(a){
             let icon_y=mid-7.0;
-            if a.provider!=Provider::DeepSeek{account_logo(c,a.provider,self.quota.config.relay_icon(&a),cx,icon_y,20.0);}else{deepseek_badge(c,self.quota_badge_skin(),cx,icon_y,22.0);}
+            if a.provider!=Provider::DeepSeek{account_logo(c,a.provider,self.quota.config.relay_icon(a),cx,icon_y,20.0);}else{deepseek_badge(c,self.quota_badge_skin(),cx,icon_y,22.0);}
             let loading=self.quota.balance_loading(&a.id);let stale=self.quota.stale.contains_key(&a.id);
             if stale||(!loading&&snapshot.is_none()){
                 c.circle(cx+8.0,icon_y+8.0,3.6,Color32::BLACK);
                 c.circle(cx+8.0,icon_y+8.0,2.4,Color32::from_rgb(240,165,84));
             }
             if let Some(text)=self.quota.balance_text(&a.id){
-                let wallet=snapshot.as_ref().and_then(|s|s.wallet.as_ref());
+                let wallet=snapshot.and_then(|s|s.wallet.as_ref());
                 let color=if stale{theme::GRAY}else if wallet.is_some_and(|w|!w.available||w.primary().total<=0.0){Color32::from_rgb(255,166,77)}else{theme::WHITE};
                 // 竖向胶囊只有 34 点宽：用更短的写法（最多约 4 位有效字符），放不下再缩小字号。
                 let short=if self.quota.config.balance_decimals.is_some() && c.text_w(&text,7.5,W::Bold)<=34.0 {
                     text.clone()
-                }else{snapshot.as_ref().and_then(|s|s.wallet.as_ref().map(|w|side_amount(w.primary().total,w.primary().symbol()))
+                }else{snapshot.and_then(|s|s.wallet.as_ref().map(|w|side_amount(w.primary().total,w.primary().symbol()))
                     .or_else(||s.credits.as_ref().map(|c|side_amount(c.remaining,""))).or_else(||s.relay.as_ref().map(|_|text.split(" · ").next().unwrap_or(crate::tr!("未知", "Unknown")).to_owned()))).unwrap_or_else(||text.clone())};
                 let size=[9.5,8.5,7.5].into_iter().find(|&size|c.text_w(&short,size,W::Bold)<=34.0).unwrap_or(7.5);
                 let shown=c.fit(&short,size,W::Bold,34.0);
@@ -1616,13 +1668,17 @@ impl App {
                 summary=crate::tr!("正在更新", "Updating").into();
             }else{summary=crate::tr!("余额暂不可用", "Balance unavailable").into();}
         }else{
-            ring(c,&a,snapshot.as_ref(),cx,mid,26.0,accent_colors(&self.quota.config,&a));
+            ring(c,a,snapshot,cx,mid,26.0,&self.quota.config);
             let mut same=self.quota.config.accounts.iter().filter(|other|other.provider==a.provider && other.enabled);
             if same.clone().count()>1{let n=same.position(|other|other.id==a.id).unwrap_or(0)+1;c.circle(cx+10.0,mid+9.0,4.5,Color32::from_gray(225));c.text(cx+10.0,mid+11.8,&n.to_string(),6.5,W::Bold,Color32::BLACK,H::Center);}
-            summary=self.quota_ring_summary(&a,snapshot.as_ref());
+            summary=self.quota_ring_summary(a,snapshot);
         }
         let hit=c.hit(cx-17.0,mid-height/2.0,34.0,height,("quota-side",&a.id));
+        if self.settings.hover_switch_pages && !self.open && c.live && hit.interact_rect.is_positive() {
+            self.hover_page_rects.push((self.settings.dock,false,hit.interact_rect,crate::hover_navigation::HoverTarget::Quota(a.id.clone())));
+        }
         if bar_tooltip(hit,format!("{} · {}\n{}",a.provider.display_name(),a.alias,summary)).clicked(){
+            self.quota.hover_account=None;
             #[cfg(feature = "sdk-js")]
             {self.quota.selected_plugin=None;}
             self.quota.config.selected=a.id.clone();self.quota.config.save();self.show_page(6);

@@ -5,8 +5,7 @@ import sys
 from collections import Counter, defaultdict
 
 
-def parse(body):
-    lines = body.strip().splitlines()
+def parse_block(lines):
     if len(lines) != 4 or lines[1] != "~~~json" or lines[3] != "~~~" or len(lines[2]) > 2048:
         return None
     try:
@@ -33,14 +32,19 @@ def parse(body):
     return row if row["model"] else None
 
 
+def reports(comments):
+    # 一条评论可以包含说明和多台设备，仅提取带独立版本标题的报告块。
+    for comment in comments:
+        lines = (comment.get("body") or "").strip().splitlines()
+        for i, line in enumerate(lines):
+            if re.fullmatch(r"岛仔无线适配 v1(?:\s.*)?", line):
+                yield comment, parse_block(lines[i:i + 4])
+
+
 def summary(comments):
     groups, models = defaultdict(dict), defaultdict(set)
     invalid = 0
-    for comment in comments:
-        body = comment.get("body") or ""
-        if not body.strip().startswith("岛仔无线适配 v1"):
-            continue
-        row = parse(body)
+    for comment, row in reports(comments):
         author = (comment.get("user") or {}).get("id")
         if not row or not author:
             invalid += 1

@@ -208,9 +208,11 @@ impl State {
     }
     pub fn devices(&self,now:Instant)->Vec<Device> {
         let mut devices:Vec<_>=self.entries.iter().filter(|e|e.kind!=DeviceKind::Phone).map(|e|{
+            // ATK A87Pro 的蓝牙电池服务可能与系统电量不一致，优先采用有效的系统读数。
+            let preferred=if e.name.trim().eq_ignore_ascii_case("ATK A87Pro") {BatterySource::Windows} else {BatterySource::Gatt};
             let reading=e.readings.iter().filter(|r|r.active).map(|r|&r.value).max_by_key(|r|{
                 let fresh=r.fresh&&now.saturating_duration_since(r.observed)<=r.fresh_for;
-                (fresh,fresh&&r.source==BatterySource::Gatt,r.observed)
+                (fresh,fresh&&r.source==preferred,r.observed)
             }).cloned();
             Device{id:e.key.clone(),name:e.name.clone(),kind:e.kind,battery:reading.as_ref().map(|r|r.percent),reading,connected:e.connected,..Device::default()}
         }).collect();

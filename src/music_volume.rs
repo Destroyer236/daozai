@@ -46,14 +46,14 @@ impl Reader {
     }
 }
 
-fn executable(source:&str)->Option<String> {
+pub(crate) fn executable(source:&str)->Option<String> {
     let source=source.to_lowercase();
     match source.as_str() {
         "kugou"=>Some("kugou.exe".into()),
         // QQ 音乐 22.82 起系统媒体会话的身份名改为 Tencent.QQMusic。
         "qqmusic"|"tencent.qqmusic"=>Some("qqmusic.exe".into()),
-        "spotify"=>Some("spotify.exe".into()),
-        "汽水音乐"=>Some("sodamusic.exe".into()),
+        "spotify"|"spotifymusic"=>Some("spotify.exe".into()),
+        "汽水音乐"|"com.soda.music"=>Some("sodamusic.exe".into()),
         _ if source.ends_with(".exe") && !source.contains(['\\','/'])=>Some(source),
         _=>None,
     }
@@ -61,25 +61,15 @@ fn executable(source:&str)->Option<String> {
 
 #[cfg(windows)]
 mod platform {
-    use windows::{core::{Interface,PWSTR},Win32::{
-        Foundation::CloseHandle,
+    use windows::{core::Interface,Win32::{
         Media::Audio::{AudioSessionStateExpired,IAudioSessionControl2,IAudioSessionManager2,IMMDeviceEnumerator,ISimpleAudioVolume,MMDeviceEnumerator,DEVICE_STATE_ACTIVE,eRender},
-        Storage::Packaging::Appx::GetApplicationUserModelId,
-        System::{Com::{CoCreateInstance,CoInitializeEx,CLSCTX_ALL,COINIT_MULTITHREADED},Threading::{OpenProcess,PROCESS_QUERY_LIMITED_INFORMATION}},
+        System::Com::{CoCreateInstance,CoInitializeEx,CLSCTX_ALL,COINIT_MULTITHREADED},
     }};
 
     fn matches(pid:u32,source:&str)->bool {
         if source.eq_ignore_ascii_case("kwmusic.exe") && crate::smtc::player_process::image_is(pid,"KwService.exe"){return crate::smtc::kuwo::is_service(pid);}
         if let Some(exe)=super::executable(source){return crate::smtc::player_process::image_is(pid,&exe);}
-        if pid==0 || !source.contains('!'){return false;}
-        unsafe {
-            let Ok(process)=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid) else{return false;};
-            let mut id=[0u16;512];let mut length=id.len() as u32;
-            let result=GetApplicationUserModelId(process,&mut length,PWSTR(id.as_mut_ptr()));
-            let _=CloseHandle(process);
-            result.is_ok() && length>0 && (length as usize)<=id.len()
-                && String::from_utf16_lossy(&id[..length as usize-1]).eq_ignore_ascii_case(source)
-        }
+        crate::smtc::player_process::app_id_is(pid,source)
     }
 
     pub fn sessions(source:&str)->Vec<ISimpleAudioVolume> {
@@ -158,7 +148,8 @@ mod tests {
     use super::*;
     #[test]
     fn player_names_require_an_exact_executable_or_packaged_identity(){
-        for (source,exe) in [("QQMusic.exe","qqmusic.exe"),("Tencent.QQMusic","qqmusic.exe"),("kugou","kugou.exe"),("汽水音乐","sodamusic.exe")]{assert_eq!(executable(source).as_deref(),Some(exe));}
+        for (source,exe) in [("QQMusic.exe","qqmusic.exe"),("Tencent.QQMusic","qqmusic.exe"),("kugou","kugou.exe"),("汽水音乐","sodamusic.exe"),
+            ("com.soda.music","sodamusic.exe"),("SpotifyMusic","spotify.exe")]{assert_eq!(executable(source).as_deref(),Some(exe));}
         for source in ["","music","QQMusic.exe.bak",r"C:\QQMusic.exe","SpotifyAB.SpotifyMusic_123!Spotify"]{assert_eq!(executable(source),None);}
     }
     #[test]

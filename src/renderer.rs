@@ -41,7 +41,7 @@ fn apply_backend_fallback() -> Option<String> {
     let detail = std::fs::read_to_string(&path).ok()?;
     let _ = std::fs::remove_file(&path);
     let mut settings = crate::model::Settings::load();
-    let lens = settings.skin == crate::model::Skin::GlassLens;
+    let lens = settings.skin.is_lens();
     if !lens && (!settings.render_compat || compat_prefers_vulkan()) { return None; }
     // 玻璃透镜离不开 Direct3D 12，内存失控后换成外观相近的毛玻璃，避免反复重启。
     if lens { settings.skin = crate::model::Skin::GlassDark; }

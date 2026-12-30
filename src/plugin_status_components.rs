@@ -368,8 +368,7 @@ mod tests {
                                 draw_status_page(
                                     &c,
                                     "printer",
-                                    Some(&status),
-                                    StatusHealth::Ready,
+                                    &status,
                                     Some(&layout),
                                     backdrop,
                                     false,

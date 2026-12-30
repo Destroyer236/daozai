@@ -22,7 +22,7 @@ fn time_island_agenda_merges_overlaps_all_day_and_unscheduled_tasks() {
     let mut app = app(&egui::Context::default());
     let day = Local.with_ymd_and_hms(2026, 10, 28, 0, 0, 0).single().unwrap().timestamp();
     let now = day + 9 * 3600;
-    let event = |title: &str, hour: i64, end: Option<i64>| crate::mail::Meeting {
+    let event = |title: &str, hour: i64, end: Option<i64>| crate::mail::Meeting {join:None,
         title: title.into(),
         uid: title.into(),
         start: day + hour * 3600,

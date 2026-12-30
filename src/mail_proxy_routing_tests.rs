@@ -103,9 +103,25 @@ fn gmail_proxy_routes_connection_test_background_mail_and_management() {
     service.sync(&[], 120);
     server.join().unwrap();
 
+    for (provider,host) in [(Provider::Qq,"imap.qq.com"),(Provider::Mail163,"imap.163.com"),(Provider::Custom,"imap.example.org")]{
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        *TEST_PROXY.lock().unwrap()=Some(format!("http://{}",listener.local_addr().unwrap()));
+        let server=std::thread::spawn(move||{
+            let (mut socket,_)=listener.accept().unwrap();
+            let mut line=String::new();
+            BufReader::new(&socket).read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(),format!("CONNECT {host}:993 HTTP/1.1"));
+            socket.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n").unwrap();
+        });
+        let routed=Account{provider,custom:Some(CustomImap{host:host.into(),port:993,username:"test".into()}),..account.clone()};
+        assert!(net::probe(&routed,password).unwrap_err().contains("407"));
+        server.join().unwrap();
+    }
+
     let direct = TcpListener::bind("127.0.0.1:0").unwrap();
     let custom = Account {
         provider: Provider::Custom,
+        use_windows_proxy: false,
         custom: Some(CustomImap { host: "127.0.0.1".into(), port: direct.local_addr().unwrap().port(), username: "test".into() }),
         ..account
     };

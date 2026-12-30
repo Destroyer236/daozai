@@ -227,7 +227,7 @@ fn collection_for(path: &[u16], interface: Option<u8>) -> Option<Collection> {
 }
 
 fn supported_usage(page: u16, usage: u16, interface: Option<u8>) -> bool {
-    // Cloud III S 的实测输入报告位于接口 3 的这一个集合；英菲克 IN10 的电量广播位于接口 2。两者均只允许读取。
+    // 两个非厂商集合默认只读。Cloud III S 06BE 的电量查询单独校验设备和报告。
     page >= 0xff00
         || (page, usage, interface) == (0x01c0, 0x0001, Some(3))
         || (page, usage, interface) == (0x000a, 0x0000, Some(2))
@@ -293,7 +293,30 @@ pub(super) struct Handle {
     feature_len: usize,
 }
 
+fn cloud_iii_s_06be_control(instance: &str, interface: Option<u8>, caps: &HIDP_CAPS) -> bool {
+    instance.starts_with(r"usb:USB\VID_03F0&PID_06BE\")
+        && interface == Some(3)
+        && (caps.UsagePage, caps.Usage) == (0x01c0, 1)
+        && caps.InputReportByteLength == 64
+        && caps.OutputReportByteLength == 64
+}
+
 impl Collection {
+    // 06BE 的 0x0C 查询与回复均在 01C0:0001，普通 open() 对此集合仍只读。
+    pub(super) fn open_cloud_iii_s_06be(&self, instance: &str) -> Option<Handle> {
+        let mut caps = HIDP_CAPS::default();
+        if unsafe { HidP_GetCaps(self.preparsed.0, &mut caps) } != HIDP_STATUS_SUCCESS
+            || !cloud_iii_s_06be_control(instance, self.interface, &caps)
+            || !self.has_report(HidP_Input, 0x0c, 64)
+            || !self.has_report(HidP_Output, 0x0c, 64)
+        {
+            return None;
+        }
+        let mut handle = self.open_with_access((GENERIC_READ | GENERIC_WRITE).0)?;
+        handle.output_len = usize::from(caps.OutputReportByteLength);
+        Some(handle)
+    }
+
     pub(super) fn supports_report(&self, id: u8, output: bool) -> bool {
         if output {
             self.has_report(HidP_Output, id, self.output_len)
@@ -457,6 +480,38 @@ impl Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_iii_s_output_is_limited_to_the_observed_06be_collection() {
+        let id = r"usb:USB\VID_03F0&PID_06BE\TEST";
+        let caps = HIDP_CAPS {
+            UsagePage: 0x01c0,
+            Usage: 1,
+            InputReportByteLength: 64,
+            OutputReportByteLength: 64,
+            ..Default::default()
+        };
+        assert!(cloud_iii_s_06be_control(id, Some(3), &caps));
+        for other in [
+            r"usb:USB\VID_03F0&PID_02CC\TEST",
+            r"usb:USB\VID_03F0&PID_06BE0\TEST",
+            r"usb:USB\VID_1234&PID_06BE\TEST",
+        ] {
+            assert!(!cloud_iii_s_06be_control(other, Some(3), &caps));
+        }
+        for interface in [None, Some(2)] {
+            assert!(!cloud_iii_s_06be_control(id, interface, &caps));
+        }
+        for other in [
+            HIDP_CAPS { UsagePage: 0xff13, ..caps },
+            HIDP_CAPS { Usage: 2, ..caps },
+            HIDP_CAPS { InputReportByteLength: 63, ..caps },
+            HIDP_CAPS { OutputReportByteLength: 0, ..caps },
+            HIDP_CAPS { OutputReportByteLength: 65, ..caps },
+        ] {
+            assert!(!cloud_iii_s_06be_control(id, Some(3), &other));
+        }
+    }
 
     #[test]
     fn hid_classification_requires_one_device_type() {

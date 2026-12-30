@@ -1,6 +1,6 @@
 [package]
 name = "daozai"
-version = "0.6.80"
+version = "0.6.82"
 edition = "2021"
 license = "MIT"
 description = "岛仔：Windows 顶部的桌面伙伴与信息岛"
@@ -27,7 +27,7 @@ required-features = ["record"]
 
 [features]
 record = []
-sdk-js = ["dep:ab_glyph"]
+sdk-js = []
 sdk-material = [
   "dep:bytemuck", "dep:pollster",
   "eframe/direct-composition",
@@ -43,18 +43,19 @@ imap = { path = "vendor/imap" }
 imap-proto = { path = "vendor/imap-proto" }
 eframe = { path = "vendor/eframe" }
 egui = { path = "vendor/egui" }
+epaint = { path = "vendor/epaint" }
 egui-wgpu = { path = "vendor/egui-wgpu" }
 egui-winit = { path = "vendor/egui-winit" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
 ureq = { path = "vendor/ureq" }
 
 [dependencies]
-ab_glyph = { version = "0.2", optional = true }
+ab_glyph = "0.2"
 eframe = { version = "0.31", default-features = false, features = ["glow", "wgpu", "default_fonts"] }
 egui_extras = { version = "0.31", default-features = false, features = ["svg", "image"] }
 svgtypes = "0.13"
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 base64 = "0.22"
 digest_auth = "0.3.1"
@@ -115,6 +116,7 @@ windows = { version = "0.58", features = [
   "Win32_System_Pipes",
   "Win32_System_RemoteDesktop",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Diagnostics_ProcessSnapshotting", "Win32_System_SystemServices",
   "Win32_System_Diagnostics_Debug",
   "Win32_Storage_FileSystem",
   "Win32_Storage_Packaging_Appx",
@@ -143,7 +145,7 @@ windows = { version = "0.58", features = [
   "Devices_Bluetooth", "Devices_Enumeration", "Devices_Bluetooth_GenericAttributeProfile",
   "Devices_Bluetooth_Advertisement", "Devices_Power", "Gaming_Input", "implement",
 ] }
-windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Devices_Display", "Win32_Security", "Win32_System_EventLog", "Win32_System_ProcessStatus"] }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinHttp", "Win32_Globalization", "Win32_Devices_Display", "Win32_Security", "Win32_System_EventLog", "Win32_System_ProcessStatus"] }
 # v0.5.5 邮件：IMAP 走系统 TLS，凭据进 Windows 凭据管理器。
 imap = "2.4"
 imap-proto = "0.10.2"
@@ -153,6 +155,10 @@ keyring = { version = "3", features = ["windows-native"] }
 [target.'cfg(windows)'.dev-dependencies]
 egui-wgpu = { version = "0.31", default-features = false, features = ["surface-test"] }
 pollster = "0.4"
+
+# 未优化的 MSVC 代码会让普通嵌套回调耗尽 128 KiB 脚本栈。
+[profile.dev.package.rquickjs-sys]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

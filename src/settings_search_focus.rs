@@ -3,7 +3,7 @@ use eframe::egui::{self, Rect};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Target {
     Language, OpenIsland, ClickThroughKey, Theme, Autostart, Fullscreen, FullscreenGame,
-    ExpandSpeed, AutoAvoid, IslandLyrics, ExpandedLyrics, LyricsOffset, BrowserAudio,
+    ExpandSpeed, HoverSwitchPages, AutoAvoid, IslandLyrics, ExpandedLyrics, LyricsOffset, BrowserAudio,
     #[cfg(feature="sdk-js")] LyricsPicker,
     #[cfg(feature="sdk-js")] IslandLyricStyle,
     #[cfg(feature="sdk-js")] ExpandedLyricStyle,
@@ -20,6 +20,7 @@ pub(crate) enum Target {
     WirelessBattery, IslandAlerts,
     #[cfg(windows)] TrayButton,
     #[cfg(windows)] MouseThrough,
+    OfficeMode,
     ClockTimeZone, TimeFormat, TimeOfDay, ClockSeconds, ResidentDate, CaptureExclusion,
     SystemStatus, InputLanguage, BluetoothConnections, WeChat, WeCom, Feishu, DingTalk,
     QqApps, NotificationText, SyncMailChanges, MailCheckInterval, AutomaticUpdates, CheckUpdates,

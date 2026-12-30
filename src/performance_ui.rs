@@ -844,7 +844,9 @@ impl App {
     pub(crate) fn performance_bar(&mut self, c: &Card, x: f32) {
         self.paint_performance_bar(c, x);
         let width = self.settings.performance_bar.width(self.live_performance_metrics(), &self.settings.performance_metric_order);
-        if crate::quota_ui::bar_tooltip(c.hit(x - width / 2., 0., width, 30., "performance-open"), crate::tr!("打开系统性能", "Open Performance").into())
+        let hit=c.hit(x-width/2.,0.,width,30.,"performance-open");
+        self.register_resident_hover_page(c,hit.interact_rect,crate::hover_navigation::HoverTarget::Page(PERFORMANCE_PAGE));
+        if crate::quota_ui::bar_tooltip(hit, crate::tr!("打开系统性能", "Open Performance").into())
             .clicked()
         {
             // 点常驻指标是重新打开：从设置里的起始页开始。
@@ -929,7 +931,9 @@ impl App {
             }
             BarStyle::Network => pair(c, top + 11., Metric::RATE_PAIRS[0]),
         }
-        if crate::quota_ui::bar_tooltip(c.hit(x - 16., y - height / 2., 32., height, "side-performance"), crate::tr!("打开系统性能", "Open Performance").into())
+        let hit=c.hit(x-16.,y-height/2.,32.,height,"side-performance");
+        self.register_resident_hover_page(c,hit.interact_rect,crate::hover_navigation::HoverTarget::Page(PERFORMANCE_PAGE));
+        if crate::quota_ui::bar_tooltip(hit, crate::tr!("打开系统性能", "Open Performance").into())
             .clicked()
         {
             // 点常驻指标是重新打开：从设置里的起始页开始。

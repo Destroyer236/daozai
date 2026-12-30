@@ -169,14 +169,30 @@ pub struct CustomImap { pub host:String, pub port:u16, pub username:String }
 impl Default for CustomImap {fn default()->Self{Self{host:String::new(),port:993,username:String::new()}}}
 impl Account {
     fn uses_windows_proxy(&self) -> bool {
-        self.provider == Provider::Gmail && self.use_windows_proxy
+        self.provider != Provider::Microsoft && self.use_windows_proxy
+    }
+
+    fn personal_microsoft_address(&self) -> bool {
+        let email=self.email.trim().to_ascii_lowercase();
+        let domain=email.rsplit_once('@').map(|(_,domain)|domain).unwrap_or("");
+        matches!(domain,"outlook.com"|"hotmail.com"|"live.com"|"msn.com")
+    }
+
+    pub(crate) fn webmail_home(&self) -> Option<&'static str> {
+        if self.custom.is_some() { return None; }
+        match self.provider {
+            Provider::Qq | Provider::Mail163 | Provider::Mail126 | Provider::Exmail => Some(self.provider.setup_link().1),
+            Provider::ICloud => Some("https://www.icloud.com/mail/"),
+            Provider::Gmail => Some("https://mail.google.com/"),
+            Provider::Microsoft if self.personal_microsoft_address() => Some("https://outlook.live.com/mail/"),
+            Provider::Microsoft => Some("https://outlook.office.com/mail/"),
+            Provider::Custom => None,
+        }
     }
 
     pub(crate) fn requires_microsoft_oauth(&self)->bool {
-        let email=self.email.trim().to_ascii_lowercase();
-        let domain=email.rsplit_once('@').map(|(_,domain)|domain).unwrap_or("");
         self.provider==Provider::Microsoft
-            || matches!(domain,"outlook.com"|"hotmail.com"|"live.com"|"msn.com")
+            || self.personal_microsoft_address()
             || self.provider==Provider::Custom && self.custom.as_ref().is_some_and(|custom|{
                 matches!(custom.host.trim().to_ascii_lowercase().as_str(),
                     "outlook.office365.com"|"imap-mail.outlook.com"|"outlook.live.com"|"imap.outlook.com")
@@ -314,7 +330,7 @@ pub fn decode_accounts(raw: &[u8]) -> Vec<Account> {
             Some(Account {
                 custom:a.get("custom").and_then(|c|Some(CustomImap{host:c.get("host")?.as_str()?.into(),port:u16::try_from(c.get("port")?.as_u64()?).ok()?,username:c.get("username").and_then(|u|u.as_str()).unwrap_or("").into()})),
                 provider,
-                use_windows_proxy: provider == Provider::Gmail && a.get("use_windows_proxy").and_then(|v| v.as_bool()).unwrap_or(false),
+                use_windows_proxy: provider != Provider::Microsoft && a.get(if provider==Provider::Gmail {"use_windows_proxy"}else{"imap_windows_proxy"}).and_then(|v| v.as_bool()).unwrap_or(false),
                 enabled: a.get("enabled").and_then(|e| e.as_bool()).unwrap_or(true),
                 email,
             })
@@ -327,7 +343,7 @@ pub fn encode_accounts(items: &[Account]) -> Vec<u8> {
         .iter()
         .map(|a| {
             let mut record = serde_json::json!({"email": a.email, "provider": a.provider.key(), "enabled": a.enabled,"custom":a.custom.as_ref().map(|c|serde_json::json!({"host":c.host,"port":c.port,"username":c.username}))});
-            if a.uses_windows_proxy() { record["use_windows_proxy"] = true.into(); }
+            if a.uses_windows_proxy() { record[if a.provider==Provider::Gmail {"use_windows_proxy"}else{"imap_windows_proxy"}] = true.into(); }
             record
         })
         .collect();
@@ -509,6 +525,8 @@ pub struct Meeting {
     pub at: String,
     /// iCalendar 的 `UID`；邮件和日历两条来源靠它 + 开始时间去重。
     pub uid: String,
+    /// 线上会议的入会链接，只保留已知会议服务的地址。
+    pub join: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -769,6 +787,7 @@ fn event_of(fields: &[(String, String)]) -> Option<Meeting> {
         .or_else(||all_day.then(||naive.date_naive().succ_opt()?.and_hms_opt(0,0,0)?.and_local_timezone(chrono::Local).earliest().map(|at|at.timestamp())).flatten());
     let title = get("SUMMARY").map(|v| ics_text(&v)).filter(|t| !t.is_empty()).unwrap_or_else(|| crate::tr!("会议", "Meeting").to_string());
     Some(Meeting {
+        join: crate::meeting_link::from_fields(fields),
         all_day,
         title,
         start: naive.timestamp(),
@@ -939,15 +958,11 @@ pub(crate) mod net {
             .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
             .build()
             .map_err(|e| crate::tr!("TLS 初始化失败：{e}", "Could not initialize TLS: {e}";))?;
-        let tcp = if account.provider == super::Provider::Gmail {
-            super::mail_proxy::connect(&host, port, account.uses_windows_proxy())?
-        } else {
-            TcpStream::connect((host.as_str(), port)).map_err(|e| crate::tr!("无法连接 {host}：{e}", "Could not connect to {host}: {e}";))?
-        };
+        let tcp = super::mail_proxy::connect(&host, port, account.uses_windows_proxy())?;
         let timeout = Some(Duration::from_secs(20));
         let _ = tcp.set_read_timeout(timeout);
         let _ = tcp.set_write_timeout(timeout);
-        let mut stream = tls.connect(&host, tcp).map_err(|e| crate::tr!("TLS 握手失败：{e}", "TLS handshake failed: {e}";))?;
+        let mut stream = tls.connect(&host, tcp).map_err(|e| super::mail_proxy::tls_error(port,&e.to_string()))?;
 
         // 1) 读问候，直到 "* OK" / "* PREAUTH"
         let mut greeting = Vec::new();
@@ -1062,7 +1077,7 @@ pub(crate) mod net {
 
     pub fn login_error(e: imap::Error) -> String {
         match e {
-            imap::Error::No(_) | imap::Error::Bad(_) => crate::tr!("登录被拒绝，请检查用户名、授权码和管理员的 IMAP/认证策略（不支持 OAuth-only）", "Login was rejected. Check your username, app password, and your administrator's IMAP and authentication policy. OAuth-only accounts are unsupported.").into(),
+            imap::Error::No(_) | imap::Error::Bad(_) => crate::tr!("登录被拒绝，请确认已开启 IMAP，并核对用户名、授权码和管理员的认证策略", "Login was rejected. Check your username, app password, and your administrator's IMAP and authentication policy. OAuth-only accounts are unsupported.").into(),
             imap::Error::Io(_) => crate::tr!("登录时网络连接中断，请重试", "The network connection dropped during login. Try again.").into(),
             _ => crate::tr!("IMAP 登录失败，请核对服务器及认证方式", "IMAP login failed. Check the server and authentication method.").into(),
         }
@@ -1972,6 +1987,15 @@ Content-Type: multipart/alternative; boundary=\"b\"\r\n\r\n\
     }
 
     #[test]
+    fn mail_proxy_explicit_selection_survives_restart_for_all_imap_accounts() {
+        for provider in Provider::ALL {
+            if provider == Provider::Microsoft {continue;}
+            let account=Account{email:"user@example.org".into(),provider,custom:None,enabled:true,use_windows_proxy:true};
+            assert_eq!(decode_accounts(&encode_accounts(std::slice::from_ref(&account))),vec![account]);
+        }
+    }
+
+    #[test]
     fn gmail_proxy_setting_is_per_account_and_legacy_defaults_to_direct() {
         let old_accounts = br#"[
             {"email":"old@gmail.com","provider":"gmail"},
@@ -2136,6 +2160,25 @@ END:VCALENDAR\r\n";
         assert!(meeting_of(all_day).unwrap().all_day);
         assert!(meeting_of("").is_none());
         assert!(meeting_of("会议时间：10月30日 14:30").is_none());
+    }
+
+    #[test]
+    fn webmail_home_uses_only_known_mail_sites() {
+        for (provider,email,expected) in [
+            (Provider::Qq,"a@qq.com","https://mail.qq.com/"),
+            (Provider::Mail163,"a@163.com","https://mail.163.com/"),
+            (Provider::Mail126,"a@126.com","https://mail.126.com/"),
+            (Provider::Exmail,"a@example.com","https://exmail.qq.com/"),
+            (Provider::Gmail,"a@gmail.com","https://mail.google.com/"),
+            (Provider::ICloud,"a@icloud.com","https://www.icloud.com/mail/"),
+            (Provider::Microsoft,"A@HOTMAIL.COM","https://outlook.live.com/mail/"),
+            (Provider::Microsoft,"a@example.com","https://outlook.office.com/mail/"),
+        ] {
+            let mut account=Account{email:email.into(),provider,custom:None,enabled:true,use_windows_proxy:false};
+            assert_eq!(account.webmail_home(),Some(expected));
+            account.custom=Some(CustomImap::default());
+            assert!(account.webmail_home().is_none());
+        }
     }
 
     #[test]

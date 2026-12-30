@@ -34,3 +34,30 @@ class Reports(unittest.TestCase):
     def test_ignore_unrelated_posts(self):
         self.assertIn("有效 0", summary([{"body": "普通讨论"}]))
         self.assertIn("待复核", summary([comment(1)]))
+
+    def test_reports_with_notes_and_multiple_devices(self):
+        post = comment(1)
+        post["body"] = ("附加说明\n\n" + post["body"] + "\n另一个设备\n"
+                        + comment(1, "键盘", "missing", usb="1234:5678")["body"] + "\n@private")
+        report = summary([post])
+        self.assertIn("有效 2 条，格式异常 0", report)
+        self.assertIn("3837:1018", report)
+        self.assertIn("1234:5678", report)
+        self.assertNotIn("@private", report)
+        self.assertEqual(report.count("issuecomment-1001"), 2)
+
+    def test_invalid_block_does_not_hide_next_report_or_reset_deduplication(self):
+        post = comment(1, serial="secret")
+        post["body"] += "\n" + comment(1, result="missing")["body"]
+        report = summary([comment(1), post])
+        self.assertIn("有效 1 条，格式异常 1", report)
+        self.assertIn("0 / 0 / 1 / 0", report)
+        self.assertNotIn("secret", report)
+
+    def test_header_must_be_v1_and_not_quoted(self):
+        post = comment(1)
+        body = post["body"]
+        post["body"] = "> " + body + "\n" + body.replace("v1", "v10")
+        self.assertIn("有效 0 条，格式异常 0", summary([post]))
+        post["body"] = body.replace("v1", "v1  用户说明") + "\n岛仔无线适配 v1"
+        self.assertIn("有效 1 条，格式异常 1", summary([post]))

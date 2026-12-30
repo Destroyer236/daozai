@@ -35,11 +35,6 @@ fn used_percent(limit: &Value) -> Option<f64> {
     }).filter(|used| used.is_finite())
 }
 
-/// 接口里的时间可能是微秒/毫秒整数，也可能是 0（表示没有下个周期边界）。
-fn timestamp(value: &Value) -> Option<i64> {
-    integer(value).filter(|time| *time > 0).map(|time| if time >= 100_000_000_000 { time / 1000 } else { time })
-}
-
 fn window(limit: &Value) -> Option<Window> {
     let seconds = match integer(&limit["window_type"])? {
         1 => Some(18000),
@@ -48,11 +43,19 @@ fn window(limit: &Value) -> Option<Window> {
         _ => return None,
     };
     let used = used_percent(limit)?;
-    let end = timestamp(&limit["end_time"]);
+    // 接口里的时间可能是微秒/毫秒整数，也可能是 0（表示没有下个周期边界）。
+    let reset = seconds.and_then(|_| integer(&limit["end_time"])).filter(|time| *time > 0)
+        .map(|time| if time >= 100_000_000_000 { time / 1000 } else { time });
     // end_time 为 0 表示这个周期还没开始：豆包官网写的是“开始使用后计时”，不是固定重置时间。
-    let starts_on_use = seconds.is_some() && end.is_none();
+    let starts_on_use = seconds.is_some() && reset.is_none();
     let label = match seconds { Some(18000) => "5 小时", Some(604800) => "本周", _ => "其他额度" };
-    Some(Window{starts_on_use,label: label.into(), seconds, remaining: (100.0 - used).clamp(0.0, 100.0) as f32, reset: end, amount: None })
+    // 接口可能同时返回不同口径的百分比和点数。只展示能对上的点数，允许整数百分比舍入。
+    let amount = amount(&limit["total_amount"]).zip(amount(&limit["used_amount"]))
+        .filter(|&(total, spent)| (0.01..=9_007_199_254_740_991.0).contains(&total)
+            && (total == spent || total - spent >= 0.005) && (used < 100.0 || spent == total)
+            && (spent / total * 100.0 - used).abs() <= 0.5)
+        .map(|(total, spent)| super::Amount::new(total - spent, total));
+    Some(Window { starts_on_use, label: label.into(), seconds, remaining: (100.0 - used).clamp(0.0, 100.0) as f32, reset, amount })
 }
 
 pub fn parse(value: &Value) -> Result<Snapshot, String> {
@@ -73,7 +76,9 @@ pub fn parse(value: &Value) -> Result<Snapshot, String> {
                     window.label = if window.seconds.is_some() { format!("活动 · {}", window.label) } else { "活动额度".into() };
                 }
                 if let Some(name) = group["feature_group_name"].as_str().map(str::trim).filter(|name| !name.is_empty()) {
-                    window.label = format!("{name} · {}", window.label);
+                    window.label = if window.label == "活动额度" && name.ends_with("额度") {
+                        name.to_owned()
+                    } else { format!("{name} · {}", window.label) };
                 }
                 if section == "incentive_quota_section" || integer(&limit["window_type"]) == Some(3) {
                     extra.push(window);

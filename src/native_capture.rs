@@ -1,8 +1,11 @@
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    GetWindowDisplayAffinity, IsWindowVisible, SetWindowDisplayAffinity, SetWindowPos,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE,
 };
 
 #[link(name = "ntdll")]
@@ -39,27 +42,47 @@ pub(super) struct Exclusion {
     active: bool,
     clear_pending: bool,
     error: Option<String>,
+    checked_at: Option<Instant>,
+    #[cfg(feature = "sdk-material")]
+    backdrop_dirty: bool,
+}
+
+fn affinity(target: Target) -> windows::core::Result<u32> {
+    let mut value = 0;
+    unsafe { GetWindowDisplayAffinity(target.hwnd, &mut value)? };
+    Ok(value)
 }
 
 fn apply_system(target: Target, enabled: bool) -> Result<(), String> {
-    let affinity = if enabled {
-        WDA_EXCLUDEFROMCAPTURE
-    } else {
-        WDA_NONE
+    let desired = if enabled { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    let write = |value| unsafe { SetWindowDisplayAffinity(target.hwnd, value) };
+    let apply = || -> windows::core::Result<Option<u32>> {
+        if !enabled || affinity(target).unwrap_or(WDA_NONE.0) == WDA_NONE.0 {
+            write(desired)?;
+            let observed = affinity(target).ok();
+            if !enabled || observed != Some(WDA_MONITOR.0) { return Ok(observed); }
+        }
+        // 从黑色遮罩直接切到排除时，系统可能回读 0x11，合成器却仍在画黑块。
+        // 清除旧标记时临时隐藏该窗口，避免录到中间帧；保留原可见性、焦点和层级。
+        let visible = unsafe { IsWindowVisible(target.hwnd) }.as_bool();
+        let show = |flag| unsafe {
+            SetWindowPos(target.hwnd, None, 0, 0, 0, 0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | flag)
+        };
+        if visible { show(SWP_HIDEWINDOW)?; }
+        let result = write(WDA_NONE).and_then(|_| write(desired));
+        if visible { show(SWP_SHOWWINDOW)?; }
+        result?;
+        Ok(affinity(target).ok())
     };
-    unsafe { SetWindowDisplayAffinity(target.hwnd, affinity) }.map_err(|error| {
+    let observed = apply().map_err(|error| {
         let action = if enabled { "启用" } else { "取消" };
         format!("{}无法{action}截图排除（{}）", target.name, error.code())
     })?;
-    if !enabled {
-        // Some window types do not expose affinity for readback. A successful set
-        // is authoritative unless the readback succeeds and contradicts it.
-        let mut observed = 0;
-        if unsafe { GetWindowDisplayAffinity(target.hwnd, &mut observed) }.is_ok()
-            && observed != WDA_NONE.0
-        {
-            return Err(format!("{}仍被系统标记为不参与录制", target.name));
-        }
+    // 部分窗口不支持回读，只在读到明确相反的结果时报错。
+    if observed.is_some_and(|value| value != desired.0) {
+        return Err(if enabled { format!("{}未能从截图和录屏中排除", target.name) }
+            else { format!("{}仍被系统标记为不参与录制", target.name) });
     }
     Ok(())
 }
@@ -80,6 +103,25 @@ fn clear(
 }
 
 impl Exclusion {
+    pub(super) fn recheck(&mut self, now: Instant, targets: Targets) {
+        // 常规隐藏也要处理系统重置的窗口标记。只借用已有的刷新，不额外唤醒岛仔。
+        if !self.active || self.checked_at.is_some_and(|at| now.duration_since(at) < Duration::from_secs(2)) {
+            return;
+        }
+        self.checked_at = Some(now);
+        for target in targets.into_iter().flatten() {
+            if affinity(target).is_ok_and(|value| value != WDA_EXCLUDEFROMCAPTURE.0) {
+                if let Err(error) = apply_system(target, true) {
+                    self.rollback(error, targets.into_iter().flatten(), apply_system);
+                    return;
+                }
+                // 原生窗口先于材质更新，保留修复信号，让材质丢弃旧的抓屏帧。
+                #[cfg(feature = "sdk-material")]
+                { self.backdrop_dirty = true; }
+            }
+        }
+    }
+
     pub(super) fn set(&mut self, desired: bool, targets: Targets) {
         self.set_with(desired, targets, supported, apply_system);
     }
@@ -92,10 +134,9 @@ impl Exclusion {
     #[cfg(feature = "sdk-material")]
     pub(super) fn ensure(&mut self, targets: Targets) -> Result<bool, String> {
         self.ensure_with(targets, supported, |target| {
-            let mut affinity = 0;
-            unsafe { GetWindowDisplayAffinity(target.hwnd, &mut affinity) }
+            let value = affinity(target)
                 .map_err(|error| format!("{}无法读取截图排除（{}）", target.name, error.code()))?;
-            Ok(affinity == WDA_EXCLUDEFROMCAPTURE.0)
+            Ok(value == WDA_EXCLUDEFROMCAPTURE.0)
         }, apply_system)
     }
 
@@ -110,11 +151,11 @@ impl Exclusion {
         if let Some(error) = self.take_error() {
             return Err(error);
         }
+        let mut repaired = std::mem::take(&mut self.backdrop_dirty);
         if !self.active {
             self.set_with(true, targets, system_supported, apply);
             return self.take_error().map_or(Ok(true), Err);
         }
-        let mut repaired = false;
         for target in targets.into_iter().flatten() {
             let result = is_applied(target).and_then(|applied| {
                 if !applied {
@@ -280,6 +321,95 @@ mod tests {
             state.apply_to_targets(preference, targets, || true, write);
             assert_eq!(applied.get(), preference);
             assert_eq!(state.take_error(), None);
+        }
+    }
+
+    #[test]
+    fn capture_recheck_repairs_changed_windows_without_showing_hidden_layers() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        if !supported() { return; }
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, windows::core::w!("STATIC"), None,
+                WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+            let layer = Target { hwnd, name: "测试分层窗口" };
+            let targets = [None, Some(layer), None, None];
+            let mut state = Exclusion::default();
+            let start = Instant::now();
+            state.set(true, targets);
+            state.recheck(start, targets);
+            SetWindowDisplayAffinity(hwnd, WDA_NONE).unwrap();
+            SetWindowDisplayAffinity(hwnd, WDA_MONITOR).unwrap();
+            state.recheck(start + Duration::from_millis(16), targets);
+            assert_eq!(affinity(layer).unwrap(), WDA_MONITOR.0, "同一轮无需逐帧检查");
+            state.recheck(start + Duration::from_secs(3), targets);
+            assert_eq!(affinity(layer).unwrap(), WDA_EXCLUDEFROMCAPTURE.0);
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            #[cfg(feature = "sdk-material")]
+            {
+                assert_eq!(state.ensure(targets), Ok(true), "材质需要丢弃修复前的背景帧");
+                assert_eq!(state.ensure(targets), Ok(false), "窗口标记稳定后无需重复清空背景");
+            }
+            state.set(false, targets);
+            state.recheck(start + Duration::from_secs(6), targets);
+            assert_eq!(affinity(layer).unwrap(), WDA_NONE.0);
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "需要交互桌面，仅采样自建的纯色测试窗口"]
+    fn capture_exclusion_replaces_a_black_mask_with_the_background() {
+        use windows::Win32::{
+            Foundation::{COLORREF, POINT},
+            Graphics::{Dwm::DwmFlush, Gdi::{GetDC, GetPixel, ReleaseDC, UpdateWindow}},
+            UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+            UI::WindowsAndMessaging::*,
+        };
+        if !supported() { return; }
+        unsafe {
+            let dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let create = |style| CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, windows::core::w!("STATIC"), None,
+                WS_POPUP | WINDOW_STYLE(style), 160, 120, 48, 32, None, None, None, None,
+            ).unwrap();
+            let back = create(0x106); // SS_NOTIFY | SS_WHITERECT
+            let front = create(0x105); // SS_NOTIFY | SS_GRAYRECT
+            let point = POINT { x: 180, y: 136 };
+            let sample = |expected| {
+                let _ = UpdateWindow(expected);
+                DwmFlush().unwrap();
+                DwmFlush().unwrap();
+                assert_eq!(WindowFromPoint(point), expected);
+                let dc = GetDC(None);
+                let color = GetPixel(dc, point.x, point.y);
+                ReleaseDC(None, dc);
+                color
+            };
+            let _ = ShowWindow(back, SW_SHOWNOACTIVATE);
+            let background = sample(back);
+            let _ = ShowWindow(front, SW_SHOWNOACTIVATE);
+            SetWindowDisplayAffinity(front, WDA_MONITOR).unwrap();
+            let masked = sample(front);
+            let target = Target { hwnd: front, name: "测试窗口" };
+            apply_system(target, true).unwrap();
+            let hidden = sample(front);
+            apply_system(target, false).unwrap();
+            SetWindowDisplayAffinity(front, WDA_MONITOR).unwrap();
+            SetWindowDisplayAffinity(front, WDA_EXCLUDEFROMCAPTURE).unwrap();
+            assert_eq!(affinity(target).unwrap(), WDA_EXCLUDEFROMCAPTURE.0);
+            apply_system(target, true).unwrap();
+            let reapplied = sample(front);
+            apply_system(target, false).unwrap();
+            let visible = sample(front);
+            DestroyWindow(front).unwrap();
+            DestroyWindow(back).unwrap();
+            SetThreadDpiAwarenessContext(dpi);
+            assert_eq!(masked, COLORREF(0));
+            assert_ne!(background, masked);
+            assert_eq!(hidden, background, "截屏必须透出背景，回读属性正确仍可能残留黑块");
+            assert_eq!(reapplied, background, "重新应用排除也要清除旧的黑色遮罩");
+            assert_ne!(visible, background);
+            assert_ne!(visible, masked);
         }
     }
 

@@ -202,6 +202,7 @@ fn show_tooltip_at_dyn<'c, R>(
     let InnerResponse { inner, response } = Area::new(tooltip_area_id)
         .kind(UiKind::Popup)
         .order(Order::Tooltip)
+        .fade_in(false)
         .pivot(pivot)
         .fixed_pos(anchor)
         .default_width(ctx.style().spacing.tooltip_width)

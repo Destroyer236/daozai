@@ -141,6 +141,63 @@ fn same_title_with_other_version_or_artist_is_a_different_song(){
 }
 
 #[test]
+#[cfg(windows)]
+fn delayed_player_cache_does_not_clear_online_lyrics_or_restart_online_searches() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (source,id,late) in [("bodian_pc.exe",Some(27),false),("bodian_pc.exe",Some(27),true),("KwMusic.exe",None,false)] {
+        let mut h=H::new();
+        let (release,_)=busy(&mut h);
+        let mut track=song(source,"测试曲","测试歌手",150.0);
+        track.song_id=id;
+        showing(&mut h,&track,"[00:01]在线歌词");
+        lyrics_on(&mut h);
+        if !late {
+            h.app.ly.song_id=id;
+            h.app.ly.retry_at=Some(h.t);
+        }
+        h.frame(vec![]);
+        assert!(h.app.ly.pending.is_some());
+        assert_eq!(h.app.ly.song_id,id);
+        assert!(!h.app.ly.loading && h.app.ly.lyrics.as_ref().is_some_and(|l|l.lines[0].text=="在线歌词"),
+            "{source} 等待本机缓存时不能闪回加载状态");
+        finish(&mut h,release);
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn a_missing_song_rechecks_only_usable_player_caches_and_stops_at_the_limit() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (source,id,retry) in [("BODIAN_PC.exe",Some(27),true),("bodian_pc.exe",None,false),
+        ("kwmusic.exe",None,true),("Spotify.exe",None,false)] {
+        let mut h=H::new();
+        let (release,_)=busy(&mut h);
+        h.media=song(source,"测试曲","测试歌手",150.0);
+        h.media.song_id=id;
+        h.frame(vec![]);
+        lyrics_on(&mut h);
+        h.app.ly.key="测试曲|测试歌手|150".into();
+        h.app.ly.song_id=id;
+        for _ in 0..=12 {
+            let (tx,rx)=std::sync::mpsc::channel();
+            h.app.ly.pending=None;
+            h.app.ly.rx=Some(rx);
+            tx.send(Err(crate::lyrics::FetchError::NotFound)).unwrap();
+            h.frame(vec![]);
+            let Some(at)=h.app.ly.retry_at else{break;};
+            assert!((at-h.t-5.0).abs()<0.001);
+            h.t=at;
+            h.frame(vec![]);
+            assert!(h.app.ly.pending.is_some() && !h.app.ly.loading);
+            assert_eq!(h.app.ly.error,Some(crate::lyrics::FetchError::NotFound));
+        }
+        assert_eq!(h.app.ly.attempts,if retry{12}else{0},"{source}");
+        assert!(h.app.ly.retry_at.is_none());
+        finish(&mut h,release);
+    }
+}
+
+#[test]
 fn native_lyrics_polling_starts_on_switch_without_waiting_for_the_old_request(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     for source in ["汽水音乐","KuGou.exe"] {
@@ -332,6 +389,12 @@ fn composable_lyrics_style_draws_timed_segments_and_independent_static_surface()
     h.frame(vec![]);
     assert!(colors(&h).iter().any(|c|c.b()>0xE0 && c.r()<0x80),"completed measured segment");
     assert!(colors(&h).contains(&Color32::from_rgb(0xD1,0xD5,0xDB)),"unstarted measured segment");
+    h.app.ly.lyrics.as_mut().unwrap().lines[0].spans.clear();
+    h.frame(vec![]);
+    let line_colors=colors(&h);
+    assert!(line_colors.iter().any(|c|c.b()>0xE0 && c.r()<0x80),"普通逐行歌词应显示当前句的渐变色");
+    assert!(!line_colors.contains(&Color32::from_rgb(0xD1,0xD5,0xDB)));
+    assert!(h.app.ly.lyrics.as_ref().unwrap().lines[0].spans.is_empty());
     h.app.settings.island_lyric_style=false;
     h.frame(vec![]);
     assert!(!colors(&h).iter().any(|c|c.b()>0xE0 && c.r()<0x80));

@@ -28,6 +28,8 @@ const GANSS_GS3104T_PRO_RECEIVER: &str = "GANSS GS3104T Pro 2.4G 接收器";
 const GANSS_ES101T_RECEIVER: &str = "GANSS ES101T 2.4G 接收器";
 const SONIX_024F_RECEIVER: &str = "Sonix 2.4G 键盘接收器";
 const NUT108_RECEIVER: &str = "维咖 NUT108 2.4G 接收器";
+pub(super) const V98_PRO_RECEIVER: &str = "VGN V98 Pro 2.4G 接收器";
+pub(super) const V98_PRO_PRODUCT: &str = "VGN V98 PRO 2.4G Dongle";
 
 fn shared_receiver_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
@@ -41,7 +43,19 @@ fn shared_receiver_name(name: &str) -> bool {
         || (name.contains("键盘") && name.contains("鼠标"))
 }
 
-fn named_device_kind(name: &str) -> Option<DeviceKind> {
+// LIGHTSPEED 的硬件 ID 可复用，只接受接收器或配对设备明确报告的型号。
+pub(super) fn superlight_name(product: &str) -> Option<&'static str> {
+    match product.trim().to_ascii_lowercase().as_str() {
+        "pro x superlight 2" | "g pro x superlight 2" => Some("罗技 G PRO X SUPERLIGHT 2"),
+        "pro x superlight 2 dex" | "g pro x superlight 2 dex" => Some("罗技 G PRO X SUPERLIGHT 2 DEX"),
+        _ => None,
+    }
+}
+
+pub(super) fn named_device_kind(name: &str) -> Option<DeviceKind> {
+    if matches!(name, "罗技 G PRO X SUPERLIGHT 2" | "罗技 G PRO X SUPERLIGHT 2 DEX" | "前行者 X23 Pro 无线接收器") {
+        return Some(DeviceKind::Mouse);
+    }
     if shared_receiver_name(name) {
         return None;
     }
@@ -126,6 +140,7 @@ fn receiver_snapshot_with_metadata(
                         .to_ascii_lowercase()
                 };
                 match hardware {
+                    "VID_320F&PID_5088" if read_product().eq_ignore_ascii_case(V98_PRO_PRODUCT) => V98_PRO_RECEIVER,
                     "VID_0C45&PID_FEF9" if read_product() == "x87 v2" => {
                         "前行者 X87 V2 2.4G 接收器"
                     }
@@ -134,7 +149,7 @@ fn receiver_snapshot_with_metadata(
                     }
                     "VID_04F3&PID_026F" => match read_product().as_str() {
                         "mbf1000 pro" | "mofii mbf1000 pro" => "魔比风 MBF1000 Pro",
-                        "x23 pro" | "eweadn x23 pro" => "前行者 X23 Pro 无线接收器",
+                        "x23 pro" | "eweadn x23 pro" | "x23 pro receiver" => "前行者 X23 Pro 无线接收器",
                         _ => "04F3:026F 2.4G 鼠标接收器",
                     },
                     "VID_3554&PID_FB3E" => match read_product().as_str() {
@@ -179,10 +194,12 @@ fn receiver_snapshot_with_metadata(
                         "hw098sc-2" | "bow hw098sc-2" | "航世 hw098sc-2" => "航世 HW098SC-2 2.4G 接收器",
                         _ => listed,
                     },
+                    "VID_046D&PID_C54D" => superlight_name(&read_product()).unwrap_or(listed),
                     _ => listed,
                 }
             };
-            let receiver_icon_kind = named_device_kind(name)
+            let receiver_icon_kind = (name == V98_PRO_RECEIVER).then_some(DeviceKind::Keyboard)
+                .or_else(|| named_device_kind(name))
                 .or_else(|| product_name(&instance).as_deref().and_then(named_device_kind))
                 .or_else(|| {
                     if shared_receiver_name(name) { None } else { hid_kind(&instance) }
@@ -239,7 +256,7 @@ fn locate_usb_node(instance: &str) -> Option<u32> {
     (result == CR_SUCCESS).then_some(node)
 }
 
-fn usb_product_name(instance: &str) -> Option<String> {
+pub(super) fn usb_product_name(instance: &str) -> Option<String> {
     let node = locate_usb_node(instance)?;
     let mut text = [0u16; 128];
     let mut size = std::mem::size_of_val(&text) as u32;
@@ -394,6 +411,7 @@ pub(super) fn run(
 struct Enhancement {
     executable: Option<PathBuf>,
     worker: Option<halo_worker::Worker>,
+    pending_match: Option<Instant>,
     retiring: Option<(std::thread::JoinHandle<()>, Vec<halo_worker::Receiver>)>,
     targets: Vec<halo_worker::Receiver>,
     generation: u64,
@@ -450,14 +468,17 @@ impl Enhancement {
         if self.worker.is_none() && self.retry_after.is_none_or(|at| now >= at) {
             let path = self.executable.as_ref()?.clone();
             self.worker = halo_worker::Worker::spawn(path).ok();
-            self.retry_after = Some(now + Duration::from_secs(15));
+            self.retry_after = Some(self.pending_match.and_then(|start| super::match_retry(start, now))
+                .unwrap_or(now + Duration::from_secs(15)));
             if let Some(worker) = &self.worker {
                 worker.set_targets(self.generation, self.targets.clone());
             }
         }
-        self.worker
-            .as_ref()?
-            .snapshot(now)
+        let worker = self.worker.as_ref()?;
+        if let Some(start) = self.pending_match.take().filter(|start| now.saturating_duration_since(*start) < super::MATCH_WINDOW) {
+            worker.refresh(start);
+        }
+        worker.snapshot(now)
             .filter(|snapshot| snapshot.generation == self.generation)
     }
 }
@@ -574,6 +595,12 @@ pub(crate) struct Candidate {
     pub hid: Vec<String>,
 }
 
+// 仅在适配页按 USB 实际产品名和接口组合识别，不将同编号设备加入无线轮询。
+fn ocean_sound(vid: u16, pid: u16, product: &str, usages: &[(Option<u8>, u16, u16)]) -> bool {
+    (vid, pid) == (0x8888, 0x1717) && product.trim().eq_ignore_ascii_case("OceanSound MTM SUB")
+        && usages.contains(&(Some(2), 0x000c, 1)) && usages.contains(&(Some(3), 0xff00, 0x55aa))
+}
+
 fn match_candidates(
     instances: &[String],
     devices: &[Device],
@@ -608,8 +635,9 @@ fn match_candidates(
         let name = known.map(|device| device.name.clone())
             .or_else(|| usb_product_name(instance))
             .unwrap_or_else(|| "USB HID".into());
+        let recognized = known.is_some() || ocean_sound(receiver.vid, receiver.pid, &name, &usages);
         rows.push(Candidate {
-            id, name, known: known.is_some(), route, hid,
+            id, name, known: recognized, route, hid,
             usb: format!("{:04X}:{:04X}", receiver.vid, receiver.pid),
         });
     }
@@ -710,8 +738,9 @@ fn run_scans(
                 );
                 if let (Some(reply), true, Some(ids)) = (request, scanned, &instances) {
                     battery.refresh(now);
-                    if let Some(worker) = &enhancement.worker {
-                        worker.refresh();
+                    if !enhancement.targets.is_empty() {
+                        enhancement.retry_after = None;
+                        enhancement.pending_match = Some(now);
                     }
                     let _ = reply.send(match_candidates(ids, devices, &battery, &enhancement));
                 }
@@ -1212,6 +1241,12 @@ mod tests {
     #[test]
     fn wireless_mouse_and_keyboard_receivers_use_specific_identities() {
         for (hardware, product, expected) in [
+            ("04F3&PID_026F", "X23 Pro Receiver", "前行者 X23 Pro"),
+            ("04F3&PID_026F", "MBF1000 Pro", "魔比风 MBF1000 Pro"),
+            ("04F3&PID_026F", "2.4G Mouse", "04F3:026F"),
+            ("046D&PID_C54D", "PRO X SUPERLIGHT 2", "罗技 G PRO X SUPERLIGHT 2"),
+            ("046D&PID_C54D", "PRO X SUPERLIGHT 2 DEX", "罗技 G PRO X SUPERLIGHT 2 DEX"),
+            ("046D&PID_C54D", "USB Receiver", "罗技 LIGHTSPEED 接收器"),
             ("3554&PID_FA09", "Hi86 Keyboard", "LEOBOG Hi86"),
             ("3554&PID_FA09", "2.4G Wireless Receiver", "CompX"),
             ("3837&PID_1018", "MCHOSE A7 V3", "迈从 A7 V3"),
@@ -1252,6 +1287,34 @@ mod tests {
             });
             assert_eq!(devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), expected);
             assert!(devices.iter().all(|device| device.battery.is_none() && device.reading.is_none()));
+        }
+    }
+
+    #[test]
+    fn ocean_sound_requires_the_product_and_both_interfaces() {
+        let interfaces=[(Some(2),0x000c,1),(Some(3),0xff00,0x55aa)];
+        let name="OceanSound MTM SUB";
+        assert!(ocean_sound(0x8888,0x1717,name,&interfaces));
+        assert!(!ocean_sound(0x8888,0x1717,"USB Audio",&interfaces));
+        assert!(!ocean_sound(0x8888,0x1717,name,&interfaces[..1]));
+        assert!(!ocean_sound(0x8888,0x1718,name,&interfaces));
+        assert!(receiver_snapshot_with_product(None,[r"USB\VID_8888&PID_1717\TEST"],|_|Some(name.into())).is_empty());
+    }
+
+    #[test]
+    fn v98_pro_only_uses_the_matching_shared_receiver() {
+        let instance=r"USB\VID_320F&PID_5088\TEST";
+        let mut battery=usb_battery::Poller::new();
+        for (product,matched) in [
+            ("VGN V98 PRO 2.4G Dongle",true), ("VGN S99 2.4G Dongle",false),
+            ("VGN V98 PRO V4",false), ("VXE V87",false), ("",false),
+        ] {
+            let devices=receiver_snapshot_with_product(None,[instance],|_| Some(product.into()));
+            assert_eq!(devices[0].name,if matched {"VGN V98 Pro 2.4G 接收器"} else {"2.4G 键盘接收器"});
+            for enhanced in [false,true] {
+                battery.sync(&devices,None,Instant::now(),enhanced);
+                assert_eq!(battery.protocol(&devices[0].id).is_some(),matched);
+            }
         }
     }
 

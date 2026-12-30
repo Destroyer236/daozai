@@ -221,7 +221,9 @@ pub(crate) fn draw(card:&Card,position:Pos2,galley:Arc<egui::Galley>,map:&[(usiz
             for v in quad {
                 let x=((v.pos.x-glyph_left)/glyph_width).clamp(0.0,1.0);
                 let color=match surface.highlight.as_ref() {
-                    Some(h) if matches!(h.mode,Mode::Line) => gradient(&h.colors,(v.pos.x/galley.size().x.max(1.0)).clamp(0.0,1.0)),
+                    // 逐行歌词只给当前句着色，不推测每个字的演唱时间。
+                    Some(h) if matches!(h.mode,Mode::Line) || (allow_motion && line.spans.is_empty()) =>
+                        gradient(&h.colors,(v.pos.x/galley.size().x.max(1.0)).clamp(0.0,1.0)),
                     Some(h) if allow_motion && seg.is_some() => {
                         let (done,l,r)=seg.unwrap();
                         let sample=if rtl {1.0-x}else{x};

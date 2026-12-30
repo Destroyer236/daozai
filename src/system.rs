@@ -1,5 +1,5 @@
 //! Windows 状态采样与经用户授权的通知读取。
-use std::collections::HashMap;
+use std::collections::{BTreeSet,HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -25,6 +25,7 @@ use windows::UI::Notifications::Management::{
 };
 use windows::UI::Notifications::{NotificationKinds, UserNotification, UserNotificationChangedEventArgs};
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+use windows::Networking::Connectivity::{NetworkInformation,NetworkStatusChangedEventHandler};
 
 #[path="notification_wake.rs"]
 pub(crate) mod notification_wake;
@@ -49,6 +50,50 @@ pub struct Observation {
     pub plugin_input_state: crate::input::PluginInputState,
 }
 
+// 事件可能成批到达，只在原有设备采样点合并查询。订阅失败时沿用原频率。
+struct NetworkWatch {
+    token:Option<EventRegistrationToken>,
+    changed:Arc<std::sync::atomic::AtomicBool>,
+    checked:crate::poll_clock::PollClock,
+}
+impl NetworkWatch {
+    fn start()->Self {
+        let changed=Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal=changed.clone();
+        let token=NetworkInformation::NetworkStatusChanged(&NetworkStatusChangedEventHandler::new(move |_|{
+            signal.store(true,std::sync::atomic::Ordering::Release);
+            Ok(())
+        })).ok();
+        Self{token,changed,checked:Default::default()}
+    }
+
+    fn due(&mut self)->bool {
+        if self.token.is_none() || self.changed.swap(false,std::sync::atomic::Ordering::AcqRel) || self.checked.ready(Duration::from_secs(15)) {
+            self.checked=crate::poll_clock::PollClock::now();
+            return true;
+        }
+        false
+    }
+}
+impl Drop for NetworkWatch {
+    fn drop(&mut self) {
+        if let Some(token)=self.token.take(){let _=NetworkInformation::RemoveNetworkStatusChanged(token);}
+    }
+}
+
+#[test]
+fn network_changes_are_coalesced_and_failed_subscription_keeps_polling(){
+    let mut watch=NetworkWatch{token:Some(Default::default()),changed:Arc::default(),checked:Default::default()};
+    let initial=watch.due();
+    let steady=watch.due();
+    for _ in 0..3 {watch.changed.store(true,std::sync::atomic::Ordering::Release);}
+    let change=watch.due();
+    let repeated=watch.due();
+    watch.token=None;
+    assert!(initial && !steady && change && !repeated);
+    assert!(watch.due() && watch.due());
+}
+
 /// 跨进程输入法查询和 COM 状态采样留在后台，只在状态改变时唤醒界面。
 pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::input::State>)->Receiver<Observation> {
     let(tx,rx)=mpsc::sync_channel(1);
@@ -63,6 +108,7 @@ pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::in
         let mut input_at=sampled;
         let mut controls_at=sampled;
         let mut meter=None;
+        let mut network=None;
         loop {
             if controls_at.ready(Duration::from_millis(100)) {
                 controls_at=crate::poll_clock::PollClock::now();
@@ -79,6 +125,7 @@ pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::in
             }
             if sampled.ready(Duration::from_millis(500)){
                 current.system.refresh_devices(&mut meter);
+                if network.get_or_insert_with(NetworkWatch::start).due(){current.system.refresh_network();}
                 sampled=crate::poll_clock::PollClock::now();
             }
             // 音量单独采样，复用默认端点，避免频繁查询网络、锁定键和音频设备。
@@ -107,6 +154,7 @@ impl Snapshot {
         let mut state=Self::default();
         let mut meter=None;
         state.refresh_devices(&mut meter);
+        state.refresh_network();
         state.sample_volume(&mut meter);
         state
     }
@@ -122,18 +170,21 @@ impl Snapshot {
             if meter.is_none() || audio_endpoint.is_none() || self.audio_endpoint!=audio_endpoint {
                 *meter=device.and_then(|d|d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL,None).ok());
             }
-            let profile=windows::Networking::Connectivity::NetworkInformation::GetInternetConnectionProfile().ok();
-            let network=profile.as_ref().and_then(|p|p.GetNetworkConnectivityLevel().ok()).is_some_and(|v|v==windows::Networking::Connectivity::NetworkConnectivityLevel::InternetAccess);
-            let network_kind=profile.as_ref().map(|p| {
-                if p.IsWlanConnectionProfile().unwrap_or(false){NetworkKind::Wifi}
-                else if p.NetworkAdapter().ok().and_then(|a|a.IanaInterfaceType().ok())==Some(6){NetworkKind::Ethernet}
-                else{NetworkKind::Other}
-            }).unwrap_or_default();
             // 采样线程没有窗口循环，先检查自己的消息队列，再读取三个锁定键的切换位。
             let _=PeekMessageW(&mut MSG::default(),None,WM_KEYFIRST,WM_KEYLAST,PM_NOREMOVE);
             let toggled=|key:windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY|GetKeyState(i32::from(key.0))&1!=0;
-            *self=Self{volume:None,audio_endpoint,network,network_kind,caps:toggled(VK_CAPITAL),num:toggled(VK_NUMLOCK),scroll:toggled(VK_SCROLL)};
+            *self=Self{volume:None,audio_endpoint,caps:toggled(VK_CAPITAL),num:toggled(VK_NUMLOCK),scroll:toggled(VK_SCROLL),..*self};
         }
+    }
+
+    fn refresh_network(&mut self) {
+        let profile=NetworkInformation::GetInternetConnectionProfile().ok();
+        self.network=profile.as_ref().and_then(|p|p.GetNetworkConnectivityLevel().ok()).is_some_and(|v|v==windows::Networking::Connectivity::NetworkConnectivityLevel::InternetAccess);
+        self.network_kind=profile.as_ref().map(|p| {
+            if p.IsWlanConnectionProfile().unwrap_or(false){NetworkKind::Wifi}
+            else if p.NetworkAdapter().ok().and_then(|a|a.IanaInterfaceType().ok())==Some(6){NetworkKind::Ethernet}
+            else{NetworkKind::Other}
+        }).unwrap_or_default();
     }
 
     fn sample_volume(&mut self, meter:&mut Option<IAudioEndpointVolume>) {
@@ -718,9 +769,11 @@ unsafe fn avoidance_for_window(foreground:HWND,island:RECT,pid:u32,settings:&cra
 }
 
 pub enum Incoming {
+    Listening,
     Revoked,
     Status(String),
-    Message(String, String, String, Option<crate::messenger::Target>),
+    Message(String, String, String, Option<crate::messenger::Target>, Vec<crate::messenger::Target>),
+    Removed(crate::messenger::Unread),
 }
 #[path="toast_source.rs"]
 mod toast_source;
@@ -737,15 +790,41 @@ fn notification_identity(n:&UserNotification,number:u32,created:i64,known:Option
     let id=if id.is_empty(){name.clone()}else{id};
     (name,id)
 }
-fn notification_body(n: &UserNotification) -> Result<String> {
+#[cfg(feature = "sdk-js")]
+pub(crate) fn connect_plugin_wechat(ctx: eframe::egui::Context, previews: BTreeSet<String>) -> Result<Notifications> {
+    // 独立订阅只接收微信，常规任务栏提醒仍沿用原先的过滤规则。
+    connect_inner(ctx, crate::messenger::NotificationFilter::Only(crate::messenger::Messenger::Wechat), 0, Some(previews))
+}
+
+pub(crate) fn is_wechat_notification(n: &UserNotification) -> bool {
+    n.AppInfo().and_then(|info| info.AppUserModelId()).ok()
+        .and_then(|id| crate::messenger::Messenger::from_notification_id(&id.to_string())) == Some(crate::messenger::Messenger::Wechat)
+}
+
+fn notification_body(n: &UserNotification, previews: Option<&BTreeSet<String>>) -> Result<String> {
     let binding = n
         .Notification()?
         .Visual()?
         .GetBinding(&HSTRING::from("ToastGeneric"))?;
     let texts = binding.GetTextElements()?;
+    notification_text(texts.Size()?, previews, |i| Ok(texts.GetAt(i)?.Text()?.to_string()))
+}
+
+fn notification_text(count:u32, previews:Option<&BTreeSet<String>>, mut read:impl FnMut(u32)->Result<String>) -> Result<String> {
     let mut parts = vec![];
-    for i in 0..texts.Size()?.min(8) {
-        parts.push(texts.GetAt(i)?.Text()?.to_string().chars().take(300).collect::<String>());
+    if let Some(allowed) = previews {
+        // 先读标题。未经双重同意时不向 Windows 请求正文，仍可匹配标题和给出诊断。
+        if count < 2 {return Ok(String::new());}
+        let title = read(0)?;
+        let name = title.trim();
+        if name.is_empty() || title.contains(" · ") || title.chars().any(char::is_control) || name.chars().count()>80 {
+            return Ok(String::new());
+        }
+        if !allowed.contains(name) {return Ok(format!("{name} · 有新消息"));}
+        parts.push(name.to_string());
+    }
+    for i in parts.len() as u32..count.min(8) {
+        parts.push(read(i)?.chars().take(300).collect::<String>());
     }
     Ok(parts.join(" · "))
 }
@@ -844,6 +923,8 @@ impl Default for NotificationBaseline {
     }
 }
 impl NotificationBaseline {
+    // 专用订阅不处理连接前创建的项目，包括重连后才出现在系统列表中的旧通知。
+    fn admits(&self,scoped:bool,created:i64)->bool{!scoped || created>self.started}
     fn unchanged_other(&self,id:u32,created:i64)->Option<ToastVersion>{
         self.previous.as_ref()?.get(&id).copied().filter(|old|old.created==created && old.client.is_none() && old.body==ToastBody::Skipped)
     }
@@ -889,12 +970,13 @@ fn channel_status(client:crate::messenger::Messenger)->String{
 
 /// 必须由窗口线程发起权限请求，后台仅读取新增或更新的通知。
 pub fn connect(ctx:eframe::egui::Context,filter:crate::messenger::NotificationFilter) -> Result<Notifications> {
-    connect_inner(ctx,filter,crate::messenger::toast_suppression(&crate::model::Settings::default()))
+    connect_inner(ctx,filter,crate::messenger::toast_suppression(&crate::model::Settings::default()),None)
 }
 pub fn connect_with_settings(ctx:eframe::egui::Context,settings:&crate::model::Settings)->Result<Notifications>{
-    connect_inner(ctx,crate::messenger::NotificationFilter::for_settings(settings),crate::messenger::toast_suppression(settings))
+    connect_inner(ctx,crate::messenger::NotificationFilter::for_settings(settings),crate::messenger::toast_suppression(settings),None)
 }
-fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::NotificationFilter,mask:u8)->Result<Notifications>{
+fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::NotificationFilter,mask:u8,previews:Option<BTreeSet<String>>)->Result<Notifications>{
+    let scoped=previews.is_some();
     let baseline=NotificationBaseline::default();
     let listener = UserNotificationListener::Current()?;
     let request = listener.RequestAccessAsync()?;
@@ -934,7 +1016,7 @@ fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::Notification
             let channels=crate::messenger::Messenger::ALL.into_iter().filter(|client|client.adapter().capture==crate::messenger::Capture::SystemToast)
                 .filter(|client|filter.allows(client.adapter().notification_id)).map(channel_status).collect::<Vec<_>>().join("\n");
             let mut baseline=baseline;
-            let mut accounts=crate::messenger::ToastAccounts::default();accounts.sample();
+            let mut accounts=crate::messenger::ToastAccounts::default();if !scoped{accounts.sample();}
             let mut last_status=String::new();
             loop {
                 if stopped.is_signaled(){return Ok(());}
@@ -960,11 +1042,11 @@ fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::Notification
                         if status!=last_status{send(Incoming::Status(status.clone()));last_status=status;}
                         let retry_at = snapshot_retry.failed(Instant::now());
                         trace_notification_failure("snapshot", &error, Some(retry_at));
-                        if !wait_for_notification_refresh(&stopped,&change,subscription.is_some(),&mut log,&mut log_retry,Some(retry_at),||accounts.sample())?{return Ok(());}
+                        if !wait_for_notification_refresh(&stopped,&change,subscription.is_some(),&mut log,&mut log_retry,Some(retry_at),||if !scoped{accounts.sample()})?{return Ok(());}
                         continue;
                     }
                 };
-                accounts.sample();
+                if !scoped{accounts.sample();}
                 let mut current=HashMap::new();
                 let mut complete=true;
                 let mut messages=Vec::new();
@@ -972,40 +1054,47 @@ fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::Notification
                     let Ok(n)=items.GetAt(i) else{complete=false;continue};
                     let (Ok(number),Ok(created))=(n.Id(),n.CreationTime()) else{complete=false;continue};
                     let created=created.UniversalTime;
+                    if !baseline.admits(scoped,created) || scoped && !is_wechat_notification(&n) { continue; }
                     if let Some(old)=baseline.unchanged_other(number,created){current.insert(number,old);continue;}
                     let known=baseline.previous.as_ref().and_then(|old|old.get(&number)).filter(|old|old.created==created).and_then(|old|old.client);
                     let (app,id)=notification_identity(&n,number,created,known);
-                    // 微信只走任务栏事件，即使客户端同时发送系统通知也不读取其正文。
+                    // 普通任务栏提醒不读取微信正文。专用订阅只匹配明确的微信应用标识。
                     let client=crate::messenger::Messenger::from_notification_id(&id);
                     if !filter.allows(&id) || crate::messenger::suppresses_toast(&app,&id,worker_mask.load(std::sync::atomic::Ordering::Relaxed)){current.insert(number,ToastVersion::new(created,client,None));continue;}
                     let tracked=client.is_some();
                     // 已适配客户端同时检查正文变化；其他应用的启动历史不需要读取正文。
-                    let body=if tracked || baseline.previous.is_some() || created>baseline.started{notification_body(&n)}else{Ok(String::new())};
+                    let body=if tracked || baseline.previous.is_some() || created>baseline.started{notification_body(&n,previews.as_ref())}else{Ok(String::new())};
                     let (version,body)=baseline.observe(number,created,client,tracked,body);
                     current.insert(number,version);
                     if let Some(body)=body{
-                        let target=client.filter(|client|client.adapter().capture==crate::messenger::Capture::SystemToast).map(|client|(client,accounts.target(client,number,created)))
-                            .and_then(|(client,target)|{
-                                if target.is_none(){crate::messenger::windows::trace(format!("通知 {id}·创建 {created} 未能绑定 {} 账号",client.name()));}
-                                target
-                            });
-                        if !body.trim().is_empty(){messages.push((created,app,id,body,target));}
+                        if !body.trim().is_empty(){messages.push((created,number,app,id,body,client));}
                     }
                 }
-                baseline.finish(current,complete);
-                accounts.retain(|client,id,created|baseline.previous.as_ref().and_then(|items|items.get(&id)).is_some_and(|item|item.created==created && item.client==Some(client)));
+                // 同一批有多条 QQ 通知时，不能把一次闪动分配给多个账号的消息。
+                let single_qq=messages.iter().filter(|m|m.5==Some(crate::messenger::Messenger::Qq)).count()==1;
                 messages.sort_by_key(|item|item.0);
-                for (_,app,id,body,target) in messages {
-                    if !send(Incoming::Message(app,id,body,target)){return Ok(());}
+                let messages:Vec<_>=messages.into_iter().map(|(created,number,mut app,id,body,client)|{
+                    let (target,choices)=client.filter(|client|client.adapter().capture==crate::messenger::Capture::SystemToast)
+                        .map(|client|accounts.target(client,number,created,&mut app,single_qq)).unwrap_or_default();
+                    (app,id,body,target,choices)
+                }).collect();
+                baseline.finish(current,complete);
+                if complete {
+                    for unread in accounts.retain(|client,id,created|baseline.previous.as_ref().and_then(|items|items.get(&id)).is_some_and(|item|item.created==created && item.client==Some(client))){
+                        if !send(Incoming::Removed(unread)){return Ok(());}
+                    }
+                }
+                for (app,id,body,target,choices) in messages {
+                    if !send(Incoming::Message(app,id,body,target,choices)){return Ok(());}
                 }
                 let status=match filter{crate::messenger::NotificationFilter::Only(client)=>crate::tr!("仅监听 {} · {channels}", "Listening to {} only · {channels}";client.name()),crate::messenger::NotificationFilter::All=>crate::tr!("正在监听 Windows 通知 · 当前可见 {count} 条\n{channels}", "Listening to Windows notifications · Visible: {count}\n{channels}";)};
                 if status!=last_status {
-                    if !send(Incoming::Status(status.clone())){return Ok(());}
+                    if !send(if scoped { Incoming::Listening } else { Incoming::Status(status.clone()) }){return Ok(());}
                     last_status=status;
                 }
                 let retry_at = if complete { snapshot_retry = SNAPSHOT_RETRY; None }
                     else { Some(snapshot_retry.failed(Instant::now())) };
-                if !wait_for_notification_refresh(&stopped,&change,subscription.is_some(),&mut log,&mut log_retry,retry_at,||accounts.sample())?{return Ok(());}
+                if !wait_for_notification_refresh(&stopped,&change,subscription.is_some(),&mut log,&mut log_retry,retry_at,||if !scoped{accounts.sample()})?{return Ok(());}
             }
         };
         if let Err(e) = run() {
@@ -1225,6 +1314,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn notifications_wechat_scope_does_not_read_unselected_or_hidden_bodies() -> Result<()> {
+        let selected=BTreeSet::from([String::from("朋友甲")]);
+        for (scope,title,count) in [(BTreeSet::new(),"朋友甲",2),(selected.clone(),"朋友乙",2),(selected.clone(),"朋友甲 · 朋友乙",2),(selected.clone(),"朋友甲",1)]{
+            let text=notification_text(count,Some(&scope),|i|{
+                assert_eq!(i,0,"未许可的正文不应从 Windows 读取");
+                Ok(title.into())
+            })?;
+            assert!(!text.contains("私密"));
+            if count<2 || title.contains(" · ") {assert!(text.is_empty());}
+            else {assert!(text.starts_with(title));}
+        }
+        assert_eq!(notification_text(2,Some(&selected),|i| Ok(["朋友甲","明天见"][i as usize].into()))?,"朋友甲 · 明天见");
+        assert_eq!(notification_text(1,None,|_|Ok("普通提醒".into()))?,"普通提醒");
+        Ok(())
+    }
+    #[test]
+    fn notifications_wechat_scope_does_not_replay_delayed_history(){
+        let baseline=NotificationBaseline{previous:Some(HashMap::new()),started:100,primed:true};
+        for time in [99,100]{
+            assert!(baseline.admits(false,time));
+            assert!(!baseline.admits(true,time),"延迟出现的历史通知不能交给偏爱");
+        }
+        assert!(baseline.admits(true,101));
+    }
     #[test]
     fn notifications_skip_history_but_detect_reused_ids_and_updated_content(){
         let mut baseline=NotificationBaseline{primed:true,..Default::default()};

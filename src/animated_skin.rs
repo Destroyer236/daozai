@@ -25,6 +25,7 @@ pub(crate) fn draw(
             });
             draw_bubbles(painter, rect, radius, phase, brightness);
         }
+        Skin::Snow | Skin::Rain => crate::weather_skin::draw(painter, rect, radius, notch, skin, time, brightness, feather),
         _ => {}
     }
 }
@@ -58,13 +59,13 @@ fn draw_rain(painter: &egui::Painter, rect: Rect, radius: f32, time: f64, bright
     }
 }
 
-fn halo_coverage(rect: Rect, radius: f32, center: Pos2, halo: f32) -> f32 {
+pub(crate) fn halo_coverage(rect: Rect, radius: f32, center: Pos2, halo: f32) -> f32 {
     let corner = (center - rect.center()).abs() - (rect.size() * 0.5 - Vec2::splat(radius));
     let distance = corner.max(Vec2::ZERO).length() + corner.x.max(corner.y).min(0.0) - radius;
     ((-distance - halo) * 0.7).clamp(0.0, 1.0)
 }
 
-fn shade_body(
+pub(crate) fn shade_body(
     painter: &egui::Painter,
     rect: Rect,
     radius: f32,
@@ -200,7 +201,7 @@ fn particle(rect: Rect, index: u32, time: f64) -> (Pos2, f32, f32) {
     (pos2(x + drift * phase, y), radius, opacity)
 }
 
-fn noise(seed: u32) -> f32 {
+pub(crate) fn noise(seed: u32) -> f32 {
     let bits = seed.wrapping_add(1).wrapping_mul(0x9E37_79B9);
     let bits = (bits ^ (bits >> 16)).wrapping_mul(0x85EB_CA6B);
     (bits >> 8) as f32 / 16_777_216.0

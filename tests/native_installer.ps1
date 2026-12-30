@@ -60,10 +60,26 @@ try {
     Set-Content -LiteralPath (Join-Path $installed 'daozai.exe') -Value 'previous-version'
     Set-Content -LiteralPath (Join-Path $installed 'uninstall.ps1') -Value 'previous-uninstaller'
     Set-ItemProperty -LiteralPath $key -Name UninstallString -Value 'powershell.exe legacy-uninstall.ps1'
-    Run-Setup
+    Set-ItemProperty -LiteralPath $key -Name DisplayVersion -Value '9.8.6'
+    # 即使没有运行中的岛仔，扫描程序也可能暂时占用旧文件。
+    $oldExe = Join-Path $installed 'daozai.exe'
+    $before = (Get-FileHash -LiteralPath $oldExe).Hash
+    $lock = [IO.File]::Open($oldExe, 'Open', 'Read', 'Read')
+    try {
+        $process = Start-Process -FilePath $setup -ArgumentList @('/S',"/D=$installed") -WindowStyle Hidden -PassThru
+        if (-not $process.WaitForExit(30000) -or $process.ExitCode -eq 0) { throw '程序被占用时安装器未报告失败' }
+    } finally { $lock.Dispose() }
+    if ((Get-FileHash -LiteralPath $oldExe).Hash -ne $before -or (Get-ItemProperty -LiteralPath $key).DisplayVersion -ne '9.8.6') { throw '安装失败后旧程序或版本登记被改动' }
+    Write-Output '通过：程序被占用时保留旧程序和登记版本'
+    $lock = [IO.File]::Open($oldExe, 'Open', 'Read', 'Read')
+    try {
+        $process = Start-Process -FilePath $setup -ArgumentList @('/S',"/D=$installed") -WindowStyle Hidden -PassThru
+        if ($process.WaitForExit(650)) { throw '未等待临时文件占用解除' }
+    } finally { $lock.Dispose() }
+    if (-not $process.WaitForExit(30000) -or $process.ExitCode -ne 0) { throw '临时占用解除后未完成安装' }
     Assert-Installed
     if (Test-Path -LiteralPath (Join-Path $installed 'uninstall.ps1')) { throw '旧卸载脚本未移除' }
-    Write-Output '通过：覆盖升级、旧脚本安装迁移、保留数据'
+    Write-Output '通过：临时占用解除后覆盖升级、旧脚本安装迁移、保留数据'
     Run-Setup -Options @('/DESKTOP=0','/AUTOSTART=1')
     Assert-Installed -Desktop $false -AutoStart $true
     Write-Output '通过：取消桌面快捷方式、开启自启'

@@ -252,9 +252,25 @@ Section "安装"
   ; 静默安装的 /D 路径同样遵循专用文件夹规则。
   Call EnsureOwnFolder
   Call ValidateDirectory
+  SetErrorLevel 1
   SetOutPath "$INSTDIR"
+  ; 扫描程序可能短暂占用旧文件。写入失败时不能继续登记新版本。
+  SetOverwrite try
+  retry_program:
+    StrCpy $1 10
+  write_program:
+    ClearErrors
+    File /oname=daozai.exe "${SOURCE_EXE}"
+    IfErrors 0 program_ready
+    IntOp $1 $1 - 1
+    ${If} $1 > 0
+      Sleep 200
+      Goto write_program
+    ${EndIf}
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法写入岛仔主程序。请关闭占用文件的程序，确认安装目录可写后重试。" /SD IDCANCEL IDRETRY retry_program
+    Abort
+  program_ready:
   SetOverwrite on
-  File /oname=daozai.exe "${SOURCE_EXE}"
   File "${PROJECT_DIR}\LICENSE"
   File "${PROJECT_DIR}\THIRD_PARTY_NOTICES.txt"
   ; 清理旧测试版安装目录中的独立诊断文件。
@@ -294,6 +310,7 @@ Section "安装"
   IntOp $0 $0 + 8
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" $0
   Delete "$INSTDIR\uninstall.ps1"
+  SetErrorLevel 0
 SectionEnd
 
 Function un.onInit

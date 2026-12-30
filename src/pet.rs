@@ -25,6 +25,90 @@ pub(crate) enum PetState {
 mod tests {
     use super::*;
     #[test]
+    fn open_eyes_have_a_solid_center_at_fractional_scales() {
+        use eframe::egui::{self,Pos2,Rect,Vec2};
+        for scale in [1.0,1.25,1.5,1.75,2.0,2.25] {
+            let ctx=egui::Context::default();
+            let input=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::splat(32.0))),
+                viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(scale),..Default::default()})).collect(),..Default::default()};
+            let output=ctx.run(input,|ctx|{egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx,|ui|{
+                let c=Card::new(ui,Pos2::ZERO,ui.max_rect());
+                Pet::default().draw_face(&c,16.0,None,Color32::WHITE);
+            });});
+            let mut raster=crate::preview_raster::Raster::new(80,80);
+            raster.update_textures(&output.textures_delta);
+            raster.draw(&ctx.tessellate(output.shapes,scale),scale);
+            for x in [10.4,21.6] {
+                let mut widths=Vec::new();
+                for y in (12.5*scale) as usize..=(16.5*scale) as usize {
+                    let alpha=raster.buf[y*raster.w+(x*scale) as usize][3];
+                    assert!(alpha>0.95,"缩放 {scale} 眼睛中心在第 {y} 行透底，透明度 {alpha}");
+                    let pixels=&raster.buf[y*raster.w+(x*scale) as usize-6..y*raster.w+(x*scale) as usize+7];
+                    widths.push(pixels.iter().map(|p|p[3]).sum::<f32>());
+                }
+                let middle=widths[widths.len()/2];
+                assert!(widths.iter().all(|w|w-middle<0.15),"缩放 {scale} 眼睛中段比圆头窄 {widths:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tilted_eyes_keep_a_uniform_width_during_the_worried_transition() {
+        use eframe::egui::{self, Pos2, Rect, Vec2};
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let ctx = egui::Context::default();
+            let mut raster = crate::preview_raster::Raster::new(64, 64);
+            let mut pet = Pet::default();
+            for frame in 1..=8 {
+                pet.step(PetState::Worried, 0.0, 1.0 / 60.0, [0.0; 2], true);
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(32.0))),
+                    viewports: std::iter::once((
+                        egui::ViewportId::ROOT,
+                        egui::ViewportInfo {
+                            native_pixels_per_point: Some(scale),
+                            ..Default::default()
+                        },
+                    ))
+                    .collect(),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            pet.draw_face(
+                                &Card::new(ui, Pos2::ZERO, ui.max_rect()),
+                                16.0,
+                                None,
+                                Color32::WHITE,
+                            );
+                        });
+                });
+                raster.buf.fill([0.0; 4]);
+                raster.update_textures(&output.textures_delta);
+                raster.draw(&ctx.tessellate(output.shapes, scale), scale);
+                for (x, eye) in [10.4, 21.6].into_iter().zip(&pet.eyes) {
+                    let x = (x * scale) as usize;
+                    let width = |row: usize| {
+                        raster.buf[row * 64 + x - 6..row * 64 + x + 7]
+                            .iter()
+                            .map(|p| p[3])
+                            .sum::<f32>()
+                    };
+                    let center = ((14.5 + pet.y + eye.y + pet.gaze[1]) * scale) as usize;
+                    let widest = (center - 5..=center + 5).map(width).fold(0.0, f32::max);
+                    let middle = width(center);
+                    assert!(
+                        middle > 2.0 && widest - middle < 0.15,
+                        "scale={scale} frame={frame} x={x} middle={middle} widest={widest}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn living_pet_looks_in_the_pointer_direction_without_locking_in_a_corner() {
         assert_eq!(pointer_gaze(0.0,0.0),[0.0;2]);
         let right=pointer_gaze(640.0,80.0);
@@ -309,6 +393,26 @@ struct Eye {
 impl Eye {
     fn open(height: f32) -> Self { Self { height, spread: 0.0, curve: 0.0, y: 0.0, tilt: 0.0 } }
     fn arc(spread: f32, curve: f32) -> Self { Self { spread, curve, ..Self::open(0.0) } }
+    fn draw_straight(&self, c: &Card, x: f32, y: f32, radius: f32, ink: Color32) {
+        use eframe::egui::vec2;
+        let axis = vec2(self.spread, self.height * 0.5 + self.tilt);
+        if axis.length() < 0.01 {
+            c.circle(x, y, radius, ink);
+            return;
+        }
+        let along = axis.normalized();
+        let side = vec2(along.y, -along.x);
+        // 描边和端点若分别抗锯齿，交叠处会更亮。整只眼睛只填充一个轮廓。
+        let mut outline = [(0.0, 0.0); 18];
+        for (i, point) in outline.iter_mut().enumerate() {
+            let sign = if i < 9 { -1.0 } else { 1.0 };
+            let angle = std::f32::consts::PI * (i % 9) as f32 / 8.0;
+            let (sin, cos) = angle.sin_cos();
+            let p = (axis + (side * cos + along * sin) * radius) * sign;
+            *point = (x + p.x, y + p.y);
+        }
+        c.poly(&outline, ink);
+    }
     fn follow(&mut self, goal: Self, dt: f32) {
         self.height = approach(self.height, goal.height, 17.0, dt);
         self.spread = approach(self.spread, goal.spread, 17.0, dt);
@@ -495,11 +599,22 @@ impl Pet {
         for (i, eye) in self.eyes.iter().enumerate() {
             let x = cx + if i == 0 { -5.6 } else { 5.6 } + self.gaze[0];
             let y = 14.5 + self.y + eye.y + self.gaze[1];
+            let stroke=if self.state==PetState::Music {3.6-0.8*smoothstep(0.5,1.5,eye.spread.abs())}else{3.6};
+            if eye.spread.abs()<0.01 && eye.curve.abs()<0.01 {
+                // 直眼一次填满，避免圆头与线段在两端重复叠色，显得中间变细。
+                let h=stroke+(eye.height+2.0*eye.tilt).abs();
+                let rect=c.rect(x-stroke*0.5,y-h*0.5,stroke,h);
+                c.painter.add(eframe::egui::epaint::RectShape::filled(rect,u8::MAX,ink).with_round_to_pixels(false));
+                continue;
+            }
+            if eye.curve.abs() < 0.01 {
+                eye.draw_straight(c, x, y, stroke * 0.5, ink);
+                continue;
+            }
             let points: [_;13] = std::array::from_fn(|n| {
                 let q = n as f32 / 6.0 - 1.0;
                 (x + q * eye.spread, y + q * (eye.height / 2.0 + eye.tilt) + (1.0 - q*q) * eye.curve)
             });
-            let stroke=if self.state==PetState::Music {3.6-0.8*smoothstep(0.5,1.5,eye.spread.abs())}else{3.6};
             c.path(&points, stroke, ink);
             // 圆端点保持胶囊眼睛的轮廓。
             for p in [points[0], points[12]] { c.circle(p.0, p.1, stroke/2.0, ink); }

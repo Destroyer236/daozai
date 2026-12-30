@@ -72,6 +72,15 @@ impl ScreenRect {
         })
     }
 
+    fn clipped_to(self, monitor: Self) -> Option<Self> {
+        Self::from_edges(
+            self.x.max(monitor.x),
+            self.y.max(monitor.y),
+            (self.x + self.width).min(monitor.x + monitor.width),
+            (self.y + self.height).min(monitor.y + monitor.height),
+        )
+    }
+
     fn row_bytes(self) -> usize {
         self.width as usize * 4
     }
@@ -92,7 +101,7 @@ impl Geometry {
         body: Rect,
         capture: Rect,
         ppp: f32,
-    ) -> Result<Option<(Self, Rect)>, String> {
+    ) -> Result<Option<(Self, Rect, ScreenRect)>, String> {
         use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
         let mut client = RECT::default();
@@ -109,19 +118,23 @@ impl Geometry {
         let Some(monitor) = Monitor::for_rect(body_geometry.screen) else {
             return Err("无法定位岛体所在显示器".into());
         };
-        let bounds = monitor.bounds;
+        let Some(canvas) = ScreenRect::from_edges(
+            at.x + client.left, at.y + client.top, at.x + client.right, at.y + client.bottom,
+        ).and_then(|rect| rect.clipped_to(monitor.bounds)) else {
+            return Ok(None);
+        };
         let clip = Rect::from_min_max(
             eframe::egui::pos2(
-                (bounds.x - at.x).max(client.left) as f32 / ppp,
-                (bounds.y - at.y).max(client.top) as f32 / ppp,
+                (canvas.x - at.x) as f32 / ppp,
+                (canvas.y - at.y) as f32 / ppp,
             ),
             eframe::egui::pos2(
-                (bounds.x + bounds.width - at.x).min(client.right) as f32 / ppp,
-                (bounds.y + bounds.height - at.y).min(client.bottom) as f32 / ppp,
+                (canvas.x + canvas.width - at.x) as f32 / ppp,
+                (canvas.y + canvas.height - at.y) as f32 / ppp,
             ),
         );
         let clipped = capture.intersect(clip);
-        Ok(Self::from_rects(body, clipped, origin, ppp).map(|geometry| (geometry, clipped)))
+        Ok(Self::from_rects(body, clipped, origin, ppp).map(|geometry| (geometry, clipped, canvas)))
     }
 
     /// `capture` 是已裁剪到窗口和当前显示器交集的外扩矩形，`origin` 是客户区的屏幕物理坐标。
@@ -198,6 +211,11 @@ pub struct Backdrop {
 }
 
 impl Backdrop {
+    pub(super) fn reset_session(&mut self) {
+        // 锁屏和窗口重建时丢弃所有像素及抓屏资源，保留成功采样记录供恢复时重试。
+        *self = Self { revision: self.revision, ..Self::default() };
+    }
+
     pub(super) fn retry_at(&self) -> Option<Instant> {
         self.retry_at
     }
@@ -210,9 +228,9 @@ impl Backdrop {
 
     /// 原生窗口确认截图排除后，返回与当前几何对齐的底片。
     /// 已经正常采样过的会话在切换桌面后重试，首次初始化失败仍交由宿主提示。
-    pub(super) fn capture(&mut self, geometry: Geometry) -> Result<Option<&CleanPlate>, &str> {
+    pub(super) fn capture(&mut self, geometry: Geometry, canvas: ScreenRect) -> Result<Option<&CleanPlate>, &str> {
         if self.failed.is_none() {
-            if let Err(error) = self.capture_frame(geometry) {
+            if let Err(error) = self.capture_frame(geometry, canvas) {
                 self.fail(error);
             }
         }
@@ -237,7 +255,7 @@ impl Backdrop {
         }
     }
 
-    fn capture_frame(&mut self, geometry: Geometry) -> Result<(), String> {
+    fn capture_frame(&mut self, geometry: Geometry, canvas: ScreenRect) -> Result<(), String> {
         if self
             .plate
             .as_ref()
@@ -314,7 +332,7 @@ impl Backdrop {
             self.saw_rejected_frame = false;
         }
         let source = self.source.as_mut().unwrap();
-        let raw = match source.read(rect, &source_box, self.plate.is_none()) {
+        let raw = match source.read(rect, &source_box, self.plate.is_none(), canvas) {
             Ok(raw) => raw,
             Err(error) if matches!(source, Source::Dxgi(_)) => {
                 self.source = None;
@@ -352,6 +370,12 @@ impl Backdrop {
     fn apply_sample(&mut self, geometry: Geometry, now: Instant, raw: Option<Vec<u8>>) {
         let rect = geometry.screen;
         if let Some(raw) = raw {
+            // 桌面其他位置变化也会送来帧。裁剪区未变时沿用原纹理，恢复和重新定位仍走完整检查。
+            if self.waiting_since.is_none() && self.retry_delay.is_zero()
+                && self.plate.as_ref().is_some_and(|plate| plate.geometry == geometry && plate.bgra == raw)
+            {
+                return;
+            }
             let island = geometry.island_bounds();
             let (inner, outer) = split_luma(&raw, rect, island);
             // 排除属性生效前可能有黑岛残留，均匀的深色桌面仍然可以作为底片。
@@ -513,9 +537,10 @@ impl Source {
         rect: ScreenRect,
         src_box: &D3D11_BOX,
         recrop: bool,
+        canvas: ScreenRect,
     ) -> windows::core::Result<Option<Vec<u8>>> {
         match self {
-            Self::Dxgi(source) => source.read(rect, src_box, recrop),
+            Self::Dxgi(source) => source.read(rect, canvas, recrop),
             Self::Wgc(source) => source.read(rect, src_box, recrop),
         }
     }
@@ -865,6 +890,41 @@ mod tests {
     }
 
     #[test]
+    fn identical_desktop_samples_reuse_the_uploaded_plate_and_detect_one_changed_pixel() {
+        let mut backdrop = Backdrop::default();
+        let g = geometry();
+        let mut pixels = plate(g).bgra;
+        let start = Instant::now();
+        backdrop.apply_sample(g, start, Some(pixels.clone()));
+        let first = backdrop.current(g).unwrap().revision;
+        for tick in 1..=60 {
+            backdrop.apply_sample(g, start + Duration::from_millis(tick * 16), Some(pixels.clone()));
+        }
+        assert_eq!(backdrop.current(g).unwrap().revision, first);
+        let edge = pixels.len() - 4;
+        pixels[edge] += 1;
+        backdrop.apply_sample(g, start + Duration::from_secs(1), Some(pixels));
+        assert_ne!(backdrop.current(g).unwrap().revision, first);
+        assert_eq!(backdrop.current(g).unwrap().bgra[edge], 78);
+    }
+
+    #[test]
+    fn repeated_pixels_do_not_skip_recovery_or_geometry_changes() {
+        let mut backdrop = Backdrop::default();
+        let mut g = geometry();
+        let start = Instant::now();
+        let pixels = plate(g).bgra;
+        backdrop.apply_sample(g, start, Some(pixels.clone()));
+        backdrop.waiting_since = Some(start);
+        backdrop.saw_rejected_frame = true;
+        backdrop.apply_sample(g, start + Duration::from_secs(3), Some(pixels.clone()));
+        assert!(backdrop.waiting_since.is_none() && !backdrop.saw_rejected_frame);
+        g.body[2] -= 3.0;
+        backdrop.apply_sample(g, start + Duration::from_secs(4), Some(pixels));
+        assert_eq!(backdrop.current(g).unwrap().geometry, g);
+    }
+
+    #[test]
     fn resizing_invalidates_previous_plate_while_waiting_for_pixels() {
         let mut geometry = geometry();
         let mut backdrop = Backdrop {
@@ -875,7 +935,7 @@ mod tests {
         backdrop.settle_until = backdrop.next_topology_check;
         geometry.screen.width += 1;
         assert!(backdrop
-            .capture(geometry)
+            .capture(geometry, geometry.screen)
             .unwrap()
             .is_none());
     }
@@ -964,6 +1024,21 @@ mod tests {
     }
 
     #[test]
+    fn a_temporary_failure_after_unlock_retries_without_retaining_old_pixels() {
+        let geometry = geometry();
+        let mut backdrop = Backdrop::default();
+        backdrop.apply_sample(geometry, Instant::now(), Some(plate(geometry).bgra));
+        backdrop.reset_session();
+        assert!(backdrop.current(geometry).is_none());
+        backdrop.fail("恢复显示器时临时不可用".into());
+        let retry = backdrop.retry_at().expect("已正常显示的材质应自动恢复");
+        assert!(backdrop.failed.is_none());
+        backdrop.apply_sample(geometry, retry, Some(plate(geometry).bgra));
+        assert!(backdrop.current(geometry).is_some());
+        assert_eq!(backdrop.retry_at(), None);
+    }
+
+    #[test]
     fn failed_capture_discards_plate_and_stays_disabled() {
         let geometry = geometry();
         let mut backdrop = Backdrop {
@@ -974,7 +1049,7 @@ mod tests {
         assert!(backdrop.plate.is_none());
         assert!(backdrop.source.is_none());
         assert!(matches!(
-            backdrop.capture(geometry),
+            backdrop.capture(geometry, geometry.screen),
             Err("测试抓屏失败")
         ));
     }
