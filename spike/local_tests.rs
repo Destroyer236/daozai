@@ -777,6 +777,42 @@ mod test_market {
     }
 
     #[test]
+    fn upgrade_center_file_permission_is_never_granted_by_updating_all() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let dir = fixture.root.join("installed");
+        let mut host = LocalPlugins::open(dir.clone());
+        fixture.install(&mut host)?;
+        host.enable(ID, true)?;
+        let previous = fs::read(host.path(ID))?;
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&fixture.manifest_path)?)?;
+        manifest["permissions"] = json!({"source.read": "file"});
+        fs::write(&fixture.manifest_path, serde_json::to_vec(&manifest)?)?;
+        fixture.publish("1.2.0", false)?;
+        host.refresh_market_catalog()?;
+        host.start_upgrades(host.upgrade_offers());
+        settle_market(&mut host);
+        assert!(!host.market_busy());
+        assert!(host.upgrade_offers().is_empty());
+        assert_eq!(host.upgrade_needs(), vec![(ID.into(), upgrade::Need::Review)]);
+        assert_eq!(fs::read(host.path(ID))?, previous);
+        drop(host);
+        let mut host = LocalPlugins::open(dir);
+        assert_eq!(host.upgrade_needs(), vec![(ID.into(), upgrade::Need::Review)]);
+        host.upgrade.returning = true;
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        host.resolve_market_file_update(false);
+        assert_eq!(fs::read(host.path(ID))?, previous);
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        host.resolve_market_file_update(true);
+        assert_eq!(status(&host), MarketStatus::Installed);
+        assert!(host.records[ID].source_grant().is_none());
+        assert_eq!(host.upgrade_needs(), vec![(ID.into(), upgrade::Need::Connect)]);
+        Ok(())
+    }
+
+    #[test]
     fn market_file_permission_update_waits_for_consent_and_preserves_data() -> Result<()> {
         let fixture = Fixture::new()?;
         let mut host = LocalPlugins::open(fixture.root.join("installed"));

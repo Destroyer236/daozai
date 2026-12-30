@@ -1188,3 +1188,47 @@ fn first_use_lyrics_dynamic_preview_requires_a_click_and_valid_palette()->Result
     assert!(test_project(&path,Some(&mock)).is_err());
     Ok(())
 }
+
+#[test]
+fn upgrade_center_one_click_preserves_disabled_plugins_and_user_values() -> Result<()> {
+    use super::super::management_test::click;
+    let fixture=Fixture::new()?;
+    let catalog=fixture.0.join("catalog.json");
+    let id="example.payday";
+    let mut host=LocalPlugins::open(fixture.0.join("host"));
+    let publish=|version:&str|->Result<()>{
+        let path=fixture.project(version)?;
+        let zip=fixture.0.join(format!("{version}.zip"));
+        pack(&path,&zip)?;
+        submit(&zip,&catalog)
+    };
+    publish("1.0.0")?;
+    host.set_market_catalog(&catalog)?;
+    let wait=|h:&mut LocalPlugins|{
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while h.market_busy(){
+            h.poll_market();
+            assert!(Instant::now()<deadline);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    };
+    host.market_action(false,id)?;
+    wait(&mut host);
+    let mut values=host.records[id].values.clone();
+    values.insert("title".into(),"旅行".into());
+    host.save(id,values)?;
+    publish("1.1.0")?;
+    host.refresh_market_catalog()?;
+    let ctx=eframe::egui::Context::default();
+    crate::theme::load_fonts(&ctx);
+    ctx.style_mut(|s|s.animation_time=0.);
+    for button in ["插件升级中心","一键升级全部"] {
+        click(&ctx,button,|ui|{host.manage(ui,true,true,true,#[cfg(feature="sdk-material")] None);});
+    }
+    wait(&mut host);
+    let r=&host.records[id];
+    assert_eq!(r.package.as_ref().unwrap().manifest.version,"1.1.0");
+    assert!(!r.enabled);
+    assert_eq!(r.values["title"],"旅行");
+    Ok(())
+}

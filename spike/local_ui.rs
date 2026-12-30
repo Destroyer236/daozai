@@ -18,6 +18,9 @@ use std::sync::Arc;
 #[path = "first_use_ui.rs"]
 mod first_use_ui;
 #[cfg(windows)]
+#[path = "upgrade_ui.rs"]
+mod upgrade_ui;
+#[cfg(windows)]
 #[path = "market_browse_model.rs"]
 mod market_browse_model;
 #[cfg(windows)]
@@ -1486,6 +1489,8 @@ impl LocalPlugins {
         };
         #[cfg(windows)]
         self.market_file_update_dialog(ui);
+        #[cfg(windows)]
+        self.upgrade_banner(ui);
         #[cfg(windows)]
         if let Some(path)=market::Catalog::trial_path(){
             let trial=crate::model::plugin_trial();

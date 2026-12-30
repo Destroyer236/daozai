@@ -6595,6 +6595,14 @@ impl App {
                 shown_page.is_some_and(|(shown, _)| shown == id)
                     || pins_visible && visible_pin_slots.iter().any(|&slot| pins[slot].plugin == id)
             });
+            #[cfg(windows)]
+            if self.plugins.plugin_upgrade_prompt(
+                island_visible && !env.recording && !self.settings_open
+                    && !self.open && !self.plugins.island_prompt_pending(),
+            ) {
+                self.settings_tab = crate::extras::SETTINGS_TAB_PLUGINS;
+                self.open_settings();
+            }
             if let Some(succeeded) = self.plugins.take_pinned_action_result() {
                 self.say(if succeeded { crate::tr!("操作已完成", "Action complete") }
                     else { crate::tr!("操作失败", "Action failed") });

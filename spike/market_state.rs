@@ -309,7 +309,7 @@ impl LocalPlugins {
         self.load_official_catalog(false);
     }
 
-    fn load_official_catalog(&mut self, refresh: bool) {
+    pub(super) fn load_official_catalog(&mut self, refresh: bool) {
         if crate::model::plugin_trial(){return;}
         let official = &mut self.official_market;
         if !official.can_load(refresh, Instant::now()) {
@@ -609,6 +609,18 @@ impl LocalPlugins {
         if let Some(version) = verified_version {
             self.market_metrics.record_download(&job.id, version);
         }
+        if self.upgrade.running() {
+            if job.cancelled || !self.batch_target_valid() {
+                let reason = crate::tr!("插件状态或版本已变化，请重新检查", "Package or version changed. Check again.");
+                self.batch_finished_item(Err(reason.into()), false);
+            } else if matches!(&result, Ok(p) if p.file_review_hash.is_some()) {
+                // 新的文件读取声明需要单独确认，先继续其余更新。
+                self.batch_finished_item(Ok(false), true);
+            } else {
+                self.finish_market_record(&job.id, true, result.map(|p| p.record), false);
+            }
+            return;
+        }
         if job.cancelled {
             self.notice = "插件状态已变化，请重新操作".into();
             return;
@@ -664,6 +676,14 @@ impl LocalPlugins {
             self.forget_view(id);
             Ok(())
         });
+        if self.upgrade.running() {
+            self.batch_finished_item(result.map(|_| needs_connection), false);
+            return;
+        }
+        if new_file_permission && self.upgrade.returning && result.is_ok() {
+            self.finish_reviewed_upgrade(id);
+            return;
+        }
         self.notice = match result {
             Ok(()) if needs_connection => {
                 self.request_start(id);
@@ -1250,3 +1270,7 @@ fn first_use_reviewed_upgrades_keep_personal_values_and_drop_old_connections() -
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "upgrade_tests.rs"]
+mod upgrade_tests;

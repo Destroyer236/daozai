@@ -47,6 +47,9 @@ mod market_metrics;
 #[path = "market_state.rs"]
 mod market_state;
 #[cfg(windows)]
+#[path = "upgrade.rs"]
+mod upgrade;
+#[cfg(windows)]
 #[path = "token_usage.rs"]
 mod token_usage;
 #[cfg(windows)]
@@ -1929,6 +1932,8 @@ pub struct LocalPlugins {
     #[cfg(windows)]
     market_job: Option<market_state::MarketJob>,
     #[cfg(windows)]
+    upgrade: upgrade::Center,
+    #[cfg(windows)]
     first_use: Option<first_use::Request>,
     #[cfg(windows)]
     pub(crate) switch_trial: bool,
@@ -2005,6 +2010,8 @@ impl LocalPlugins {
             official_market: Default::default(),
             #[cfg(windows)]
             market_job: None,
+            #[cfg(windows)]
+            upgrade: Default::default(),
             #[cfg(windows)]
             first_use: None,
             #[cfg(windows)]
@@ -2113,6 +2120,7 @@ impl LocalPlugins {
         {
             s.restore_market_catalog();
             s.restore_official_revocations();
+            s.restore_upgrade_center();
             #[cfg(feature = "sdk-material")]
             s.resume_material_trial();
             s.sync_wireless();

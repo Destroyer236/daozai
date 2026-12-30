@@ -11,6 +11,7 @@ impl LocalPlugins {
         calendar: bool,
         quota: bool,
     ) -> Option<SettingsNavigation> {
+        if self.upgrade_dialog(ui) { return None; }
         if let Some(mut flow) = self.first_use.take() {
             let id = &flow.id;
             let record = self.records.get(id).filter(|r| !r.market_revoked)?;
@@ -140,6 +141,8 @@ impl LocalPlugins {
                     }
                 }
                 ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                // 批量升级后留在同一窗口，方便继续处理下一个授权。
+                if self.upgrade.returning { return None; }
                 let focus = self
                     .records
                     .get(id)
