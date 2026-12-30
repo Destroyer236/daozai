@@ -1104,6 +1104,38 @@ fn update_removes_https_grant_when_host_is_removed() -> Result<()> {
 }
 
 #[test]
+#[ignore = "按需使用客户端正式下载链路，核对已审目录中的包，只比对字节不执行"]
+fn upgrade_center_checks_public_packages_against_reviewed_catalog() -> Result<()> {
+    let path = PathBuf::from(std::env::var_os("DAOZAI_REVIEWED_UPDATES").expect("指定已审升级目录"));
+    let reviewed = Catalog::open(&path)?;
+    assert!(!reviewed.entries.is_empty());
+    let fixture = Fixture::new()?;
+    let index = official_index_url()?;
+    let cached = official_cache_path(&fixture.0, &index);
+    let online = Catalog::sync_official(cached.clone(), index.clone())?;
+    assert!(online.upgrades_synced, "缺少本次兼容目录");
+    let restored = Catalog::restore_official(cached, index.clone())?;
+    assert!(!restored.upgrades_synced);
+    for expected in &reviewed.entries {
+        for catalog in [&online, &restored] {
+            let entry = catalog.entries.iter().find(|e| e.id == expected.id).unwrap();
+            assert_eq!(entry.version, expected.version, "{}", expected.id);
+            assert_eq!(entry.sha256, expected.sha256, "{}", expected.id);
+            assert_eq!(entry.size, expected.size);
+            assert!(!entry.revokes(&entry.version));
+            assert!(catalog.first_use_tier(entry).is_some());
+        }
+    }
+    for expected in &reviewed.entries {
+        let data = download_catalog_asset(&index, &expected.zip_name(), expected.size)?;
+        assert_eq!(sha256(&data), expected.sha256, "{}", expected.id);
+        println!("已核验 {} {}", expected.id, expected.version);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    Ok(())
+}
+
+#[test]
 fn first_use_compatible_feed_is_separate_and_cannot_roll_back_or_revoke_in_secret()->Result<()> {
     let f=Fixture::new()?;
     let file=f.0.join("catalog.json");

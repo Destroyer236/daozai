@@ -94,6 +94,12 @@ fn upgrade_center_checks_the_official_origin_once_after_a_host_upgrade() -> Resu
     host.put(id, r)?;
     host.restore_upgrade_center();
     assert!(!host.plugin_upgrade_prompt(false));
+    assert!(!host.plugin_upgrade_prompt(true), "仅有基础目录时，不能把本次升级检查记为完成");
+    assert!(!dir.join("plugin-upgrades.json").exists());
+    // 本次启动手动刷新成功后即可补发提醒。
+    let mut catalog = catalog;
+    Arc::make_mut(&mut catalog).upgrades_synced = true;
+    host.official_market.catalog = Some(catalog.clone());
     assert!(host.plugin_upgrade_prompt(true));
     assert_eq!(host.upgrade_offers().len(), 1);
     assert_eq!(host.upgrade_offers()[0].id, id, "不混入本地开发目录");

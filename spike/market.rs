@@ -230,6 +230,7 @@ pub(super) struct Catalog {
     official_index: Option<Url>,
     publications: Publications,
     setup: FirstUse,
+    pub(super) upgrades_synced: bool,
 }
 
 impl Catalog {
@@ -263,6 +264,7 @@ impl Catalog {
         if online {
             if let Ok(data)=download_catalog_asset(index,FIRST_USE_UPGRADES,CATALOG_LIMIT) {
                 if self.merge_first_use(&data).is_ok(){
+                    self.upgrades_synced = true;
                     let _=crate::model::atomic_write(&cache,&data);
                     return;
                 }
@@ -411,6 +413,7 @@ impl Catalog {
             path,
             setup,
             entries: file.plugins,
+            upgrades_synced: false,
             official_index,
             publications,
         })

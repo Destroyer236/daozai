@@ -112,14 +112,13 @@ impl LocalPlugins {
         {
             return false;
         }
-        self.upgrade.checked = true;
-        if self
-            .market_view_error(market_state::MarketView::Online)
-            .is_some()
-            || self.market_catalog(true).is_none()
+        // 基础目录或旧缓存仍可浏览。等本次兼容目录也校验成功，再记录本次提醒。
+        if self.market_view_error(market_state::MarketView::Online).is_some()
+            || !self.market_catalog(true).is_some_and(|catalog| catalog.upgrades_synced)
         {
             return false;
         }
+        self.upgrade.checked = true;
         if self.upgrade_offers().is_empty() && self.upgrade_needs().is_empty() {
             self.dismiss_upgrade_offer();
             return false;
