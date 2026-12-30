@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "api": [
+    1,
+    2
+  ],
+  "scriptCapabilities": [
+    "action",
+    "appearance.christmas",
+    "apps.launch",
+    "browser.open",
+    "calendar.marker",
+    "card",
+    "codex.tasks",
+    "event",
+    "file.drop",
+    "input.state",
+    "island.pinned",
+    "lyrics.apply",
+    "navigation.goto",
+    "notice",
+    "quota.read",
+    "quota.source",
+    "selection.read",
+    "settings",
+    "status.canvas",
+    "status.page",
+    "storage",
+    "timer",
+    "wireless.devices"
+  ],
+  "events": [
+    "device.use",
+    "focus.finished",
+    "keyboard.key",
+    "selection.triggered"
+  ],
+  "systemSources": [
+    "desktop.topbar",
+    "network.ippure",
+    "notifications.wechat",
+    "printers.creality",
+    "system.processes",
+    "system.screen-time",
+    "system.wireless",
+    "tasks.antigravity",
+    "tasks.deepseek",
+    "tasks.qoder"
+  ],
+  "fileDropImages": [
+    "jpeg",
+    "jpg",
+    "png",
+    "webp"
+  ]
+}

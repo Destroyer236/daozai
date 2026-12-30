@@ -57,6 +57,36 @@ fn example_font() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/spike/examples/font-zh/plugin.json"))
 }
 
+#[cfg(windows)]
+#[test]
+fn first_use_appearance_trial_does_not_apply_before_consent_and_restores_previous_pack()->Result<()>{
+    let files=Fixtures::new()?;
+    let state=files.0.join("state");
+    let mut host=LocalPlugins::open(state.clone());
+    let mut settings=crate::model::Settings::default();
+    settings.expanded_lyric_style=false;
+    let old="test.old-style";
+    let new="test.new-style";
+    for (id,color) in [(old,"#002244"),(new,"#004422")] {
+        host.install(&files.pack(id,Kind::Lyrics,json!({"active":color}))?)?;
+    }
+    host.enable(old,true)?;
+    host.select_appearance(Kind::Lyrics,Some(old))?;
+    host.request_appearance_trial(new);
+    assert_eq!(host.appearance_id(Kind::Lyrics),Some(old));
+    assert!(!host.records[new].enabled);
+    let mut trial=host.appearance_trial.take().unwrap();
+    trial.apply(&mut host,&mut settings)?;
+    assert_eq!(host.appearance_id(Kind::Lyrics),Some(new));
+    assert!(settings.expanded_lyric_style);
+    trial.undo(&mut host,&mut settings)?;
+    assert!(!settings.expanded_lyric_style);
+    let reopened=LocalPlugins::open(state);
+    assert_eq!(reopened.appearance_id(Kind::Lyrics),Some(old));
+    assert!(!reopened.records[new].enabled);
+    Ok(())
+}
+
 #[test]
 fn lyrics_palette_pack_validates_and_persists_explicit_selection() -> Result<()> {
     for invalid in ["{}", r#"{"active":null}"#, r##"{"active":"#FF00"}"##, r##"{"extra":"#ABCDEF"}"##] {

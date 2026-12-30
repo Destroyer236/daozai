@@ -316,6 +316,17 @@ impl<'a> Interaction<'a> {
         } else {
             ui.put(rect, input)
         }.on_hover_text(&field.label);
+        // 只有用户主动从插件列表打开页面时才有一次聚焦请求，切页和定时刷新不会触发。
+        if anchor.is_some() && c.live && self.enabled && self.editable && clip.contains(rect.center()) {
+            let open=egui::Id::new(("plugin-open-focus",self.plugin,&field.key));
+            if ui.data_mut(|data|{
+                let when=data.get_temp::<std::time::Instant>(open);
+                if when.is_some(){data.remove::<std::time::Instant>(open);}
+                when
+            }).is_some_and(|when|when.elapsed()<std::time::Duration::from_secs(2)) {
+                response.request_focus();
+            }
+        }
         if response.changed() {
             value.retain(|ch| field.accepts_char(ch));
             self.form.insert(field.key.clone(), value);

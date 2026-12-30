@@ -71,11 +71,13 @@ pub(super) fn prompt(have: bool, idea: &str, template: Option<&Path>, exe: Optio
     text.push_str(&format!("规范和投稿要求看 {REPO} 。\n要求：\n"));
     text.push_str("- 只改模板里的 main.js、plugin.json 和 cover.png，用 JavaScript\n");
     text.push_str("- refresh 每次从头运行，需要记住的内容放进返回的 storage\n");
-    text.push_str("- 让用户填的名字、日期写成 plugin.json 里的设置项\n");
+    text.push_str("- 安装后直接给出可用的默认页。确实需要个人选择时，在 setup.fields 中引用已有设置，再用 required、initial、presets 声明必填、相对日期与常用班次。其他参数留在高级设置。\n");
+    text.push_str("- 优先用宿主提供的只读来源与凭据授权。提供等待数据、缺少授权和连接失败的明确操作，避免要求用户自行搭建服务或编辑 JSON。\n");
     let exe = exe.map_or_else(|| "daozai.exe".to_owned(), |exe| exe.display().to_string());
     text.push_str(&format!(
         "- 改完运行 \"{exe}\" --plugin-test plugin.json，直到校验通过\n"
     ));
+    text.push_str(&format!("- 再运行 \"{exe}\" --plugin-first-use plugin.json，验证首用、断连与撤销。\n"));
     text.push_str("- 可追加 --input mock.json，模拟设置、私有数据、当前时间和网络响应\n");
     text.push_str("- 最后告诉我怎么在岛仔里安装试用");
     (text, range)
@@ -581,6 +583,7 @@ mod tests {
         assert_eq!(&text[range], "显示离周末还有几天");
         assert!(text.contains(r"插件模板在 D:\插件\weekend"));
         assert!(text.contains(r#""C:\Daozai\daozai.exe" --plugin-test plugin.json"#));
+        assert!(text.contains("--plugin-first-use plugin.json") && text.contains("setup.fields"));
         let (text, range) = prompt(true, "", None, None);
         assert_eq!(&text[range], EXISTING_EXAMPLE);
         assert!(text.contains("不支持的部分先告诉我"));

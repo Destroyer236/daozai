@@ -42,6 +42,10 @@ QQ 客户端标识
 assets/qq-client.png 来自 QQ Windows 客户端 9.9.21 内置的 resource/favicon-default.png（官方透明图标）。
 品牌规范：https://qq.design/brand/BrandDesign/Logo/
 
+顶部菜单栏
+菜单窗口与弹出菜单沿用 Jerry 发布的 DaozaiTopBar 2.0.0，项目采用的 MIT 许可原文同时随菜单栏组件分发。
+https://github.com/linyuwen201314/xiaotang-daozai-plugins/releases/tag/topbar-bridge-2.0.0
+
 无线设备电量协议
 CompX、HyperX、SteelSeries、XM2we、LAMZU、WLmouse、VAXEE、迈从、英菲克 IN10 和 CompX 键盘电量读取参考下列项目的协议说明与样本。
 可选电量组件使用 HaloBattery v1.18.0（3c2a07260ee0946879dbf4851939506ee20ef72f）的采集代码。

@@ -265,7 +265,7 @@ impl Shell {
             }
         }
         let Some((_, state)) = self.native.as_ref().filter(|w| w.material_window().is_some()).zip(state) else {
-            if changed {
+            if changed && !self.app.material_preview_active() {
                 request_material_restart(&mut self.app, ctx, false);
             }
             return;
@@ -294,6 +294,10 @@ impl Shell {
     /// 先拉起新进程（它会等本进程退出），再像托盘「退出」一样摘图标后结束。拉起失败时返回 false。
     fn restart_app(&mut self)->bool {
         let args:&[&str]=if profiling_island(){&["--sdk-profile-island"]}else{&[]};
+        self.restart_with_args(args)
+    }
+
+    fn restart_with_args(&mut self,args:&[&str])->bool {
         if !diagnostics::spawn_replacement_with_args(args){return false;}
         self.app.save_window_before_exit();
         #[cfg(windows)] if let Some(tray)=&self.tray {tray.exit_process();}
@@ -306,6 +310,8 @@ impl Shell {
         daozai::renderer::set_compat_dx12(cc.wgpu_render_state.as_ref().is_some_and(|state|state.adapter.get_info().backend==eframe::wgpu::Backend::Dx12));
         diagnostics::startup("加载本地配置");
         let mut app = App::new(&cc.egui_ctx, Options::default());
+        #[cfg(all(windows,feature="sdk-js"))]
+        if daozai::model::plugin_trial() {app.open_plugin_trial();}
         #[cfg(all(windows, feature = "sdk-material"))]
         let material_debug = daozai::material::debug_requested();
         app.render_compat_running=running_compat;
@@ -717,6 +723,11 @@ impl eframe::App for Shell {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let update_start=Instant::now();
+        #[cfg(all(windows,feature="sdk-js"))]
+        if self.app.take_plugin_trial_switch(){
+            let arg=if daozai::model::plugin_trial(){"--leave-plugin-trial"}else{"--plugin-trial"};
+            if !self.restart_with_args(&[arg]){self.app.say(daozai::tr!("无法重启，请重试","Cannot restart, try again"));}
+        }
         #[cfg(all(windows, feature = "sdk-js"))]
         {
             let (enabled, options, actions) = self.app.christmas_frame_request();
@@ -970,6 +981,7 @@ impl eframe::App for Shell {
             if let Some(rx)=&self.incoming {
                 rx.taskbar_settings(&self.app.settings);
                 while let Ok(event)=rx.try_recv(){match event {
+                    daozai::system::Incoming::Listening=>{},
                     daozai::system::Incoming::Revoked=>{self.app.settings.read_notifications=false;self.app.settings.save();},
                     daozai::system::Incoming::Status(s)=>self.app.listener_status=s,
                     daozai::system::Incoming::Removed(unread)=>self.app.discard_unread(unread),

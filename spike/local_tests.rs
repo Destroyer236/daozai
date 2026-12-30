@@ -777,6 +777,42 @@ mod test_market {
     }
 
     #[test]
+    fn upgrade_center_file_permission_is_never_granted_by_updating_all() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let dir = fixture.root.join("installed");
+        let mut host = LocalPlugins::open(dir.clone());
+        fixture.install(&mut host)?;
+        host.enable(ID, true)?;
+        let previous = fs::read(host.path(ID))?;
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&fixture.manifest_path)?)?;
+        manifest["permissions"] = json!({"source.read": "file"});
+        fs::write(&fixture.manifest_path, serde_json::to_vec(&manifest)?)?;
+        fixture.publish("1.2.0", false)?;
+        host.refresh_market_catalog()?;
+        host.start_upgrades(host.upgrade_offers());
+        settle_market(&mut host);
+        assert!(!host.market_busy());
+        assert!(host.upgrade_offers().is_empty());
+        assert_eq!(host.upgrade_needs(), vec![(ID.into(), upgrade::Need::Review)]);
+        assert_eq!(fs::read(host.path(ID))?, previous);
+        drop(host);
+        let mut host = LocalPlugins::open(dir);
+        assert_eq!(host.upgrade_needs(), vec![(ID.into(), upgrade::Need::Review)]);
+        host.upgrade.returning = true;
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        host.resolve_market_file_update(false);
+        assert_eq!(fs::read(host.path(ID))?, previous);
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        host.resolve_market_file_update(true);
+        assert_eq!(status(&host), MarketStatus::Installed);
+        assert!(host.records[ID].source_grant().is_none());
+        assert_eq!(host.upgrade_needs(), vec![(ID.into(), upgrade::Need::Connect)]);
+        Ok(())
+    }
+
+    #[test]
     fn market_file_permission_update_waits_for_consent_and_preserves_data() -> Result<()> {
         let fixture = Fixture::new()?;
         let mut host = LocalPlugins::open(fixture.root.join("installed"));
@@ -1048,13 +1084,13 @@ mod test_market {
             .unwrap();
         assert_eq!(image.bytes(), avatar.as_slice());
         assert!(host.official_cover(&remote, &remote.entries[0]).is_none());
-        assert_eq!(host.official_cover_is_material(&remote.entries[0]), None);
+        assert_eq!(host.official_profile(&remote.entries[0]), None);
         settle_market(&mut host);
         assert!(matches!(
             host.official_cover(&remote, &remote.entries[0]),
             Some(Ok(_))
         ));
-        assert_eq!(host.official_cover_is_material(&remote.entries[0]), Some(false));
+        assert_eq!(host.official_profile(&remote.entries[0]).map(|p| p.start), Some(first_use::Start::Enable));
         // Freshly reopened client must not send a second request for the index,
         // avatar or cover. The mock server's next request is reserved for install.
         let mut reopened = LocalPlugins::open(storage.clone());
@@ -1074,7 +1110,7 @@ mod test_market {
             reopened.official_cover(&cached, &cached.entries[0]),
             Some(Ok(_))
         ));
-        assert_eq!(reopened.official_cover_is_material(&cached.entries[0]), Some(false));
+        assert_eq!(reopened.official_profile(&cached.entries[0]).map(|p| p.start), Some(first_use::Start::Enable));
         host.market_action(true, ID)?;
         settle_market(&mut host);
         assert!(host.records[ID].official_market);
@@ -1415,6 +1451,38 @@ mod material_tests {
         let path = dir.join("plugin.json");
         fs::write(&path, serde_json::to_vec(&manifest(id))?)?;
         Ok(path)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn first_use_material_trial_survives_only_one_restart_and_keeps_old_selection() -> Result<()> {
+        let root = root();
+        let dir = root.join("installed");
+        let mut host = LocalPlugins::open(dir.clone());
+        let (a, b) = ("example.first","example.second");
+        host.install(&package(&root.join("a"),a)?)?;
+        host.install(&package(&root.join("b"),b)?)?;
+        host.activate_material(Some(a),true)?;
+        host.preview_material(b)?;
+        assert_eq!(host.selected_material_id(),Some(a));
+        assert_eq!(host.active_material().unwrap().id,b);
+        assert!(!host.material_permission_granted(b));
+        assert!(!host.preview_capture_required(b)?);
+        host.stage_material_preview()?;
+        drop(host);
+        let mut host = LocalPlugins::open(dir.clone());
+        assert_eq!(host.active_material().unwrap().id,b);
+        assert!(!host.material_permission_granted(b));
+        assert_eq!(LocalPlugins::open(dir.clone()).active_material().unwrap().id,a);
+        host.poll_material_trial(Some(b),Instant::now());
+        host.poll_material_trial(Some(b),Instant::now()+Duration::from_secs(25));
+        assert_eq!(host.active_material().unwrap().id,a);
+        host.preview_material(b)?;
+        host.poll_material_trial(Some(b),Instant::now());
+        host.keep_material_preview()?;
+        assert_eq!(LocalPlugins::open(dir).selected_material_id(),Some(b));
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -1900,5 +1968,26 @@ fn music_bar_is_code_free_scoped_and_follows_activation() -> Result<()> {
     host.uninstall("example.music-bar-second", false)?;
     assert!(host.active_music_bar().is_none());
     fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn first_use_optional_network_launches_bundled_content_without_grant() -> Result<()> {
+    let mut m: Value=serde_json::from_str(include_str!("examples/canvas-demo/plugin.json"))?;
+    m["sourceHttpsOptional"]=json!(true);
+    assert!(Manifest::decode(&m.to_string()).is_err());
+    m["permissions"]=json!({"source.read":"https"});
+    m["network"]=json!({"hosts":["example.com"],"url":"https://example.com/data"});
+    let manifest=Manifest::decode(&m.to_string())?;
+    let profile=first_use::Profile::from_manifest(&manifest);
+    assert_eq!(profile.start,first_use::Start::Open);
+    assert_eq!(profile.tier,first_use::Tier::Ready);
+    assert!(!manifest.requires_ready_source() && manifest.requires_read_source());
+    assert!(profile.permissions().contains("联网"));
+    m["network"]["userUrl"]=json!(true);
+    assert!(Manifest::decode(&m.to_string()).is_err());
+    m["network"]=json!({"hosts":["example.com"]});
+    assert!(Manifest::decode(&m.to_string()).is_err());
     Ok(())
 }

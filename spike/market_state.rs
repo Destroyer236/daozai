@@ -34,6 +34,7 @@ pub(super) struct MarketJob {
     id: String,
     update: bool,
     cancelled: bool,
+    start_after_install: bool,
     result: JoinHandle<(Option<String>, std::result::Result<PreparedMarketRecord, String>)>,
 }
 
@@ -51,7 +52,7 @@ pub(super) struct PendingFileUpdate {
 #[derive(Clone)]
 struct OfficialImage {
     png: CoverPng,
-    is_material: bool,
+    profile: Option<first_use::Profile>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,10 +84,14 @@ impl LocalPlugins {
         self.official_market.listings = bounded(&self.dir.join(MARKET_LISTINGS_FILE), MARKET_LISTINGS_LIMIT)
             .ok()
             .and_then(|contents| serde_json::from_str(&contents).ok());
-        self.market_catalog = self
-            .saved_market_path()
-            .and_then(|path| market::Catalog::open(&path).ok())
-            .map(Arc::new);
+        self.market_catalog = if crate::model::plugin_trial(){
+            market::Catalog::trial_path().and_then(|path| match market::Catalog::open(&path) {
+                Ok(catalog)=>Some(Arc::new(catalog)),
+                Err(error)=>{self.notice=error.to_string();None}
+            })
+        }else{
+            self.saved_market_path().and_then(|path|market::Catalog::open(&path).ok()).map(Arc::new)
+        };
         if let Some(catalog) = self.market_catalog.clone() {
             self.apply_market_revocations(&catalog);
         }
@@ -304,7 +309,8 @@ impl LocalPlugins {
         self.load_official_catalog(false);
     }
 
-    fn load_official_catalog(&mut self, refresh: bool) {
+    pub(super) fn load_official_catalog(&mut self, refresh: bool) {
+        if crate::model::plugin_trial(){return;}
         let official = &mut self.official_market;
         if !official.can_load(refresh, Instant::now()) {
             return;
@@ -380,18 +386,14 @@ impl LocalPlugins {
     ) -> Option<std::result::Result<CoverPng, ()>> {
         self.official_image(&entry.sha256, catalog, entry, |catalog, entry| {
             let package = catalog.load(entry).ok()?;
-            let is_material = package.manifest.is_material();
-            Some(OfficialImage { png: package.cover?, is_material })
+            let profile = first_use::Profile::from_package(&package);
+            Some(OfficialImage { png: package.cover?, profile: Some(profile) })
         })
         .map(|result| result.map(|image| image.png))
     }
 
-    pub(super) fn official_cover_is_material(
-        &self,
-        entry: &market::Entry,
-    ) -> Option<bool> {
-        let image = self.official_market.images.get(&entry.sha256)?.as_ref()?;
-        Some(image.is_material)
+    pub(super) fn official_profile(&self, entry: &market::Entry) -> Option<&first_use::Profile> {
+        self.official_market.images.get(&entry.sha256)?.as_ref()?.profile.as_ref()
     }
 
     pub(super) fn official_avatar(
@@ -404,7 +406,7 @@ impl LocalPlugins {
         };
         self.official_image(name, catalog, entry, |catalog, entry| {
             let png = catalog.avatar_png(entry.avatar_name()?)?;
-            Some(OfficialImage { png, is_material: false })
+            Some(OfficialImage { png, profile: None })
         })
         .map(|result| result.map(|image| image.png))
     }
@@ -510,6 +512,19 @@ impl LocalPlugins {
         self.finish_market_record(&pending.id, true, Ok(pending.record), true);
     }
 
+    pub(super) fn market_install_and_start(&mut self, official: bool, id: &str) -> Result<()> {
+        self.market_action(official, id)?;
+        if let Some(job) = self.market_job.as_mut().filter(|job| !job.update) {
+            job.start_after_install = true;
+            if let Some(catalog)=self.market_catalog(official){
+                if let Some(entry)=catalog.entries.iter().find(|entry|entry.id==id){
+                    self.health.begin(id,&entry.version,first_use_health::Phase::Installing);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn market_action(&mut self, official: bool, id: &str) -> Result<()> {
         if self.market_busy() {
             return Err(fail("请等待当前集市操作完成"));
@@ -537,34 +552,14 @@ impl LocalPlugins {
             if self.unreadable_record(id) {
                 return Err(fail("已有无法读取的插件记录"));
             }
-            Record {
-                origin: catalog.path.clone(),
-                from_market: true,
-                official_market: official,
-                presentation: None,
-                package: None,
-                enabled: false,
-                values: Values::new(),
-                storage: Value::Null,
-                material_granted: false,
-                source_grant: None,
-                device_use_granted: false,
-                codex_tasks_granted: false,
-                selection_shortcut: None,
-                quota_accounts: BTreeSet::new(),
-                launch_apps: BTreeMap::new(),
-                source_refresh_seconds: None,
-                market_revoked: false,
-                status_page_disabled: false,
-                status_page_settings_hidden: false,
-                notice_history: NoticeHistory::default(),
-            }
+            new_market_record(&catalog.path, official)
         };
         let entry = entry.clone();
         self.market_job = Some(MarketJob {
             id: id.to_owned(),
             update,
             cancelled: false,
+            start_after_install: false,
             result: std::thread::spawn(move || {
                 let package = match catalog.load(&entry) {
                     Ok(package) => package,
@@ -614,13 +609,25 @@ impl LocalPlugins {
         if let Some(version) = verified_version {
             self.market_metrics.record_download(&job.id, version);
         }
+        if self.upgrade.running() {
+            if job.cancelled || !self.batch_target_valid() {
+                let reason = crate::tr!("插件状态或版本已变化，请重新检查", "Package or version changed. Check again.");
+                self.batch_finished_item(Err(reason.into()), false);
+            } else if matches!(&result, Ok(p) if p.file_review_hash.is_some()) {
+                // 新的文件读取声明需要单独确认，先继续其余更新。
+                self.batch_finished_item(Ok(false), true);
+            } else {
+                self.finish_market_record(&job.id, true, result.map(|p| p.record), false);
+            }
+            return;
+        }
         if job.cancelled {
             self.notice = "插件状态已变化，请重新操作".into();
             return;
         }
         match result {
             Ok(PreparedMarketRecord { record, file_review_hash: Some(sha256) }) => {
-                self.market_file_update = Some(PendingFileUpdate { id: job.id, record, sha256 });
+                self.market_file_update = Some(PendingFileUpdate { id: job.id.clone(), record, sha256 });
             }
             other => self.finish_market_record(
                 &job.id,
@@ -628,6 +635,11 @@ impl LocalPlugins {
                 other.map(|prepared| prepared.record),
                 false,
             ),
+        }
+        if job.start_after_install && !job.update {
+            if self.records.get(&job.id).is_some_and(|r|r.package.is_some()){
+                self.request_start(&job.id);
+            }else{self.health.mark(&job.id,first_use_health::Phase::Error);}
         }
     }
 
@@ -638,6 +650,7 @@ impl LocalPlugins {
         result: std::result::Result<Record, String>,
         new_file_permission: bool,
     ) {
+        let mut needs_connection = false;
         let result = result.and_then(|mut record| {
             let version = &record.package.as_ref().unwrap().manifest.version;
             if self.market_catalog(record.official_market).is_some_and(|catalog| {
@@ -655,26 +668,27 @@ impl LocalPlugins {
                 self.activate_material(None, false).map_err(|error| error.to_string())?;
             }
             record.market_revoked = false;
-            // 校验期间，旧插件可能完成一次后台刷新，保留该次已保存的数据。
             if let Some(current) = self.records.get(id) {
-                record.storage = current.storage.clone();
-                record.notice_history = current.notice_history.clone();
-                record.enabled = current.enabled;
-                if !new_file_permission {
-                    record.source_grant = current.source_grant().cloned();
-                }
-                record.source_refresh_seconds = current.source_refresh_seconds;
-            }
-            if new_file_permission {
-                // No old grant or source timer may carry into this new permission.
-                record.source_refresh_seconds = None;
+                needs_connection = reconcile_update(&mut record,current,new_file_permission);
             }
             self.put_source_update(id, record).map_err(|error| error.to_string())?;
             self.invalid.remove(id);
             self.forget_view(id);
             Ok(())
         });
+        if self.upgrade.running() {
+            self.batch_finished_item(result.map(|_| needs_connection), false);
+            return;
+        }
+        if new_file_permission && self.upgrade.returning && result.is_ok() {
+            self.finish_reviewed_upgrade(id);
+            return;
+        }
         self.notice = match result {
+            Ok(()) if needs_connection => {
+                self.request_start(id);
+                "设置已保留。请确认新版插件的读取范围".into()
+            }
             Ok(()) if update => "已更新，设置和数据已保留".into(),
             Ok(()) => "已安装。启用后开始运行".into(),
             Err(error) if update => format!("更新失败，原版本仍可用。{error}"),
@@ -772,13 +786,16 @@ fn cached_official_image(
             let file_path = path.parent()?.canonicalize().ok()?.join(path.file_name()?);
             let file = super::cover::open_plain_file(&file_path, "集市图片缓存不是普通文件").ok()?;
             let mut bytes = Vec::new();
-            file.take(super::cover::COVER_LIMIT + 2).read_to_end(&mut bytes).ok()?;
-            let is_material = match bytes.pop()? {
-                0 => false,
-                1 => true,
-                _ => return None,
-            };
-            Some(OfficialImage { png: CoverPng::decode(bytes).ok()?, is_material })
+            file.take(super::cover::COVER_LIMIT + 1028).read_to_end(&mut bytes).ok()?;
+            // 旧缓存只有材质标记，不能据此推断页面和权限。
+            if bytes.pop()? != 2 { return None; }
+            let high = bytes.pop()?;
+            let size = u16::from_le_bytes([bytes.pop()?, high]) as usize;
+            if size > 1024 { return None; }
+            let start = bytes.len().checked_sub(size)?;
+            let profile = serde_json::from_slice(&bytes[start..]).ok()?;
+            bytes.truncate(start);
+            Some(OfficialImage { png: CoverPng::decode(bytes).ok()?, profile })
         })();
         if cached.is_some() {
             return cached;
@@ -787,8 +804,12 @@ fn cached_official_image(
     let image = load()?;
     if let Some(path) = path {
         let mut bytes = image.png.bytes().to_vec();
-        bytes.push(u8::from(image.is_material));
-        let _ = crate::model::atomic_write(path, &bytes);
+        if let Ok(meta) = serde_json::to_vec(&image.profile) {
+            bytes.extend_from_slice(&meta);
+            bytes.extend_from_slice(&(meta.len() as u16).to_le_bytes());
+            bytes.push(2);
+            let _ = crate::model::atomic_write(path, &bytes);
+        }
     }
     Some(image)
 }
@@ -864,7 +885,7 @@ fn closing_settings_releases_market_images_even_if_a_load_finishes_late() -> Res
 
     let image = OfficialImage {
         png: CoverPng::decode(include_bytes!("examples/canvas-demo/cover.png").to_vec())?,
-        is_material: false,
+        profile: None,
     };
     app.window_layout().open();
     let market = &mut app.plugins.official_market;
@@ -898,11 +919,13 @@ fn market_disk_images_reuse_verified_png_and_retry_invalid_cache() -> Result<()>
     fs::create_dir(&dir)?;
     let path = dir.canonicalize()?.join("cover.cache");
     let png = CoverPng::decode(include_bytes!("examples/canvas-demo/cover.png").to_vec())?;
-    let image = OfficialImage { png: png.clone(), is_material: true };
+    let m = Manifest::decode(include_str!("examples/canvas-demo/plugin.json"))?;
+    let profile = first_use::Profile::from_manifest(&m);
+    let image = OfficialImage { png: png.clone(), profile: Some(profile.clone()) };
     assert!(cached_official_image(Some(&path), || Some(image.clone())).is_some());
     let reused = cached_official_image(Some(&path), || panic!("valid cover should use disk cache")).unwrap();
     assert_eq!(reused.png.bytes(), png.bytes());
-    assert!(reused.is_material);
+    assert_eq!(reused.profile, Some(profile));
     fs::write(&path, b"invalid")?;
     let fallback = cached_official_image(Some(&path), || Some(image)).unwrap();
     assert_eq!(fallback.png.bytes(), png.bytes());
@@ -940,7 +963,7 @@ fn legacy_preview_update_checks_current_revocations_and_saves_stable_origin() ->
         host.put(ID, old.clone())?;
         let candidate = prepare_record(old.clone(), Package::read(&sample)?, &stable)?;
         host.market_job = Some(MarketJob {
-            id: ID.into(), update: true, cancelled: false,
+            id: ID.into(), update: true, cancelled: false, start_after_install: false,
             result: std::thread::spawn(move || (None, Ok(PreparedMarketRecord { record: candidate, file_review_hash: None }))),
         });
         let mut latest = catalog.clone();
@@ -993,6 +1016,97 @@ fn market_install_explains_real_script_timeout_without_masking_other_errors() {
     assert_eq!(market_prepare_error(fail("插件 ZIP 格式无效")), "插件 ZIP 格式无效");
 }
 
+fn new_market_record(path:&Path,official:bool)->Record{
+    Record {
+        origin: path.to_owned(),
+        from_market: true,
+        official_market: official,
+        presentation: None,
+        package: None,
+        enabled: false,
+        setup_done: false,
+        values: Values::new(),
+        storage: Value::Null,
+        material_granted: false,
+        source_grant: None,
+        device_use_granted: false,
+        codex_tasks_granted: false,
+        selection_shortcut: None,
+        quota_accounts: BTreeSet::new(),
+        launch_apps: BTreeMap::new(),
+        source_refresh_seconds: None,
+        market_revoked: false,
+        status_page_disabled: false,
+        status_page_settings_hidden: false,
+        notice_history: NoticeHistory::default(),
+    }
+}
+
+// 校验时原插件仍可能刷新或被停用。升级和作者自检共用这一处授权与状态迁移。
+fn reconcile_update(record: &mut Record, current: &Record, new_file_permission: bool) -> bool {
+    record.storage = current.storage.clone();
+    record.notice_history = current.notice_history.clone();
+    record.enabled = current.enabled;
+    let manifest=&record.package.as_ref().unwrap().manifest;
+    let migration=current.package.as_ref().is_some_and(|p|migrates_legacy_source(&p.manifest,manifest));
+    record.source_refresh_seconds = current.source_refresh_seconds;
+    let changed=current.network().zip(record.network()).is_some_and(|(a,b)|!a.same_authorization(b));
+    record.source_grant = if new_file_permission || migration || changed {None}
+        else {current.source_grant().cloned()};
+    if record.source_grant().is_none(){record.source_grant=None;}
+    if migration || new_file_permission {
+        record.source_refresh_seconds = None;
+    }
+    if migration {
+        record.device_use_granted=false;
+        record.codex_tasks_granted=false;
+    }
+    current.enabled && !current.status_page_disabled && (migration
+        || current.source_grant().is_some() && record.source_grant().is_none()
+        || manifest.setup.as_ref().is_some_and(|s|s.should_ask(record,manifest)))
+}
+
+pub(super) fn check_upgrade(previous:Option<Package>,package:Package,origin:&Path)->Result<()> {
+    let blank=new_market_record(origin,false);
+    let cold=prepare_record_with_file_review(blank.clone(),package.clone(),origin,false)?;
+    if cold.enabled || cold.source_grant().is_some() || !cold.valid(&package.manifest.id){
+        return Err(fail("首次安装记录或授权异常"));
+    }
+    if let Some(previous)=previous {
+        let old_version=previous.manifest.version.clone();
+        let mut old=prepare_record_with_file_review(blank,previous,origin,false)?;
+        old.enabled=true;
+        let previous=&old.package.as_ref().unwrap().manifest;
+        let review=adds_only_file_permission(previous,&package.manifest);
+        let migration=migrates_legacy_source(previous,&package.manifest);
+        // 只构造本机模拟授权，不触碰真实文件、凭据或外部服务。
+        if migration {
+            old.source_grant=match previous.source_kind() {
+                Some(SourceKind::File)=>Some(SourceGrant::File(PathBuf::from(r"C:\Example\snapshot.json"))),
+                Some(SourceKind::Loopback) if !previous.loopback_bearer && previous.write_sources.is_empty()=>
+                    Some(SourceGrant::Loopback("http://127.0.0.1:28921/status".into())),
+                Some(SourceKind::Loopback)=>Some(SourceGrant::LoopbackActions{
+                    url:"http://127.0.0.1:28921/status".into(),sources:previous.write_sources.clone(),bearer:previous.loopback_bearer}),
+                _=>None
+            };
+            if old.source_grant().is_none(){return Err(fail("原版模拟权限与声明不符"));}
+        }
+        let mut updated=prepare_record_with_file_review(old.clone(),package.clone(),origin,review)
+            .map_err(|e|fail(&format!("从 {old_version} 升级失败，{e}")))?;
+        old.storage=serde_json::json!({"afterRefresh":1});
+        let reconnect=reconcile_update(&mut updated,&old,review);
+        if !updated.enabled || updated.source_grant.is_some() || !updated.valid(&package.manifest.id)
+            || updated.storage!=old.storage || migration && !reconnect {
+            return Err(fail("升级未正确保留设置与数据，或旧授权未清理"));
+        }
+        old.enabled=false;
+        if reconcile_update(&mut updated,&old,review) || updated.enabled {
+            return Err(fail("升级不应重启已停用的插件或要求连接"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn prepare_record(record: Record, package: Package, origin: &Path) -> Result<Record> {
     prepare_record_with_file_review(record, package, origin, false)
@@ -1003,6 +1117,18 @@ fn adds_only_file_permission(old: &Manifest, new: &Manifest) -> bool {
         && new.source_kind() == Some(SourceKind::File)
         && new.permissions.len() == old.permissions.len() + 1
         && old.permissions.iter().all(|(key, value)| new.permissions.get(key) == Some(value))
+}
+
+// 允许已审核的文件或回环插件迁移到宿主的只读来源。旧授权在保存时清理，新权限需单独确认。
+fn migrates_legacy_source(old: &Manifest, new: &Manifest) -> bool {
+    old.id == new.id && old.owner == "status" && new.owner == "status"
+        && matches!(old.source_kind(), Some(SourceKind::Loopback | SourceKind::File))
+        && (new.provider().is_some()
+            || new.supports_codex_reader() && !old.supports_codex_reader()
+            || old.id=="weread.info" && new.source_kind()==Some(SourceKind::Https)
+                && new.network.as_ref().is_some_and(|n|n.reading(&new.id))
+            || new.permissions.is_empty()
+            && (new.declares_device_use() || new.has_capability("codex.tasks")))
 }
 
 fn prepare_record_with_file_review(
@@ -1020,15 +1146,18 @@ fn prepare_record_with_file_review(
             && manifest.owner == "calendar";
         let input_relocation = old.id == "daozai.input-status" && old.id == manifest.id
             && old.version == "1.0.0" && old.owner == "status" && manifest.is_pinned_component();
+        let migration = migrates_legacy_source(old, manifest);
         if old.runtime != manifest.runtime
             || (old.owner != manifest.owner && !lunar_relocation && !input_relocation)
-            || (old.permissions != manifest.permissions
+            || (old.permissions != manifest.permissions && !migration
                 && !(awaiting_file_review && adds_only_file_permission(old, manifest)))
             || old.data_version != manifest.data_version
             || old
                 .capabilities
                 .iter()
                 .any(|capability| !manifest.capabilities.contains(capability)
+                    && !(migration && capability == "timer" && manifest.declares_device_use())
+                    && !(migration && matches!(capability.as_str(),"browser.open" | "apps.launch" | "selection.read"))
                     && !(input_relocation && matches!(capability.as_str(), "status.page" | "status.canvas")))
         {
             return Err(fail("新版本与已安装版本的能力、权限或数据格式不兼容"));
@@ -1042,7 +1171,7 @@ fn prepare_record_with_file_review(
             return Err(fail("新版本删除或更改了已设置的字段类型"));
         }
     }
-    let values = package.settings_values(&record.values);
+    let mut values = package.settings_values(&record.values);
     if record
         .values
         .iter()
@@ -1050,12 +1179,32 @@ fn prepare_record_with_file_review(
     {
         return Err(fail("新版本与已保存的设置不兼容"));
     }
+    if let Some(old) = record.package.as_ref().filter(|_| manifest.setup.is_some()) {
+        // 只清理已发布版本的占位值。保留用户的快递备注、旧自选和持仓。
+        if manifest.id == "sunwenjun131483.express-tracker" || manifest.id == "sunwenjun131483.stock-tracker" {
+            for field in &old.manifest.settings {
+                if matches!(field.default.as_str(),"输入股票代码"|"输入运单号"|"备注（可选）")
+                    && values.get(&field.key) == Some(&field.default)
+                    && manifest.settings.iter().any(|new| new.key == field.key && new.default.is_empty()) {
+                    values.insert(field.key.clone(),String::new());
+                }
+            }
+            if manifest.id == "sunwenjun131483.stock-tracker" && values.get("codes").is_some_and(String::is_empty) {
+                let codes = ["code1","code2","code3"].iter().filter_map(|k| values.get(*k))
+                    .filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(",");
+                values.insert("codes".into(),codes);
+            }
+        }
+    }
     if manifest.runtime == "js" {
         package.render(
             &values,
             &record.storage,
             &chrono::Local::now().date_naive().to_string(),
         )?;
+    }
+    if record.package.is_some() && manifest.setup.as_ref().is_some_and(|s| s.problem(manifest,&values).is_none()) {
+        record.setup_done = record.enabled || record.setup_done;
     }
     record.values = values;
     record.device_use_granted &= package.manifest.declares_device_use();
@@ -1067,3 +1216,61 @@ fn prepare_record_with_file_review(
     record.origin = origin.to_path_buf();
     Ok(record)
 }
+
+
+#[test]
+fn first_use_migrates_legacy_sources_without_inheriting_private_access() -> Result<()> {
+    let mut old: Value = serde_json::from_str(include_str!("examples/canvas-demo/plugin.json"))?;
+    old["permissions"] = serde_json::json!({"source.read":"loopback"});
+    let mut new = old.clone();
+    new["permissions"] = serde_json::json!({"source.read":"system.processes"});
+    let old = Manifest::decode(&old.to_string())?;
+    let native = Manifest::decode(&new.to_string())?;
+    assert!(migrates_legacy_source(&old, &native));
+    assert!(!migrates_legacy_source(&native, &old));
+    new["permissions"] = serde_json::json!({"source.read":"notifications.wechat"});
+    assert!(!migrates_legacy_source(&native, &Manifest::decode(&new.to_string())?));
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要已审核的原版及新版安装包"]
+fn first_use_reviewed_upgrades_keep_personal_values_and_drop_old_connections() -> Result<()> {
+    let old_index=PathBuf::from(std::env::var_os("DAOZAI_REVIEWED_BASE").unwrap());
+    let new_index=PathBuf::from(std::env::var_os("DAOZAI_REVIEWED_CATALOG").unwrap());
+    assert_eq!(market::sha256(&fs::read(&old_index)?),"70f07ed164e59a883d98856b24ebda448df72a6853aa5412df93a7d76aa286bb");
+    assert_eq!(market::sha256(&fs::read(&new_index)?),include_str!("trial_catalog.sha256").trim());
+    let old_catalog=market::Catalog::open(&old_index)?;
+    let new_catalog=market::Catalog::open(&new_index)?;
+    for (id,key,value) in [
+        ("sunwenjun131483.express-tracker","note1","收件点"),
+        ("sunwenjun131483.stock-tracker","code1","sh600519"),
+        ("daozai.live-pay","salary","7689"),
+        ("class.schedule","semester_title","秋季课表"),
+        ("fst.screen-time","work_start","09:25"),
+        ("gwo.fanyi","model","custom-model"),
+    ]{
+        let load=|c:&market::Catalog|c.load(c.entries.iter().find(|e|e.id==id).unwrap());
+        let mut current=prepare_record(new_market_record(&old_index,false),load(&old_catalog)?,&old_index)?;
+        current.values.insert(key.into(),value.into());
+        current.enabled=true;
+        if current.source_kind()==Some(SourceKind::File){
+            current.source_grant=Some(SourceGrant::File(PathBuf::from(r"C:\Example\fixture.json")));
+        }
+        assert!(current.valid(id),"{id}");
+        let mut updated=prepare_record(current.clone(),load(&new_catalog)?,&new_index)?;
+        current.storage=serde_json::json!({"latest":9});
+        reconcile_update(&mut updated,&current,false);
+        assert_eq!(updated.values[key],value,"{id}");
+        assert_eq!(updated.storage,current.storage);
+        if id=="class.schedule"{assert_eq!(updated.source_grant(),current.source_grant());}
+        if id=="sunwenjun131483.stock-tracker"{assert_eq!(updated.values["codes"],value);}
+        if id=="sunwenjun131483.express-tracker"{assert!(updated.values["nu1"].is_empty());}
+        if id=="fst.screen-time"{assert!(updated.source_grant.is_none());}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "upgrade_tests.rs"]
+mod upgrade_tests;

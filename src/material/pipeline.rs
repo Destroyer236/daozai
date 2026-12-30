@@ -290,8 +290,8 @@ fn dock_code(dock: Dock) -> u32 {
 }
 
 #[cfg(feature = "sdk-js")]
-pub(crate) fn validate_plugin_shader(shader: &str) -> Result<(), String> {
-    validate_shader(&format!("{PRELUDE}\n{shader}")).map(|_| ())
+pub(crate) fn validate_plugin_shader(shader: &str) -> Result<bool, String> {
+    validate_shader(&format!("{PRELUDE}\n{shader}")).map(|(_, needs_backdrop)| needs_backdrop)
 }
 
 fn reads_clock(module: &wgpu::naga::Module) -> bool {

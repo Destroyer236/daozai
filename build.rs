@@ -40,6 +40,17 @@ fn main() {
     }
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     if env::var_os("CARGO_FEATURE_SDK_JS").is_some() {
+        println!("cargo:rerun-if-changed=vendor/daozai-topbar");
+        println!("cargo:rerun-if-changed=spike/components/Topbar.cs");
+        let compiler=PathBuf::from(env::var_os("WINDIR").expect("需要 Windows 系统目录"))
+            .join(r"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
+        let bar = Command::new(compiler)
+            .args(["/nologo", "/target:exe", "/optimize+", "/codepage:65001",
+                "/reference:System.Management.dll", "/reference:System.Web.Extensions.dll"])
+            .arg(format!("/out:{}",out_dir.join("daozai-topbar.exe").display()))
+            .args([r"spike\components\Topbar.cs",r"vendor\daozai-topbar\TopBarWindow.cs",r"vendor\daozai-topbar\TopBarPopups.cs"])
+            .status().expect("无法启动顶部菜单栏组件构建");
+        assert!(bar.success(),"顶部菜单栏组件构建失败");
         println!("cargo:rerun-if-changed=vendor/xiaotang-xmas");
         let status = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "vendor/xiaotang-xmas/build.ps1", "-OutputPath"])

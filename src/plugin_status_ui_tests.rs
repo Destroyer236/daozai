@@ -884,8 +884,25 @@ fn plugin_status_pages_render_from_authorized_data_and_keep_the_native_carousel(
     h.app.show_status_page(printer);
     h.hover(cursor, 0.65);
     assert!(has_text(&h, "数据源失联"));
-    assert!(has_text(&h, "检查文件路径和 UTF-8 文本格式"));
+    assert!(has_text(&h, "文件无法读取，请重新选择本地文件"));
+    assert!(has_text(&h, "连接设置"));
     assert!(!has_text(&h, "220 °C"));
+
+    let retry = |h: &mut H| {
+        h.click(egui::pos2(H::local(137.0, 0.0).x, text_y(h, "重新尝试")));
+    };
+    let source=profile.join(printer).join("status.json");
+    fs::write(&source,[0xff,0xfe]).unwrap();
+    retry(&mut h);
+    settled(&mut h,printer,StatusHealth::Offline);
+    h.hover(cursor,0.2);
+    assert!(has_text(&h,"请改用 UTF-8 文本文件"));
+    fs::write(&source,json!({"state":"idle","label":"文件已恢复"}).to_string()).unwrap();
+    retry(&mut h);
+    settled(&mut h,printer,StatusHealth::Ready);
+    h.hover(cursor,0.2);
+    assert!(has_text(&h,"文件已恢复"));
+    assert!(!has_text(&h,"连接设置"));
 
     h.app
         .plugins
@@ -1168,4 +1185,82 @@ fn codex_shared_panel_submits_answers_and_an_explicit_approval_to_the_pending_id
     let approval = received.recv_timeout(Duration::from_secs(3)).unwrap();
     assert_eq!(approval, json!({"id":"approval-103","result":{"decision":"accept"}}));
     server.join().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "需要本地已审核的两份插件目录"]
+fn first_use_reviewed_lyrics_preview_applies_and_reverts_on_both_market_versions() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|error|error.into_inner());
+    let dest=std::env::var_os("DAOZAI_PREVIEW_OUTPUT").map(std::path::PathBuf::from);
+    let capture=|h:&H,name:&str|{
+        let Some(folder)=&dest else{return;};
+        std::fs::create_dir_all(folder).unwrap();
+        let p=h.ctx.pixels_per_point();
+        let mut raster=crate::preview_raster::Raster::new((crate::app::CANVAS_W*p) as usize,(WIN_H*p) as usize);
+        raster.update_textures(&egui::TexturesDelta{set:vec![(egui::TextureId::default(),egui::epaint::ImageDelta::full(h.ctx.fonts(|f|f.image()),egui::TextureOptions::LINEAR))],..Default::default()});
+        raster.buf.fill([0.10,0.12,0.16,1.0]);
+        raster.draw(&h.ctx.tessellate(h.shapes.clone(),p),p);
+        let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);
+        let image=image::RgbaImage::from_raw(raster.w as u32,raster.h as u32,rgba).unwrap();
+        let rect=h.region.expand(10.).intersect(Rect::from_min_size(Pos2::ZERO,egui::vec2(crate::app::CANVAS_W,WIN_H)));
+        image::imageops::crop_imm(&image,(rect.left()*p) as u32,(rect.top()*p) as u32,(rect.width()*p) as u32,(rect.height()*p) as u32)
+            .to_image().save(folder.join(format!("senyu.lyrics-color-{name}.png"))).unwrap();
+    };
+    for base in [true,false] {
+        let id="senyu.lyrics-color";
+        let mut h=H::new();
+        if !base && dest.is_some(){h.ctx.set_pixels_per_point(2.0);}
+        h.app.settings.island_lyrics=false;
+        h.app.settings.island_lyric_style=false;
+        h.app.settings.expanded_lyric_style=false;
+        h.app.plugins.install_reviewed_lyrics_for_test(base).unwrap();
+        settled(&mut h,id,StatusHealth::Ready);
+        h.app.show_status_page(id);
+        h.hover(H::local(200.,80.),0.8);
+        assert!(h.app.plugins.lyrics_surface(true).is_none());
+        for color in ["#FFFFFF","#38BDF8","#F9A8D4"] {
+            assert!(has_text(&h,color),"歌词调色器的输入框没有显示 {color}");
+        }
+        if !base{capture(&h,"editor");}
+        h.click_text("#FFFFFF");
+        let key=|key,modifiers|egui::Event::Key{key,physical_key:None,pressed:true,repeat:false,modifiers};
+        h.frame(vec![key(egui::Key::A,egui::Modifiers{ctrl:true,command:true,..Default::default()}),
+                     egui::Event::Paste("#13AB56".into())]);
+        if base {
+            h.frame(vec![key(egui::Key::Enter,egui::Modifiers::NONE)]);
+            let deadline=Instant::now()+Duration::from_secs(5);
+            while !h.app.plugins.status_page(id).and_then(|(_,s,_)|s)
+                .is_some_and(|s|s.fields.iter().any(|f|f.value.as_deref()==Some("#13AB56"))) {
+                assert!(Instant::now()<deadline,"旧版色值回车没有更新预览");
+                std::thread::sleep(Duration::from_millis(5));
+                h.frame(vec![]);
+            }
+        }
+        h.click_text("预览并应用");
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while !h.app.plugins.lyrics_preview_pending(){
+            assert!(Instant::now()<deadline,"没有打开配色预览");
+            std::thread::sleep(Duration::from_millis(5));
+            h.frame(vec![]);
+        }
+        h.hover(H::local(208.,120.),0.32);
+        assert!(has_text(&h,"歌词预览"));
+        h.click_text("展开");
+        h.click_text("收起时显示歌词");
+        assert!(h.app.plugins.lyrics_surface(true).is_none());
+        assert!(!h.app.settings.island_lyrics);
+        if !base{capture(&h,"preview");}
+        h.click_text("应用到歌词");
+        h.frame(vec![]);
+        assert!(h.app.plugins.lyrics_surface(true).is_some() && h.app.plugins.lyrics_surface(false).is_some());
+        assert!(h.app.settings.island_lyrics && h.app.settings.island_lyric_style && h.app.settings.expanded_lyric_style);
+        assert_eq!(h.app.plugins.lyrics_surface(true).unwrap().base,Some(egui::Color32::from_rgb(0x13,0xAB,0x56)),"不能丢失最后填写的色值");
+        if !base{capture(&h,"applied");}
+        h.click_text("撤销");
+        h.frame(vec![]);
+        assert!(h.app.plugins.lyrics_surface(true).is_none());
+        assert!(!h.app.settings.island_lyrics && !h.app.settings.island_lyric_style && !h.app.settings.expanded_lyric_style);
+        assert!(!h.app.plugins.lyrics_preview_pending());
+    }
 }

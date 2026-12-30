@@ -15,6 +15,12 @@ use eframe::egui::{self, Color32};
 use std::sync::Arc;
 
 #[cfg(windows)]
+#[path = "first_use_ui.rs"]
+mod first_use_ui;
+#[cfg(windows)]
+#[path = "upgrade_ui.rs"]
+mod upgrade_ui;
+#[cfg(windows)]
 #[path = "market_browse_model.rs"]
 mod market_browse_model;
 #[cfg(windows)]
@@ -37,6 +43,7 @@ pub(crate) enum SettingsNavigation {
     Tab(usize),
     Plugin(String),
     OpenStatus(String),
+    Mail,
 }
 
 const COVERS: &str = "settings-plugin-covers";
@@ -45,6 +52,9 @@ type CoverCache = std::collections::VecDeque<(egui::Id, Option<egui::TextureHand
 #[cfg(windows)]
 #[derive(Clone)]
 struct SourceDialog {
+    import:import_once::Preview,
+    model: Option<String>,
+    login: Option<source_https::accounts::DeviceLogin>,
     plugin: String,
     url: String,
     private_ip: String,
@@ -52,6 +62,9 @@ struct SourceDialog {
     loopback_paths: Vec<source_write::WriteSource>,
     loopback_bearer: bool,
     loopback_token: String,
+    provider: Option<native_source::Provider>,
+    choice: native_source::Choice,
+    show_pinned: bool,
     secrets: BTreeMap<String, SecretInput>,
     error: String,
     result: Option<&'static str>,
@@ -81,6 +94,73 @@ impl SourceDialog {
         }
     }
 
+    fn translation_ui(&mut self,ui:&mut egui::Ui)->bool {
+        use source_https::accounts::TRANSLATION;
+        let Some(model)=self.model.as_mut() else{return true};
+        ui.label(crate::tr!("选择你已有密钥的翻译服务","Choose the service for your API key"));
+        ui.horizontal_wrapped(|ui|{
+            for (name,url,default,_) in TRANSLATION {
+                if ui.selectable_label(self.url==url,name).clicked(){
+                    self.url=url.into();
+                    *model=default.into();
+                }
+            }
+            if ui.selectable_label(!self.url.is_empty() && !TRANSLATION.iter().any(|(_,url,_,_)|*url==self.url),
+                crate::tr!("其他服务","Other service")).clicked(){self.url="https://".into();}
+        });
+        if self.url.is_empty() {
+            settings_hint(ui,crate::tr!("选择后自动填好模型和地址。每次翻译前可预览并确认发送内容。","Presets fill in the model and address. Review each request before sending."));
+            return false;
+        }
+        let preset=TRANSLATION.iter().any(|(_,url,_,_)|*url==self.url);
+        let mut field=|ui:&mut egui::Ui|{
+            ui.horizontal(|ui|{
+                ui.label(crate::tr!("模型","Model"));
+                ui.add(egui::TextEdit::singleline(model).char_limit(80).desired_width(242.));
+            });
+        };
+        if preset {
+            ui.collapsing(crate::tr!("更换模型","Change model"),field);
+        } else {
+            field(ui);
+        }
+        !preset
+    }
+
+    fn github_login_ui(&mut self,ui:&mut egui::Ui,client:&'static str) {
+        use source_https::accounts::{github_login,Login};
+        let Some(state)=self.login.clone() else{
+            if ui.button(crate::tr!("用 GitHub 登录","Sign in with GitHub")).clicked(){
+                self.login=Some(github_login(client));
+                self.error.clear();
+                ui.ctx().request_repaint();
+            }
+            return;
+        };
+        if let Ok(mut login)=state.lock(){
+            match &mut *login {
+                Login::Waiting=>{ui.spinner();},
+                Login::Code(code)=>{
+                    ui.horizontal(|ui|{
+                        ui.monospace(code.as_str());
+                        if ui.button(crate::tr!("复制登录码","Copy code")).clicked(){ui.ctx().copy_text(code.clone());}
+                        ui.hyperlink_to(crate::tr!("去 GitHub 确认","Continue on GitHub"),"https://github.com/login/device");
+                    });
+                },
+                Login::Accepted(value)=>{
+                    self.secrets.entry(String::new()).or_default().value=std::mem::take(value);
+                    self.login=None;
+                    self.result=Some(crate::tr!("登录成功，确认后开始读取通知","Signed in. Confirm to read notifications."));
+                },
+                Login::Error(message)=>{self.error=message.to_string();self.login=None;},
+            }
+        }
+        if self.login.is_some(){
+            if ui.button(crate::tr!("取消登录","Cancel sign-in")).clicked(){self.login=None;}
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+        }
+    }
+
     fn changes(&self) -> source_secrets::Changes {
         self.secrets.iter().filter_map(|(slot, input)| {
             if input.clear {
@@ -96,16 +176,23 @@ impl SourceDialog {
 
 #[cfg(windows)]
 fn source_preset(manifest: &Manifest) -> String {
-    manifest.loopback_default_url.clone()
+    companion::Service::for_manifest(manifest).map(|service|service.url().to_owned())
+        .or_else(||manifest.loopback_default_url.clone())
         .or_else(|| manifest.network.as_ref()?.url.clone())
         .unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn visible_endpoint(url: &str) -> String {
+    url::Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|u| u.origin().ascii_serialization()).unwrap_or_default()
 }
 
 #[cfg(windows)]
 fn source_destination(ui: &mut egui::Ui, source: &source_https::NetworkSource) {
     let host = url::Url::parse(&source.url).ok().and_then(|url| url.host_str().map(str::to_owned));
     let target = format!("{} · {}", host.as_deref().unwrap_or(&source.url), source.key);
-    ui.add(egui::Label::new(target).truncate()).on_hover_text(&source.url);
+    ui.add(egui::Label::new(target).truncate()).on_hover_text(visible_endpoint(&source.url));
     for (header, value) in &source.headers {
         let text = format!("{header}: {value}");
         ui.add(egui::Label::new(&text).truncate()).on_hover_text(&text);
@@ -114,6 +201,29 @@ fn source_destination(ui: &mut egui::Ui, source: &source_https::NetworkSource) {
 
 #[cfg(windows)]
 fn source_credentials_ui(ui: &mut egui::Ui, network: &source_https::Network, dialog: &mut SourceDialog) {
+    if let Some(account)=network.account() {
+        let (label,url)=account.link();
+        if account==source_https::accounts::Account::GitHub {
+            settings_hint(ui,crate::tr!("只读取 GitHub 通知和仓库列表。","Read GitHub notifications and your repository list only."));
+        } else if account==source_https::accounts::Account::Todoist {
+            settings_hint(ui,crate::tr!("只读取 Todoist 任务列表。","Read your Todoist tasks only."));
+        } else if account==source_https::accounts::Account::Mimo {
+            settings_hint(ui,crate::tr!("只读取 MiMo 余额和每日用量。","Read MiMo balance and daily usage only."));
+        } else if network.reading(&dialog.plugin) {
+            settings_hint(ui,crate::tr!("岛仔只向微信读书请求所选周期的阅读统计。显示书名需单独开启。","Only request the selected period's reading statistics. Book titles are optional."));
+        }
+        if account==source_https::accounts::Account::GitHub {
+            if let Some(client)=source_https::accounts::github_id() {
+                dialog.github_login_ui(ui,client);
+            }
+        }
+        ui.hyperlink_to(label,url);
+        settings_hint(ui,crate::tr!("凭据保存在 Windows 凭据管理器。插件只接收读取结果。","Credentials stay in Windows Credential Manager. Only results reach the plugin."));
+    } else if dialog.model.is_some() {
+        if let Some((_,_,_,link))=source_https::accounts::TRANSLATION.iter().find(|(_,url,_,_)| *url==dialog.url){
+            ui.hyperlink_to(crate::tr!("获取此服务的密钥","Get an API key"),*link);
+        }
+    }
     let sources = network.sources.as_deref().unwrap_or_default();
     if network.credential.is_none() {
         for source in sources.iter().filter(|source| source.credential.is_none()) {
@@ -124,15 +234,24 @@ fn source_credentials_ui(ui: &mut egui::Ui, network: &source_https::Network, dia
         let input = dialog.secrets.entry(slot.to_owned()).or_default();
         ui.separator();
         ui.label(egui::RichText::new(&credential.label).strong());
-        for source in sources.iter().filter(|source| slot.is_empty() || source.credential.as_deref() == Some(slot)) {
-            source_destination(ui, source);
-        }
-        settings_hint(ui, &crate::tr!("凭据请求头 · {}", "Credential header · {}"; &credential.header));
+        let known=network.account().is_some();
+        let destinations=|ui:&mut egui::Ui|{
+            for source in sources.iter().filter(|source| slot.is_empty() || source.credential.as_deref() == Some(slot)) {
+                source_destination(ui, source);
+            }
+        };
+        if !known {destinations(ui);}
+        ui.push_id(slot,|ui|{
+            ui.collapsing(crate::tr!("查看接口详情","API details"),|ui|{
+                if known {destinations(ui);}
+                settings_hint(ui, &crate::tr!("凭据请求头 · {}", "Credential header · {}"; &credential.header));
+            });
+        });
         if let Some(url) = credential.exchange_url() {
             settings_hint(ui, crate::tr!("此密钥还会发送到以下地址换取访问令牌。", "This key is also sent to this address to obtain an access token."));
             ui.add(egui::Label::new(url).truncate()).on_hover_text(url);
         }
-        let hint = if input.stored && !slot.is_empty() { crate::tr!("已保存，填入新值可更换", "Saved. Enter a new value to replace it") }
+        let hint = if input.stored { crate::tr!("已保存，填入新值可更换", "Saved. Enter a new value to replace it") }
             else if !slot.is_empty() { crate::tr!("未配置，可稍后填写", "Not configured. You can add it later") }
             else { crate::tr!("输入密钥", "Enter key") };
         ui.add_enabled(!input.clear, egui::TextEdit::singleline(&mut input.value)
@@ -164,7 +283,8 @@ fn source_credential_fields_show_destinations_and_keep_inputs_separate() -> Resu
         let network: source_https::Network = serde_json::from_value(config)?;
         assert!(network.valid(&Values::new()));
         let mut dialog = SourceDialog {
-            plugin: "example.form".into(), url: String::new(), private_ip: String::new(), network: Some(network.clone()),
+            import:Default::default(), provider: None, choice: Default::default(), show_pinned: false,
+            model:None, login:None, plugin: "example.form".into(), url: String::new(), private_ip: String::new(), network: Some(network.clone()),
             loopback_paths: Vec::new(), loopback_bearer: false, loopback_token: String::new(),
             secrets: BTreeMap::new(), error: String::new(), result: None,
         };
@@ -797,7 +917,7 @@ fn owner_settings_tab(owner: &str) -> usize {
     }
 }
 
-fn standalone_settings_page(manifest: &Manifest) -> bool {
+pub(super) fn standalone_settings_page(manifest: &Manifest) -> bool {
     manifest.owner == "status" && manifest.is_status_page()
         && (manifest.has_settings_content() || manifest.source_kind().is_some() || manifest.has_capability("codex.tasks")
             || manifest.events.as_ref().is_some_and(|events| events.contains(&EventName::DeviceUse)))
@@ -934,7 +1054,7 @@ impl LocalPlugins {
             ui,
             "page-shortcuts-display",
             crate::tr!("快捷切换图标", "Page shortcut icons"),
-            crate::tr!("在岛仔展开后的底部与页码点同排显示", "Show next to the page dots at the bottom of the expanded island"),
+            crate::tr!("开启至少两个页面后，图标显示在展开页底部的页码点旁", "Enable at least two pages to show icons next to the page dots"),
             *show,
             true,
         );
@@ -1209,7 +1329,9 @@ impl LocalPlugins {
     #[cfg(windows)]
     fn current_page(&self, ui: &egui::Ui, nothing_installed: bool) -> PluginPage {
         ui.data(|data| data.get_temp::<PluginPage>(egui::Id::new("settings-plugins-market")))
-            .unwrap_or(if nothing_installed && self.invalid.is_empty() {
+            .unwrap_or(if crate::model::plugin_trial() {
+                PluginPage::Market(MarketView::Local)
+            }else if nothing_installed && self.invalid.is_empty() {
                 PluginPage::Market(MarketView::Online)
             } else {
                 PluginPage::Mine
@@ -1318,7 +1440,7 @@ impl LocalPlugins {
             ) {
                 market_browse_ui::close_detail(ui);
                 let page = if index == 0 {
-                    let view = MarketView::Online;
+                    let view = if crate::model::plugin_trial(){MarketView::Local}else{MarketView::Online};
                     forget_covers(ui);
                     if let Err(error) = self.load_market_view(view, true) {
                         self.notice = error.to_string();
@@ -1367,6 +1489,23 @@ impl LocalPlugins {
         };
         #[cfg(windows)]
         self.market_file_update_dialog(ui);
+        #[cfg(windows)]
+        self.upgrade_banner(ui);
+        #[cfg(windows)]
+        if let Some(path)=market::Catalog::trial_path(){
+            let trial=crate::model::plugin_trial();
+            ui.horizontal_wrapped(|ui|{
+                let label=if trial{crate::tr!("重启并返回原配置","Restart and return")}else{crate::tr!("重启体验新版插件","Restart to try plugins")};
+                if ui.add_enabled(!self.market_busy(),egui::Button::new(label)).clicked(){
+                    if trial || bounded(&path,64*1024).is_ok_and(|text| Some(market::sha256(text.as_bytes()).as_str())==crate::model::plugin_trial_digest()) {
+                        self.switch_trial=true;
+                        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                    }else{ self.notice=crate::tr!("未找到与此测试版匹配的体验集市","Matching trial catalog is missing").into(); }
+                }
+                settings_hint(ui,if trial{crate::tr!("体验集市 · 设置、插件和插件密钥独立保存","Separate trial settings, plugins and plugin credentials")}else{crate::tr!("体验集市单独保存配置","Trial settings are saved separately")});
+            });
+            ui.add_space(5.);
+        }
         if !self.notice.is_empty() {
             settings_hint(ui, &self.notice);
             ui.add_space(4.0);
@@ -1395,7 +1534,7 @@ impl LocalPlugins {
                 ui.data_mut(|data| data.insert_temp(page_id, PluginPage::Market(MarketView::Local)));
             }
             plugin_feedback(ui);
-            return None;
+            return self.first_use_dialog(ui, tasks_on, calendar_on, quota_on);
         }
         if ids.is_empty() && self.invalid.is_empty() {
             settings_card(ui, |ui| {
@@ -1498,13 +1637,8 @@ impl LocalPlugins {
         #[cfg(windows)]
         self.detail_drawer(ui, MarketView::Online);
         #[cfg(windows)]
-        self.source_dialog(ui);
-        #[cfg(all(windows, feature = "sdk-material"))]
-        {
-            if self.confirm_material_permission(ui) {
-                jump = Some(SettingsNavigation::Tab(crate::extras::SETTINGS_TAB_APPEARANCE));
-            }
-            material_error(ui);
+        if let Some(target) = self.first_use_dialog(ui, tasks_on, calendar_on, quota_on) {
+            jump = Some(target);
         }
         plugin_feedback(ui);
         jump
@@ -1583,6 +1717,8 @@ impl LocalPlugins {
         let place = owner_label(owner_key).unwrap_or(owner_key);
         let (path, tip) = if material {
             (crate::tr!("设置 › 外观 › 材质 ›", "Settings › Appearance › Material ›").to_owned(), crate::tr!("前往外观设置", "Open Appearance").to_owned())
+        } else if appearance == Some(appearance_assets::Kind::Lyrics) {
+            (crate::tr!("设置 › 音乐 › 歌词样式 ›", "Settings › Music › Lyrics style ›").to_owned(), crate::tr!("前往音乐设置", "Open Music").to_owned())
         } else if let Some(kind) = appearance {
             (crate::tr!("设置 › 外观 › {} ›", "Settings › Appearance › {} ›"; kind.label()), crate::tr!("前往外观设置", "Open Appearance").to_owned())
         } else if standalone {
@@ -1667,7 +1803,7 @@ impl LocalPlugins {
                         #[cfg(windows)]
                         let navigate = if has_source {
                             ui.horizontal(|ui| {
-                                let label = if self.source_grant(id).is_some() { crate::tr!("数据源已授权 ›", "Data access granted ›") } else { crate::tr!("授权数据源 ›", "Authorize data source ›") };
+                                let label = if self.source_grant(id).is_some() { crate::tr!("数据源已授权 ›", "Data access granted ›") } else { crate::tr!("连接 ›", "Connect ›") };
                                 if path_button(ui, label, false, crate::tr!("管理这个插件可读取的数据源", "Manage data sources this plugin can read")) {
                                     self.open_source_dialog(ui, id);
                                 }
@@ -1695,6 +1831,8 @@ impl LocalPlugins {
                         if navigate {
                             if material {
                                 *jump = Some(SettingsNavigation::Tab(crate::extras::SETTINGS_TAB_APPEARANCE));
+                            } else if appearance == Some(appearance_assets::Kind::Lyrics) {
+                                *jump = Some(SettingsNavigation::Tab(owner_settings_tab("music")));
                             } else if paused {
                                 *jump = Some(SettingsNavigation::Tab(crate::extras::SETTINGS_TAB_PAGES));
                             } else if standalone || (on && has_settings) {
@@ -1713,6 +1851,13 @@ impl LocalPlugins {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 #[cfg(windows)]
                 ui.menu_button(egui::RichText::new("···").color(muted_color(ui)), |ui| {
+                    if !revoked {
+                        let label = Self::start_for_record(&self.records[id]).resume(on);
+                        if ui.button(label).clicked() {
+                            self.request_start(id);
+                            ui.close_menu();
+                        }
+                    }
                     let storage = self.records.get(id).and_then(|record| record.package.as_ref())
                         .is_some_and(|package| package.manifest.has_capability("storage"));
                     if storage && ui.button(crate::tr!("导出数据", "Export data")).clicked() {
@@ -1758,6 +1903,13 @@ impl LocalPlugins {
                     self.pending = Some(id.to_owned());
                 }
                 if !revoked && plugin_switch(ui, id, on, if on { crate::tr!("停用插件", "Disable plugin") } else { crate::tr!("启用插件", "Enable plugin") }) {
+                    #[cfg(windows)]
+                    if !on && !material && self.records.get(id).is_some_and(|r| r.package.as_ref().is_some_and(|p|
+                        p.manifest.setup.as_ref().is_some_and(|s| s.should_ask(r,&p.manifest)))
+                        || matches!(Self::start_for_record(r), first_use::Start::Authorize | first_use::Start::Connect)) {
+                        self.request_start(id);
+                        return;
+                    }
                     if material {
                         #[cfg(all(windows, feature = "sdk-material"))]
                         if self.request_material(ui, (!selected).then_some(id)) && !selected {
@@ -1806,6 +1958,14 @@ impl LocalPlugins {
             _ => String::new(),
         };
         let mut dialog = SourceDialog {
+            import:Default::default(), provider: manifest.provider(),
+            login:None,
+            model:manifest.https_post().then(||self.records[id].values.get("model").cloned()).flatten(),
+            choice: match grant {
+                Some(SourceGrant::Native { choice, .. }) => choice.clone(),
+                _ => native_source::Choice::default(),
+            },
+            show_pinned: manifest.has_surface(Surface::IslandPinned) && (grant.is_none() || self.pinned_items().any(|(key, _)| key == id)),
             plugin: id.to_owned(), url, private_ip, network: self.records[id].network().cloned(),
             loopback_paths: manifest.write_sources.clone(), loopback_bearer: manifest.loopback_bearer, loopback_token: String::new(),
             secrets: BTreeMap::new(), error: String::new(), result: None,
@@ -1827,15 +1987,16 @@ impl LocalPlugins {
         };
         let manifest = &self.records[id].package.as_ref().unwrap().manifest;
         let preset = source_preset(manifest);
+        let companion = companion::Service::for_manifest(manifest);
         let name = &manifest.name;
-        let grant = self.source_grant(id);
+        let grant = self.records[id].source_grant();
         let network = self.records[id].network().cloned();
         let same_scope = match (dialog.network.as_ref(), network.as_ref()) {
             (Some(before), Some(after)) => before.same_authorization(after),
             (None, None) => true,
             _ => false,
         };
-        if !same_scope || manifest.write_sources != dialog.loopback_paths || manifest.loopback_bearer != dialog.loopback_bearer {
+        if !same_scope || dialog.provider != manifest.provider() || manifest.write_sources != dialog.loopback_paths || manifest.loopback_bearer != dialog.loopback_bearer {
             self.open_source_dialog(ui, id);
             return;
         }
@@ -1846,6 +2007,8 @@ impl LocalPlugins {
         }).collect();
         let ctx = ui.ctx().clone();
         let mut pick = false;
+        let mut suggested_file = None;
+        let mut imported=None;
         let mut approve = false;
         let mut revoke = false;
         let modal = egui::Modal::new(key.with("window"))
@@ -1855,19 +2018,27 @@ impl LocalPlugins {
                 ui.set_width(395.0);
                 settings_apply_style(ui);
                 let mut close = settings_modal_title(ui, if network.as_ref().is_some_and(|network| network.user_post) {
-                    crate::tr!("HTTPS 提交授权", "HTTPS submission access")
+                    if dialog.model.is_some() {crate::tr!("连接翻译服务", "Connect translation service")} else {crate::tr!("授权发送内容", "Authorize submissions")}
+                } else if kind == SourceKind::Native {
+                    crate::tr!("允许访问", "Allow access")
                 } else if dialog.loopback_paths.is_empty() {
-                    crate::tr!("只读数据源", "Read-only data sources")
+                    crate::tr!("连接只读数据", "Connect read-only data")
                 } else { crate::tr!("本机数据与操作", "Local data and actions") });
                 ui.add(egui::Label::new(name).truncate());
-                settings_hint(ui, crate::tr!("仅在插件和所属页面均开启时刷新。", "Refreshes while the plugin and its page are enabled."));
+                if !network.as_ref().is_some_and(|n|n.user_post) {
+                    settings_hint(ui, crate::tr!("仅在插件和所属页面均开启时刷新。", "Refreshes while the plugin and its page are enabled."));
+                }
                 if let Some(grant) = grant {
                     ui.colored_label(ok_color(ui), egui::RichText::new(dialog.result.unwrap_or(crate::tr!("已授权", "Authorized"))).strong());
                     let target = match grant {
+                        SourceGrant::Native { provider, .. } => provider.label().into(),
+                        SourceGrant::Companion(service) => service.name().into(),
+                        SourceGrant::TokenUsage => crate::tr!("Token Monitor 本机用量汇总","Local Token Monitor totals").into(),
                         SourceGrant::File(path) => path.to_string_lossy(),
+                        SourceGrant::Imported(_) => crate::tr!("已导入本地副本，原文件未连接","Local copy imported. The file is not linked.").into(),
                         SourceGrant::Loopback(url) | SourceGrant::LoopbackActions { url, .. }
-                        | SourceGrant::Https { url } | SourceGrant::HttpsPost { url } => url.as_str().into(),
-                        SourceGrant::HttpsPrivate { url, ip } => format!("{url} · {ip}").into(),
+                        | SourceGrant::Https { url } | SourceGrant::HttpsPost { url } => visible_endpoint(url).into(),
+                        SourceGrant::HttpsPrivate { url, ip } => format!("{} · {ip}", visible_endpoint(url)).into(),
                         SourceGrant::HttpsSources { hosts, .. } => hosts.join("、").into(),
                     };
                     ui.add(egui::Label::new(target.as_ref()).truncate()).on_hover_text(target.as_ref());
@@ -1875,25 +2046,104 @@ impl LocalPlugins {
                     settings_hint(ui, result);
                 }
                 match kind {
+                    SourceKind::Native => {
+                        let provider = manifest.provider().unwrap();
+                        let pinned = manifest.has_surface(Surface::IslandPinned);
+                        if provider == native_source::Provider::Creality {
+                            dialog.choice.names=native_source::printers::list(&self.records[id].values).into_iter().map(|(_,ip)|ip).collect();
+                        }
+                        approve = dialog.native_controls(ui, &mut self.native, provider, pinned, grant.is_some());
+                    }
+                    SourceKind::File if id==token_usage::PLUGIN && !manifest.source_file_optional => {
+                        ui.label(crate::tr!("连接本机 Token Monitor","Connect local Token Monitor"));
+                        settings_hint(ui,crate::tr!("先启动 Token Monitor，等它完成扫描。岛仔只读默认目录中的统计缓存，插件只收到用量、工具名和统计时间。","Start Token Monitor and wait for a scan. Only usage, tool names and timestamps reach the plugin."));
+                        if ui.button(crate::tr!("读取本机统计","Read local totals")).clicked(){
+                            imported=Some(SourceGrant::TokenUsage);
+                        }
+                        ui.collapsing(crate::tr!("其他方式与文件范围","Alternatives and file scope"),|ui|{
+                            settings_hint(ui,r"%APPDATA%\Token Monitor\collector-anchor.json");
+                            settings_hint(ui,crate::tr!("也可授权读取兼容的 v2 用量快照。插件将收到所选文件的全部内容，最大 128 KiB。","Alternatively share one compatible v2 snapshot, up to 128 KiB. The plugin will receive that entire file."));
+                            if let Some(path)=std::env::var_os("APPDATA").map(PathBuf::from)
+                                .map(|base|base.join("Token Monitor").join("daozai-token-usage.json")).filter(|p|p.is_file()){
+                                if ui.button(crate::tr!("连接已导出的用量快照","Connect exported snapshot")).clicked(){suggested_file=Some(path);}
+                            }
+                            pick=ui.button(crate::tr!("选择其他快照…","Choose another snapshot…")).clicked();
+                        });
+                    }
                     SourceKind::File => {
-                        pick = ui.button(if grant.is_some() { crate::tr!("更换读取文件…", "Change file…") } else { crate::tr!("选择并授权读取文件…", "Choose and authorize a file…") }).clicked();
+                        if manifest.source_file_optional {
+                            dialog.import.draw(ui,id);
+                            if let Some(copy)=dialog.import.choice(){
+                                if ui.button(crate::tr!("确认导入副本","Confirm import")).clicked(){imported=Some(copy);}
+                            } else {
+                                pick=ui.button(crate::tr!("持续读取一个文件…","Link a file for continuous reading…")).clicked();
+                            }
+                        }else{
+                            pick = ui.button(if grant.is_some() { crate::tr!("更换读取文件…", "Change file…") } else { crate::tr!("选择并授权读取文件…", "Choose and authorize a file…") }).clicked();
+                        }
                         settings_hint(ui, crate::tr!("只读一个本地 UTF-8 文本文件（最多 128 KiB）。截图和 PDF 需先转换。", "Reads one local UTF-8 text file up to 128 KiB. Convert images or PDFs first."));
                     }
                     SourceKind::Loopback => {
-                        ui.add(egui::TextEdit::singleline(&mut dialog.url)
-                            .char_limit(2048).desired_width(385.0)
-                            .hint_text("http://127.0.0.1:8080/status"));
-                        if dialog.loopback_paths.is_empty() {
+                        let download=companion::Service::download_for(manifest);
+                        if let Some(service)=download.filter(|_|dialog.url==preset){
+                            self.native.downloads.draw(service,ui,&self.dir);
+                        }
+                        let default_endpoint = !preset.is_empty() && dialog.url == preset;
+                        let known=default_endpoint && (companion.is_some() || download.is_some());
+                        if default_endpoint && !known {ui.label(visible_endpoint(&preset));}
+                        let before=dialog.url.clone();
+                        let mut edit_url = |ui: &mut egui::Ui| {
+                            let masked = dialog.url.contains('?');
+                            ui.add(egui::TextEdit::singleline(&mut dialog.url).password(masked)
+                                .char_limit(2048).desired_width(385.0)
+                                .hint_text("http://127.0.0.1:8080/status"));
+                        };
+                        if manifest.supports_codex_reader() {
+                            settings_hint(ui,crate::tr!("选用 CodexBridge 后关闭任务订阅，读取会话标识、项目、用量和额度。","Enabling CodexBridge disables task subscription and shares session IDs, projects, usage and quota."));
+                        } else if !default_endpoint {
+                            edit_url(ui);
+                        } else {
+                            ui.collapsing(crate::tr!("高级设置", "Advanced"), edit_url);
+                        }
+                        if before!=dialog.url {dialog.loopback_token.clear();}
+                        if known && !dialog.loopback_paths.is_empty() {
+                            settings_hint(ui,crate::tr!("允许查看进程。每次结束进程都需要你再次确认。","Allow process monitoring. Ending a process requires separate confirmation."));
+                        } else if known || manifest.supports_codex_reader() {
+                            // 预设连接的读取范围已在上方列明。
+                        } else if dialog.loopback_paths.is_empty() {
                             settings_hint(ui, crate::tr!("仅向填写的本机地址发送 GET 请求。", "GET requests are sent only to the local address entered."));
                         } else {
                             settings_hint(ui, crate::tr!("刷新读取上述地址。点击插件按钮时向同一主机和端口发送 POST。", "Refresh reads the address above. Plugin buttons POST to the same host and port."));
                             for source in &dialog.loopback_paths { ui.label(format!("POST {}", source.path)); }
-                            if dialog.loopback_bearer {
-                                ui.add(egui::TextEdit::singleline(&mut dialog.loopback_token).password(true).char_limit(256).desired_width(385.0)
-                                    .hint_text(crate::tr!("配对凭据", "Pairing token")));
+                        }
+                        if dialog.loopback_bearer {
+                            if download==Some(companion::Service::Process) {
+                                let choose=crate::tr!("选择配对文件 token.txt","Select token.txt");
+                                if ui.button(choose).clicked(){
+                                    match crate::system::pick_files_for(choose,false) {
+                                        Ok(paths)=>if let Some(path)=paths.first(){
+                                            dialog.loopback_token=companion::process_pairing_file(path).unwrap_or_default();
+                                            dialog.error=if dialog.loopback_token.is_empty(){
+                                                crate::tr!("请选择控制助手生成的 token.txt","Choose token.txt generated by the process bridge").to_owned()
+                                            }else{String::new()};
+                                        },
+                                        Err(e)=>dialog.error=e.to_string(),
+                                    }
+                                }
+                                if !dialog.loopback_token.is_empty() {
+                                    settings_hint(ui,crate::tr!("已选择配对凭据，连接前会先检查助手协议。","Pairing token selected. The service protocol will be checked before connecting."));
+                                }
                             }
+                            let mut edit_token=|ui:&mut egui::Ui|{
+                                ui.add(egui::TextEdit::singleline(&mut dialog.loopback_token).password(true).char_limit(256).desired_width(365.0)
+                                    .hint_text(crate::tr!("配对凭据", "Pairing token")));
+                            };
+                            if download==Some(companion::Service::Process) && default_endpoint {
+                                ui.collapsing(crate::tr!("手动输入配对凭据","Enter pairing token manually"),edit_token);
+                            }else{edit_token(ui);}
                         }
                         let label = if grant.is_some() { crate::tr!("更新授权", "Update access") }
+                            else if known && dialog.loopback_paths.is_empty() {crate::tr!("允许并连接","Allow and connect")}
                             else if dialog.loopback_paths.is_empty() { crate::tr!("授权读取此地址", "Grant access to this address") }
                             else { crate::tr!("授权读取和本机动作", "Authorize reads and local actions") };
                         approve = ui.add_enabled(!dialog.url.trim().is_empty()
@@ -1904,15 +2154,26 @@ impl LocalPlugins {
                         let network = network.as_ref().unwrap();
                         let multiple = network.sources.is_some();
                         if !multiple {
-                            ui.add(egui::TextEdit::singleline(&mut dialog.url)
-                                .char_limit(2048).desired_width(385.0).hint_text("https://"));
+                            let before=dialog.url.clone();
+                            let custom=dialog.translation_ui(ui);
+                            let masked = dialog.url.contains('?');
+                            if custom && (network.user_url || preset.is_empty() || dialog.url != preset) {
+                                ui.add(egui::TextEdit::singleline(&mut dialog.url).password(masked)
+                                    .char_limit(2048).desired_width(385.0).hint_text("https://"));
+                            } else if custom {
+                                ui.label(visible_endpoint(&dialog.url));
+                            }
+                            if dialog.url!=before {
+                                for input in dialog.secrets.values_mut(){input.value.clear();}
+                                dialog.error.clear();dialog.result=None;
+                            }
                         }
                         if network.user_url {
                             if let Some(domain) = network.source_address(dialog.url.trim()).ok()
                                 .and_then(|url| url.host_str().map(str::to_owned))
                             {
                                 let hint = if network.user_post {
-                                    crate::tr!("点击对应插件按钮时向 {} 提交 JSON 数据", "The plugin button submits JSON data to {}"; domain)
+                                    crate::tr!("每次确认后才向 {} 发送内容，可在发送前查看。", "Review the content before each submission to {}."; domain)
                                 } else if network.credential.is_some() {
                                     crate::tr!("密钥将发送到 {}", "The key will be sent to {}"; domain)
                                 } else { crate::tr!("将从 {} 读取", "Read from {}"; domain) };
@@ -1928,15 +2189,19 @@ impl LocalPlugins {
                             settings_hint(ui, crate::tr!("填写后仅允许连接域名解析出的这个内网地址，并校验 HTTPS 证书。",
                                 "The connection uses this exact private DNS result and verifies the HTTPS certificate."));
                         }
-                        egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() - 245.0).clamp(100.0, 440.0))
-                            .show(ui, |ui| source_credentials_ui(ui, network, &mut dialog));
+                        let chosen=dialog.model.is_none() || !dialog.url.is_empty();
+                        if chosen {
+                            egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() - 245.0).clamp(100.0, 440.0))
+                                .show(ui, |ui| source_credentials_ui(ui, network, &mut dialog));
+                        }
                         let has_credentials = !dialog.secrets.is_empty();
-                        if grant.is_none() || !multiple || has_credentials {
+                        if chosen && (grant.is_none() || !multiple || has_credentials) {
                             let label = if grant.is_some() { crate::tr!("更新授权", "Update access") }
                                 else if network.user_post { crate::tr!("授权向此地址提交", "Authorize submissions to this address") }
                                 else if multiple { crate::tr!("授权读取这些来源", "Grant access to these sources") }
                                 else { crate::tr!("授权读取此地址", "Grant access to this address") };
                             approve = ui.add_enabled((multiple || !dialog.url.trim().is_empty())
+                                && (!network.user_url || network.source_address(dialog.url.trim()).is_ok())
                                 && (network.credential.is_none() || dialog.secrets.get("").is_some_and(|input|
                                     !input.value.is_empty() || input.stored && network.same_user_destination(grant, &dialog.url)))
                                 && (network.credentials.is_none() || grant.is_none() || dialog.secrets.values().any(|input| input.clear || !input.value.is_empty())),
@@ -1960,7 +2225,9 @@ impl LocalPlugins {
                 });
                 close
             });
-        let changed = if pick {
+        let changed = if let Some(copy)=imported {Some(Ok(Some(copy)))}else if let Some(path)=suggested_file {
+            Some(source_read::grant_file(&path).map(Some))
+        } else if pick {
             match crate::system::pick_files_for(crate::tr!("选择要授权读取的本地文件", "Choose a local file to authorize"), false) {
                 Ok(paths) => paths.first().map(|path| source_read::grant_file(path).map(Some)),
                 Err(error) => Some(Err(error.to_string())),
@@ -1970,8 +2237,12 @@ impl LocalPlugins {
                 Some(network) if !dialog.private_ip.trim().is_empty() =>
                     network.private_grant(&dialog.url, &dialog.private_ip).map(Some).map_err(|err| err.to_string()),
                 Some(network) => network.grant(&dialog.url).map(Some).map_err(|err| err.to_string()),
+                None if kind == SourceKind::Native => Ok(Some(SourceGrant::Native {
+                    provider: manifest.provider().unwrap(), choice: dialog.choice.clone(),
+                })),
+                None if companion.is_some() && dialog.url==preset=>Ok(companion.map(SourceGrant::Companion)),
                 None => source_read::grant_url(&dialog.url).map(|grant| Some(match grant {
-                    SourceGrant::Loopback(url) if !dialog.loopback_paths.is_empty() => SourceGrant::LoopbackActions {
+                    SourceGrant::Loopback(url) if dialog.loopback_bearer || !dialog.loopback_paths.is_empty() => SourceGrant::LoopbackActions {
                         url, sources: dialog.loopback_paths.clone(), bearer: dialog.loopback_bearer,
                     },
                     other => other,
@@ -1984,10 +2255,11 @@ impl LocalPlugins {
         };
         if let Some(changed) = changed {
             let draft = self.drafts.get(id).cloned();
+            let native_pin = kind == SourceKind::Native && manifest.has_surface(Surface::IslandPinned);
             dialog.result = None;
             dialog.error = changed.and_then(|grant| {
                 if approve && kind == SourceKind::Https {
-                    self.set_source_secrets(id, grant, dialog.changes())
+                    self.set_connection(id, grant, dialog.changes(), dialog.model.as_deref())
                 } else if approve && dialog.loopback_bearer {
                     self.set_source_secrets(id, grant, BTreeMap::from([(
                         source_write::SECRET_SLOT.to_owned(), Some(dialog.loopback_token.trim().to_owned())
@@ -1996,10 +2268,20 @@ impl LocalPlugins {
                     self.set_source_grant(id, grant)
                 }.map_err(|err| err.to_string())
             }).err().unwrap_or_default();
+            if dialog.error.is_empty() && native_pin {
+                if let Err(error) = self.set_pinned(id, !revoke && dialog.show_pinned) {
+                    dialog.error = error.to_string();
+                }
+            }
             if dialog.error.is_empty() {
-                if let Some(draft) = draft {
+                if let Some(mut draft) = draft {
+                    if approve && dialog.model.is_some() {
+                        draft.insert("model".into(),self.records[id].values["model"].clone());
+                    }
                     self.drafts.insert(id.clone(), draft);
                 }
+                dialog.login=None;
+                dialog.import=Default::default();
                 dialog.loopback_token.clear();
                 dialog.load_secrets(!revoke);
                 dialog.result = Some(if revoke { crate::tr!("已撤销授权", "Access revoked") } else { crate::tr!("授权成功", "Access granted") });
@@ -2011,6 +2293,7 @@ impl LocalPlugins {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         if modal.inner || modal.should_close() {
+            self.native.picker = Default::default();
             ui.data_mut(|data| data.remove::<SourceDialog>(key));
         } else {
             ui.data_mut(|data| data.insert_temp(key, dialog));
@@ -2104,6 +2387,11 @@ impl LocalPlugins {
                 close = settings_modal_title(ui, &crate::tr!("卸载「{name}」", "Uninstall {name}";));
                 settings_hint(ui, crate::tr!("停止运行并移除插件文件。你的设置和数据怎么处理？", "Uninstall stops the plugin and removes its files. Choose what to do with its settings and data."));
                 ui.add_space(4.0);
+                #[cfg(windows)]
+                if self.records[&id].package.as_ref().is_some_and(|p| p.manifest.has_capability("codex.tasks")) {
+                    settings_hint(ui, crate::tr!("卸载插件会停止共享任务。若要同时断开本机 Codex，请先撤回连接。", "Uninstall stops sharing. To disconnect this computer’s Codex, remove its hooks first."));
+                    codex_connection::controls(ui, &id, true);
+                }
                 if option_card(ui, crate::tr!("保留数据", "Keep data"), crate::tr!("以后重新安装，设置和数据都还在", "Keep settings and data for a future reinstall"), false) {
                     choice = Some(true);
                 }
@@ -2271,13 +2559,15 @@ impl LocalPlugins {
 
     #[cfg(all(windows, feature = "sdk-material"))]
     fn request_material(&mut self, ui: &egui::Ui, id: Option<&str>) -> bool {
-        if let Some(id) = id.filter(|id| !self.material_permission_granted(id)) {
-            ui.data_mut(|data| {
-                data.insert_temp(egui::Id::new("settings-material-permission"), id.to_owned())
-            });
-            return false;
+        let Some(id) = id else { return material_changed(ui, self.activate_material(None, false)) };
+        match self.preview_capture_required(id) {
+            Ok(true) if !self.material_permission_granted(id) => {
+                ui.data_mut(|data| data.insert_temp(egui::Id::new("settings-material-permission"), id.to_owned()));
+                false
+            }
+            Ok(_) => material_changed(ui, self.preview_material(id)),
+            Err(error) => material_changed(ui, Err(error)),
         }
-        material_changed(ui, self.activate_material(id, false))
     }
 
     #[cfg(all(windows, feature = "sdk-material"))]
@@ -2310,13 +2600,13 @@ impl LocalPlugins {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     close |= ui.button(crate::tr!("取消", "Cancel")).clicked();
-                    allow = ui.button(crate::tr!("允许并启用", "Allow and enable")).clicked();
+                    allow = ui.button(crate::tr!("允许预览 20 秒", "Preview for 20s")).clicked();
                 });
             });
         if allow || close || modal.should_close() {
             ui.data_mut(|data| data.remove::<String>(key));
         }
-        allow && material_changed(ui, self.activate_material(Some(&id), true))
+        allow && material_changed(ui, self.preview_material(&id))
     }
 
     #[cfg(all(windows, feature = "sdk-material"))]
@@ -2331,7 +2621,7 @@ impl LocalPlugins {
             return false;
         }
         ui.separator();
-        let selected = self.selected_material_id().map(str::to_owned);
+        let selected = self.preview_material_id().or_else(|| self.selected_material_id()).map(str::to_owned);
         let mut choice = selected.clone();
         let title = selected.as_deref().map_or_else(
             || egui::RichText::new(crate::tr!("无", "None")),
@@ -2373,6 +2663,35 @@ impl LocalPlugins {
         self.confirm_material_permission(ui);
         material_error(ui);
 
+        if let Some(id) = self.preview_material_id().map(str::to_owned) {
+            let name = &self.records[&id].material_package().unwrap().manifest.name;
+            let mut keep = false;
+            let mut cancel = false;
+            let mut restart = false;
+            if let Some(left) = self.preview_seconds().filter(|_| active == Some(&id)) {
+                settings_hint(ui, &crate::tr!("正在预览「{}」，{} 秒后恢复原样。", "Previewing {}. Restoring in {}s."; name, left));
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+                ui.horizontal(|ui| {
+                    keep = ui.button(crate::tr!("保留材质", "Keep")).clicked();
+                    cancel = ui.button(crate::tr!("恢复原样", "Restore")).clicked();
+                });
+            } else {
+                settings_hint(ui, if compatibility_enabled {
+                    crate::tr!("准备预览。若未生效，请检查当前皮肤或重启渲染窗口。", "Preparing preview. Check the skin or restart the renderer if needed.")
+                } else {
+                    crate::tr!("预览需要开启兼容渲染（Direct3D 12），重启后可试用 20 秒。", "Enable Direct3D 12 and restart to preview for 20 seconds.")
+                });
+                ui.horizontal(|ui| {
+                    let label = if compatibility_enabled { crate::tr!("重启并预览", "Restart to preview") }
+                        else { crate::tr!("开启并重启", "Enable and restart") };
+                    restart = ui.button(label).clicked() && material_changed(ui,self.stage_material_preview());
+                    cancel = ui.button(crate::tr!("取消预览", "Cancel preview")).clicked();
+                });
+            }
+            if keep { material_changed(ui, self.keep_material_preview()); }
+            if cancel { self.cancel_material_preview(); ui.ctx().request_repaint_of(egui::ViewportId::ROOT); }
+            return restart;
+        }
         let Some(id) = self.selected_material_id().map(str::to_owned) else {
             return false;
         };
@@ -2469,6 +2788,11 @@ impl LocalPlugins {
     }
 
     pub(crate) fn standalone_settings(&mut self, ui: &mut egui::Ui, id: &str) {
+        #[cfg(windows)]
+        if self.native.connect.take().as_deref() == Some(id)
+            && self.records.get(id).is_some_and(|r| r.enabled && r.source_kind().is_some()) {
+            self.open_source_dialog(ui, id);
+        }
         let Some(record) = self.records.get(id) else {
             return;
         };
@@ -2681,12 +3005,26 @@ impl LocalPlugins {
         let record = &self.records[id];
         let package = record.package.as_ref().unwrap();
         let manifest = &package.manifest;
+        #[cfg(windows)]
+        if let Some(state)=self.guide_health(id){settings_hint(ui,&state);}
+        #[cfg(windows)]
+        if record.enabled && !record.market_revoked && manifest.has_capability("notice")
+            && manifest.provider()!=Some(native_source::Provider::Wechat) {
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button(crate::tr!("测试提醒","Test alert")).clicked() {
+                    self.interactions.test_notice=Some(id.to_owned());
+                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                }
+                ui.small(crate::tr!("没有看到提醒？请检查「提醒」中的总开关。","If no alert appears, check Enable Alerts."));
+            });
+        }
         let settings = manifest.settings.clone();
         let has_settings = manifest.has_settings();
         let supports_pinned = self.pinned_name(id).is_some();
         #[cfg(windows)]
         let device_use = manifest.declares_device_use().then(|| self.device_use_granted(id));
         #[cfg(windows)]
+        let supports_codex_reader = manifest.supports_codex_reader();
         let codex_tasks = manifest.has_capability("codex.tasks").then(|| self.codex_tasks_granted(id));
         #[cfg(windows)]
         let selection = manifest.has_capability("selection.read").then_some(record.selection_shortcut);
@@ -2696,8 +3034,17 @@ impl LocalPlugins {
         let local_apps = manifest.has_capability("apps.launch").then(|| record.launch_apps.clone());
         let grouped = id == "daozai.days" || standalone;
         let mut sections = std::collections::BTreeMap::<_, Vec<_>>::new();
+        let mut advanced = Vec::new();
         for field in &manifest.settings {
-            sections.entry(settings_section(id, &field.key)).or_default().push(field);
+            if id == "fst.screen-time" && field.key == "classify_url"
+                && manifest.permissions.get("source.read").and_then(Value::as_str)==Some("system.screen-time") {
+                continue;
+            }
+            if manifest.setup.as_ref().is_some_and(|s| s.advanced.contains(&field.key)) {
+                advanced.push(field);
+            } else {
+                sections.entry(settings_section(id, &field.key)).or_default().push(field);
+            }
         }
         let drafts = self.drafts.entry(id.to_owned()).or_insert_with(|| record.values.clone());
         let mut submit = false;
@@ -2719,6 +3066,7 @@ impl LocalPlugins {
                         script_settings_ui::day_pin_row(ui, field, value, &days);
                     } else {
                         let value = drafts.entry(field.key.clone()).or_insert_with(|| field.default.clone());
+                        script_settings_ui::suggestions(ui, manifest, &field.key, value);
                         submit |= script_settings_ui::field_row(ui, id, field, value);
                     }
                 }
@@ -2729,6 +3077,14 @@ impl LocalPlugins {
                 }
             });
         }
+        if !advanced.is_empty() {
+            ui.collapsing(crate::tr!("高级设置","Advanced"),|ui| {
+                for field in advanced {
+                    let value = drafts.entry(field.key.clone()).or_insert_with(||field.default.clone());
+                    submit |= script_settings_ui::field_row(ui,id,field,value);
+                }
+            });
+        }
         if manifest.settings_info.is_some() {
             settings_card(ui, |ui| settings_info::show(ui, package));
         }
@@ -2736,7 +3092,8 @@ impl LocalPlugins {
         if record.source_kind().is_some() {
             settings_label(ui, crate::tr!("数据来源", "Data source"));
             settings_card(ui, |ui| {
-                let label = manifest.attribution.as_ref().map_or(crate::tr!("只读数据源", "Read-only data sources"), |source| source.label.as_str());
+                let label = if manifest.supports_codex_reader() {crate::tr!("统计助手（可选）", "Usage helper (optional)")}
+                    else {manifest.attribution.as_ref().map_or(crate::tr!("只读数据源", "Read-only data sources"), |source| source.label.as_str())};
                 ui.horizontal(|ui| {
                     if let Some(url) = manifest.attribution.as_ref().and_then(|source| source.url.as_deref()) {
                         ui.hyperlink_to(label, url);
@@ -2750,7 +3107,7 @@ impl LocalPlugins {
                         authorize = ui.button(if record.source_grant().is_some() {
                             crate::tr!("管理授权", "Manage access")
                         } else {
-                            crate::tr!("授权数据源", "Authorize source")
+                            crate::tr!("连接", "Connect")
                         }).clicked();
                     });
                 });
@@ -2798,12 +3155,15 @@ impl LocalPlugins {
                 if let Some(granted) = codex_tasks {
                     if device_use.is_some() { ui.separator(); }
                     if plugin_setting_switch_row(ui, "codex-tasks-grant", crate::tr!("Codex 任务", "Codex tasks"),
-                        crate::tr!("读取任务状态。使用共享连接时，可在岛上提交你明确选择的审批或答案。", "Read task status. A shared connection lets you submit your selected approval or answer from the island."), granted, true)
+                        if supports_codex_reader{crate::tr!("共享任务摘要。开启后停止读取统计助手。","Share task summaries and stop reading the usage helper.")}
+                        else {crate::tr!("读取本机任务摘要，可在此撤回授权。", "Share local task summaries. Revoke here at any time.")}, granted, true)
                     {
                         if let Err(error) = self.set_codex_tasks_grant(id, !granted) {
                             self.notice = error.to_string();
                         }
                     }
+                    #[cfg(windows)]
+                    codex_connection::controls(ui, id, false);
                 }
                 if let Some(shortcut) = selection {
                     if device_use.is_some() || codex_tasks.is_some() { ui.separator(); }
@@ -2939,5 +3299,18 @@ impl LocalPlugins {
             if let Err(error) = self.set_pinned(id, !enabled) { self.notice = error.to_string(); }
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
+    }
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn first_use_diagnostics_hide_endpoint_secrets_and_explain_auth() {
+    assert_eq!(visible_endpoint("https://user:secret@example.org:443/token-piece?a=secret#part"),"https://example.org");
+    assert_eq!(visible_endpoint("http://127.0.0.1:1245/private"),"http://127.0.0.1:1245");
+    assert!(!visible_endpoint("broken-secret").contains("secret"));
+    for code in [401,403,429,503] {
+        let text = source_https::SourceFailure::HttpStatus(code).description();
+        assert!(text.contains(&code.to_string()));
+        assert!(text.contains('，') || text.contains(',') || text.contains('·'), "{text}");
     }
 }

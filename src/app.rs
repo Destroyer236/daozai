@@ -600,7 +600,7 @@ const NATIVE_RETRIES:u32=12;
 const NETWORK_RETRIES:u32=10;
 
 /// 与 `format!("{title}|{artist}|{duration:.0}")` 等价，但不分配内存：界面每帧要比较好几次。
-fn lyric_key_matches(key:&str,media:&NowPlaying)->bool {
+pub(crate) fn lyric_key_matches(key:&str,media:&NowPlaying)->bool {
     use std::io::Write;
     let Some(rest)=key.strip_prefix(media.title.as_str()).and_then(|rest|rest.strip_prefix('|')) else{return false;};
     let Some(rest)=rest.strip_prefix(media.artist.as_str()).and_then(|rest|rest.strip_prefix('|')) else{return false;};
@@ -1547,7 +1547,11 @@ impl App {
     }
 
     #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
+    pub fn material_preview_active(&self) -> bool { self.plugins.previewing_material() }
+
+    #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
     pub fn deactivate_material(&mut self) -> Result<(), String> {
+        if self.plugins.cancel_material_preview() { return Ok(()); }
         self.plugins.activate_material(None, false).map_err(|error| error.to_string())
     }
 
@@ -1685,6 +1689,18 @@ impl App {
                     crate::tr!("{account} 连接失败", "Could not connect to {account}";)
                 });
             }
+        }
+    }
+
+    #[cfg(feature="sdk-js")]
+    pub(crate) fn open_mail_plugin(&mut self) {
+        if !self.module_on(MAIL_PAGE) {
+            self.open_page_settings(MAIL_PAGE);
+        } else if self.mail_accounts().is_empty() {
+            self.open_mail_settings();
+        } else {
+            self.settings_open = false;
+            self.show_page(MAIL_PAGE);
         }
     }
 
@@ -2467,6 +2483,15 @@ impl App {
         self.settings.mouse_passthrough_enabled.then_some(self.settings.mouse_passthrough_key)
     }
 
+    #[cfg(all(windows,feature="sdk-js"))]
+    pub fn open_plugin_trial(&mut self){
+        self.settings_tab=crate::extras::SETTINGS_TAB_PLUGINS;
+        self.open_settings();
+    }
+    #[cfg(all(windows,feature="sdk-js"))]
+    pub fn take_plugin_trial_switch(&mut self)->bool{
+        std::mem::take(&mut self.plugins.switch_trial)
+    }
     pub fn open_settings(&mut self){
         #[cfg(feature="sdk-js")]
         if self.settings_tab != crate::extras::SETTINGS_TAB_PLUGIN_DETAIL { self.settings_plugin = None; }
@@ -2693,6 +2718,7 @@ impl App {
         }
         self.sync_status_pages();
         if let Some(index)=self.status_pages.iter().position(|(source,_)|source==id) {
+            self.settings_open=false;
             self.show_page(PAGE_NAMES.len()+index);
         }
     }
@@ -3424,7 +3450,24 @@ impl App {
         let mut cmds = Vec::new();
 
         #[cfg(all(windows, feature="sdk-js"))]
-        self.plugins.poll_selection(&ctx, !env.recording && !env.screen_locked && !env.fullscreen_hidden);
+        {
+            let safe = !env.recording && !env.screen_locked;
+            self.plugins.poll_selection(&ctx, safe && !env.fullscreen_hidden);
+            #[cfg(feature="sdk-material")]
+            if self.plugins.previewing_material() {
+                if self.plugins.poll_material_trial(self.material_active_id.as_deref(),std::time::Instant::now()) {
+                    self.settings_tab=crate::extras::SETTINGS_TAB_APPEARANCE;
+                    self.open_settings();
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+            self.plugins.topbar_layout(self.settings.island_size,self.settings.minimal);
+            if let Some(id) = self.plugins.poll_native_sources(&ctx, &self.wireless_devices,
+                safe, self.settings.notification_preview, self.settings.notifications)
+            {
+                self.open_plugin_settings(&id);
+            }
+        }
         self.tick(env, dt, elapsed);
         #[cfg(all(windows, feature="sdk-js"))]
         self.tick_codex_live(&ctx, env);
@@ -6370,6 +6413,26 @@ impl App {
             clip.min.x = clip.min.x.max(header.pos(STATUS_BODY_MARGIN, 0.0).x);
             clip.max.x = clip.max.x.min(header.pos(PW - STATUS_BODY_MARGIN, 0.0).x);
             page_card.painter.set_clip_rect(clip);
+            #[cfg(windows)]
+            if self.plugins.draw_submission(&page_card, id, block_actions || hide_sensitive) {
+                if c.live { self.plugin_form_focused=false; }
+                return;
+            }
+            if self.plugins.lyrics_preview_pending() {
+                if page_card.live {
+                    let position = self.lyric_position();
+                    let sample = self.ly.lyrics.as_ref().filter(|l| !hide_sensitive && !self.music_lyrics_limited()
+                        && l.synced && lyric_key_matches(&self.ly.key,&self.media)).and_then(|l| {
+                        let i = l.index_at(position)?;
+                        Some((l.lines.get(i)?, position, l.line_end(i, self.media.duration as f32)))
+                    });
+                    let player_lyrics=self.settings.lyrics_enabled;
+                    self.plugins.draw_lyrics_preview(&page_card,id,block_actions,sample,&mut self.settings);
+                    if self.settings.lyrics_enabled!=player_lyrics { self.show_lyrics=self.settings.lyrics_enabled; }
+                    self.plugin_form_focused=false;
+                }
+                return;
+            }
             let prompt_pending=self.plugins.island_prompt_pending();
             let interaction=self.plugins.draw_status_controls(&page_card,id,backdrop,hide_sensitive,block_actions,env.interaction_interval);
             if prompt_pending {
@@ -6532,6 +6595,14 @@ impl App {
                 shown_page.is_some_and(|(shown, _)| shown == id)
                     || pins_visible && visible_pin_slots.iter().any(|&slot| pins[slot].plugin == id)
             });
+            #[cfg(windows)]
+            if self.plugins.plugin_upgrade_prompt(
+                island_visible && !env.recording && !self.settings_open
+                    && !self.open && !self.plugins.island_prompt_pending(),
+            ) {
+                self.settings_tab = crate::extras::SETTINGS_TAB_PLUGINS;
+                self.open_settings();
+            }
             if let Some(succeeded) = self.plugins.take_pinned_action_result() {
                 self.say(if succeeded { crate::tr!("操作已完成", "Action complete") }
                     else { crate::tr!("操作失败", "Action failed") });

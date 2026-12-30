@@ -94,6 +94,10 @@ pub fn spawn_replacement_with_args(args: &[&str]) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut command = std::process::Command::new(exe);
     command.arg("--restart-after").arg(std::process::id().to_string()).args(args).env_remove("DAOZAI_TEST_CRASH");
+    #[cfg(all(windows,feature="sdk-js"))]
+    if daozai::model::plugin_trial() && !args.contains(&"--leave-plugin-trial") && !args.contains(&"--plugin-trial") {
+        command.arg("--plugin-trial");
+    }
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) { command.current_dir(dir); }
     command.spawn().is_ok()
 }

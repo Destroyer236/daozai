@@ -4,22 +4,14 @@
 
 ## 连接 Codex
 
-1. 使用支持 `codex.tasks` 的 Windows 岛仔，打开「设置 → 插件 → 已安装 → 开发者工具」。安装 [Codex 任务样例](../../spike/examples/codex-tasks/plugin.json)，启用插件，并授权读取 Codex 任务状态。
-2. 在 PowerShell 里生成 Hook 配置。把第一行替换为这个岛仔的程序路径。
+1. 在集市安装「Codex 任务监控」，或在开发者工具导入 [Codex 任务样例](../../spike/examples/codex-tasks/plugin.json)。在授权页选择「接入或检查 Codex」。已有接入可以直接允许共享。
+2. 检查事件数、程序位置和本机 `hooks.json` 路径。点「确认添加」只补齐缺少的事件，保留其他命令。文件在预览后发生变化时，需重新检查。随后点「允许并打开」。
+3. 重开 Codex，在桌面版的 Hooks 审核入口或命令行 `/hooks` 中核对并信任岛仔。开始一轮本地任务，收到真实事件后任务页显示进度。[Codex Hooks 官方说明](https://developers.openai.com/codex/hooks)
+4. 在插件设置关闭「Codex 任务」即可停止向该插件共享。要停止本机调用，点「接入或检查 Codex」后确认撤回，再重开 Codex。撤回只移除本程序创建且未被修改的条目，手动添加的命令请在 Codex 管理。多个插件共用同一个接入时，撤回影响全部使用者。
 
-   ```powershell
-   $island = (Resolve-Path 'D:/你的目录/daozai.exe').Path
-   $hookCommand = '"' + $island + '" --codex-task-hook'
-   $hookEvents = 'UserPromptSubmit', 'PermissionRequest', 'PreModelRequest', 'Stop', 'Interrupt', 'SessionEnd'
-   $hooks = [ordered]@{}
-   foreach ($eventName in $hookEvents) {
-       $hooks[$eventName] = @(@{hooks = @(@{type = 'command'; command = $hookCommand; timeout = 3})})
-   }
-   @{hooks = $hooks} | ConvertTo-Json -Depth 8
-   ```
+使用 `CODEX_HOME` 时需让两个程序使用相同的目录。默认是 `%USERPROFILE%\.codex`。岛仔接收本机事件后只保留任务标识、状态和时间。插件获得匿名任务标识，不能提交自定义命令、修改 Codex 信任设置或读取原始任务正文。
 
-3. 将输出写入 Codex 用户目录的 `hooks.json`。通常是 `%USERPROFILE%\.codex\hooks.json`，设置过 `CODEX_HOME` 时使用该目录。已有配置时，将生成的 Hook 分别追加到相同事件的数组中，保留原有配置。重开 Codex，在桌面版「设置 → Hooks」或 CLI 的 `/hooks` 中核对并信任这些条目。[Codex Hooks 文档](https://developers.openai.com/codex/hooks)
-4. 在同一台电脑的 Codex 本地会话发起任务。打开岛上的「Codex 任务」，查看状态、常驻提示和任务行跳转。暂时关闭时可撤回岛仔里的读取授权。彻底断开连接时，在 Codex 的 Hooks 设置中停用上述条目。
+「Codex 任务监控」另有「使用已有统计助手」选项。已运行 CodexBridge 的用户可选择读取本机 `127.0.0.1:17863/codex` 返回的会话标识、项目、用量和额度，切换会停止任务订阅共享。账号额度另行授权，切换来源不会替用户运行外部程序。
 
 本机命令 Hook 适用于在本机编排和执行的 Codex 会话。仅连接 Hook 时，待审批表示 Codex 已发出 `PermissionRequest`，请回到原客户端处理。点击任务成功表示 Windows 已将链接交给 Codex，由 Codex 打开该会话。[Codex Hooks 运行范围](https://developers.openai.com/codex/hooks#hooks-with-cloud-orchestration)
 

@@ -425,3 +425,41 @@ fn plugin_test_supplies_mock_data_to_legacy_single_source_plugins() -> Result<()
     assert!(report.contains("offline//number"), "{report}");
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn first_use_mock_clicks_use_visible_actions_and_validate_form_and_storage() -> Result<()> {
+    let fixture=Fixture::new()?;
+    let manifest=fixture.0.join("plugin.json");
+    let path=fixture.0.join("mock.json");
+    let mut m:Value=serde_json::from_str(include_str!("examples/canvas-demo/plugin.json"))?;
+    m["capabilities"]=json!(["status.page","action","status.canvas","storage"]);
+    m["statusLayout"]=json!({"components":[{"type":"canvas"},{"type":"summary"},{"type":"fields"},{"type":"actions"}]});
+    fs::write(&manifest,m.to_string())?;
+    fs::write(fixture.0.join("cover.png"),include_bytes!("examples/canvas-demo/cover.png"))?;
+    fs::write(fixture.0.join("main.js"),r#"
+function refresh() {
+    return {canvas:{height:42,nodes:[{rect:[0,0,90,32],fill:"$card",hit:{action:"edit"}}]},storage:{n:7}};
+}
+function action(i) {
+    if (i.action.id==="edit") return {
+        status:{state:"idle",label:"添加",fields:[{key:"name",label:"名称",max:4}],actions:[{id:"save",label:"保存"}]},
+        storage:{n:i.storage.n+1}
+    };
+    return {status:{state:"idle",label:i.action.form.name+i.storage.n}};
+}
+"#)?;
+    for actions in [json!([{"id":"save"}]),json!([{"id":"edit"},{"id":"save","form":{"x":"1"}}]),
+        json!([{"id":"edit"},{"id":"save","form":{"name":"12345"}}])] {
+        fs::write(&path,json!({"actions":actions}).to_string())?;
+        assert!(market::test_project(&manifest,Some(&path)).is_err());
+    }
+    fs::write(&path,json!({"actions":[{"id":"edit"},{"id":"save","form":{"name":"示例"}}]}).to_string())?;
+    let report=market::test_project(&manifest,Some(&path))?;
+    assert!(report.contains("示例8"),"{report}");
+    m["statusLayout"]=json!({"components":[{"type":"canvas"},{"type":"actions"}]});
+    fs::write(&manifest,m.to_string())?;
+    let error=market::test_project(&manifest,Some(&path)).unwrap_err().to_string();
+    assert!(error.contains("输入框 name 未显示"),"{error}");
+    Ok(())
+}
